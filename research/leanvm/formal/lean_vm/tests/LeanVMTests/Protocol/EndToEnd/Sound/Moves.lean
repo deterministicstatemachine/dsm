@@ -28,9 +28,9 @@ example (bytecode : List K) (publicInput : Digest) :
     GrindThenSample (leanVmVerifierProgram bytecode publicInput) :=
   grindThenSample_leanVmProgram bytecode publicInput
 
-example (point s : List E) :
-    Moves G64 False (fun _ ↦ True) (fun _ ↦ False) (ringSwitch point s) :=
-  moves_ringSwitch point s
+example (claims : List (List E × List E)) :
+    Moves G64 False (fun _ ↦ True) (fun _ ↦ False) (ringSwitch claims) :=
+  moves_ringSwitch claims
 
 /-! ## The trust audit -/
 

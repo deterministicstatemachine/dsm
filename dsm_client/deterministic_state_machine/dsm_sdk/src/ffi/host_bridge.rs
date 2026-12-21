@@ -243,48 +243,18 @@ pub extern "C" fn dsm_ffi_install_host(callbacks: DsmHostCallbacks) -> DsmBytes 
     DsmBytes::outcome(installed)
 }
 
-/// The records framed by `frame_records`, split again; for the host's tests
-/// of its own splitter and for Rust's of the framing.
-pub fn split_records(framed: &[u8]) -> Result<Vec<Vec<u8>>, String> {
-    let mut records = Vec::new();
-    let mut rest = framed;
-    while !rest.is_empty() {
-        let (len, after) = rest
-            .split_first_chunk::<4>()
-            .ok_or_else(|| format!("{} trailing bytes are no record length", rest.len()))?;
-        let len = u32::from_be_bytes(*len) as usize;
-        if after.len() < len {
-            return Err(format!(
-                "a record length of {len} with {} bytes behind it",
-                after.len()
-            ));
-        }
-        let (record, after) = after.split_at(len);
-        records.push(record.to_vec());
-        rest = after;
-    }
-    Ok(records)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ffi::bytes_from;
 
     #[test]
-    fn records_frame_and_split_back() {
+    fn records_are_framed_by_their_big_endian_lengths() {
         let records = vec![vec![6u8; 501], Vec::new(), vec![7u8; 3]];
         let framed = frame_records(&records);
         assert_eq!(framed.len(), 12 + 501 + 3);
-        assert_eq!(split_records(&framed).expect("splits"), records);
-        let (ok, short) = unsafe {
-            (
-                bytes_from(framed.as_ptr(), 4),
-                bytes_from(framed.as_ptr(), 3),
-            )
-        };
-        assert!(split_records(ok).is_err_and(|e| e.contains("bytes behind it")));
-        assert!(split_records(short).is_err_and(|e| e.contains("no record length")));
+        assert_eq!(framed[..4], [0, 0, 0x01, 0xF5]);
+        assert!(framed[4..505].iter().all(|b| *b == 6));
+        assert_eq!(framed[505..], [0, 0, 0, 0, 0, 0, 0, 3, 7, 7, 7]);
     }
 
     #[test]

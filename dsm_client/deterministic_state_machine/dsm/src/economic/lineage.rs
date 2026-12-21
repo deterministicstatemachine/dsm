@@ -97,6 +97,11 @@ use crate::types::device_state::DeviceState;
 pub struct ValidatedEconomicRoot {
     economic_position: u64,
     economic_root: [u8; 32],
+    /// The entry digest of the exact claim holding the root cell at this
+    /// position: what the claim at the next position must name as its
+    /// `parent_claim_ref`. [`activation_parent`] at the activation root,
+    /// which no claim holds.
+    claim_entry: [u8; 32],
 }
 
 impl ValidatedEconomicRoot {
@@ -121,15 +126,18 @@ impl ValidatedEconomicRoot {
             AdmittedEconomicPosition::SingleRoot {
                 economic_position,
                 economic_root,
+                claim_entry,
                 ..
             }
             | AdmittedEconomicPosition::ResolvedSofi {
                 economic_position,
                 selected_root: economic_root,
+                claim_entry,
                 ..
             } => Ok(Self {
                 economic_position,
                 economic_root,
+                claim_entry,
             }),
             // An unresolved conditional position has two roots and has
             // selected neither: there is no root to return.
@@ -156,25 +164,33 @@ impl ValidatedEconomicRoot {
     pub(crate) fn from_resolved_sofi_position(
         economic_position: u64,
         economic_root: [u8; 32],
+        claim_entry: [u8; 32],
     ) -> Self {
         Self {
             economic_position,
             economic_root,
+            claim_entry,
         }
     }
 
-    /// A root the peer step verifier validates a step from: the root of a
-    /// state the receiver proved and kept (DSM Amendment A36), the activation
-    /// root, or, on a read without kept state, the root a claim's own witness
-    /// was built on, taken only because the claim is final at the cell routed
-    /// from it; `advance_validated` then refuses a witness built on any other
-    /// root. Never a root a peer merely states.
+    /// A root the peer step verifier validates a step from: the root before
+    /// a carried step, with the claim before it, both proven by the carry's
+    /// recursion; or the root and claim a conditional position's own pair
+    /// names, taken only because they are final at the cell routed from
+    /// them. `advance_validated` then refuses a witness built on any other
+    /// root and a claim naming any other parent. Never a root a peer merely
+    /// states.
     /// **Only the peer step verifier may call this**, from one place
     /// (`peer_lineage::authenticated_root`).
-    pub(crate) fn from_verifier_memo(economic_position: u64, economic_root: [u8; 32]) -> Self {
+    pub(crate) fn from_verifier_memo(
+        economic_position: u64,
+        economic_root: [u8; 32],
+        claim_entry: [u8; 32],
+    ) -> Self {
         Self {
             economic_position,
             economic_root,
+            claim_entry,
         }
     }
 
@@ -184,6 +200,13 @@ impl ValidatedEconomicRoot {
 
     pub fn economic_root(&self) -> [u8; 32] {
         self.economic_root
+    }
+
+    /// The entry digest of the exact claim at this position,
+    /// [`activation_parent`] at the activation root: what the next claim
+    /// names as its parent.
+    pub fn claim_entry(&self) -> [u8; 32] {
+        self.claim_entry
     }
 
     /// The producer's tree at this root, from this device's leaf cache, and
@@ -204,16 +227,6 @@ impl ValidatedEconomicRoot {
             balances: balances_of(states),
         })
     }
-}
-
-/// Every balance the leaves `rows` hold, once they recompute `root` under the
-/// same check [`ValidatedEconomicRoot::admitted_tree`] makes of a leaf cache:
-/// for leaves a replay of a lineage folded, whose root its walk proved.
-pub(crate) fn balances_of_rows(
-    rows: &[LeafRow],
-    root: &[u8; 32],
-) -> Result<std::collections::BTreeMap<[u8; 32], u64>, LeafCacheError> {
-    Ok(balances_of(tree_of_rows(rows, root)?.1))
 }
 
 /// The balances among `states`, by policy commit.
@@ -493,6 +506,9 @@ pub enum AdmittedEconomicPosition {
         economic_position: u64,
         economic_root: [u8; 32],
         claim_ref: [u8; 32],
+        /// The entry digest of the claim's exact envelope: what the next
+        /// claim names as its parent.
+        claim_entry: [u8; 32],
     },
     /// A conditional SoFi position whose route resolved and selected a root.
     /// Realized selects `realize_root`; Void selects the predecessor's root.
@@ -503,6 +519,9 @@ pub enum AdmittedEconomicPosition {
         fulfillment_id: [u8; 32],
         /// The digest of the position's conditional claim `C_q`.
         claim_ref: [u8; 32],
+        /// The entry digest of what holds the position's root cell: what the
+        /// next claim names as its parent.
+        claim_entry: [u8; 32],
     },
     /// A conditional SoFi position that has not resolved. It commits two roots
     /// and has selected neither, so nothing descends from it.
@@ -751,6 +770,14 @@ impl core::fmt::Display for UnsupportedLegacyEconomicState {
 
 impl std::error::Error for UnsupportedLegacyEconomicState {}
 
+/// What the claim at position 1 names as its `parent_claim_ref`: no claim
+/// holds the activation root, so its parent is the entry digest of the
+/// canonical empty root itself, which every verifier derives identically and
+/// no claim's bytes give.
+pub fn activation_parent() -> [u8; 32] {
+    crate::storage_cell::entry_digest(&empty_economic_root())
+}
+
 /// The ONLY way to obtain a `ValidatedEconomicRoot`.
 ///
 /// Succeeds exactly when the device holds nothing, and yields position 0 at
@@ -766,6 +793,7 @@ pub fn activate(
     Ok(ValidatedEconomicRoot {
         economic_position: 0,
         economic_root: empty_economic_root(),
+        claim_entry: activation_parent(),
     })
 }
 
@@ -895,6 +923,13 @@ pub enum EconomicValidationError {
         predecessor: [u8; 32],
         witness_pre: [u8; 32],
     },
+    /// The registered claim names a parent claim other than the one holding
+    /// the predecessor's root cell ([`activation_parent`] after the
+    /// activation root).
+    ParentClaimIsNotThePredecessors {
+        predecessor: [u8; 32],
+        named: [u8; 32],
+    },
     /// The registration is not for the next position.
     PositionIsNotSuccessor { previous: u64, registered: u64 },
     /// The registered claim names another trader than the lineage under
@@ -967,6 +1002,11 @@ impl core::fmt::Display for EconomicValidationError {
             Self::PreRootIsNotThePredecessor { .. } => write!(
                 f,
                 "economic validation: the witness does not start from the validated predecessor"
+            ),
+            Self::ParentClaimIsNotThePredecessors { .. } => write!(
+                f,
+                "economic validation: the claim names a parent claim other than the \
+                 predecessor's"
             ),
             Self::SetupPositionIsNotThePredecessor { body, predecessor } => write!(
                 f,
@@ -1075,6 +1115,15 @@ pub fn advance_validated(
         return Err(EconomicValidationError::PreRootIsNotThePredecessor {
             predecessor: previous.economic_root,
             witness_pre: witness.pre_economic_root,
+        });
+    }
+    // The rolling commitment: the signed claim names the exact claim holding
+    // the predecessor's root cell, so its signature covers that claim and,
+    // through it, every earlier one.
+    if registered.parent_claim_ref() != previous.claim_entry {
+        return Err(EconomicValidationError::ParentClaimIsNotThePredecessors {
+            predecessor: previous.claim_entry,
+            named: registered.parent_claim_ref(),
         });
     }
     if registered.economic_position() != previous.economic_position.saturating_add(1) {
@@ -1297,6 +1346,7 @@ pub fn advance_validated(
         root: ValidatedEconomicRoot {
             economic_position: registered.economic_position(),
             economic_root: derived,
+            claim_entry: registered.claim_entry(),
         },
         funded,
         claim: AcceptedClaim {
@@ -1350,6 +1400,7 @@ mod admitted_position_tests {
             economic_position: 3,
             economic_root: root,
             claim_ref: CLAIM_REF,
+            claim_entry: crate::economic::lineage::activation_parent(),
         })
         .unwrap()
     }
@@ -1478,6 +1529,7 @@ mod admitted_position_tests {
                 selected_root: selected,
                 fulfillment_id: FID,
                 claim_ref: CLAIM_REF,
+                claim_entry: crate::economic::lineage::activation_parent(),
             };
             let validated = ValidatedEconomicRoot::rehydrate_from_admitted_store(resolved).unwrap();
             assert_eq!(validated.economic_root(), selected);
@@ -1507,6 +1559,7 @@ mod admitted_position_tests {
             economic_position: 9,
             economic_root: REALIZE,
             claim_ref: CLAIM_REF,
+            claim_entry: crate::economic::lineage::activation_parent(),
         };
         assert_eq!(ordinary.predecessor_claim(), PredecessorClaim::SingleRoot);
         // An ordinary position is unconstrained by the fence: its own root is

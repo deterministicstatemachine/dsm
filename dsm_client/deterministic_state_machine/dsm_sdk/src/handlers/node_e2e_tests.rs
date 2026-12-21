@@ -893,6 +893,9 @@ pub(super) async fn create_labelled_vault(
         Payload::SofiVaultCreatedResponse(v) => v.vault_id,
         other => panic!("sofi.createVault answered {other:?}"),
     };
+    // A peer meets the vault's genesis through the owner's carry of its creation (DSM Amendment A47): the owner's
+    // prover publishes it before a peer trades on the vault, as `Pair::send` waits for the payer's carry.
+    crate::test_support::two_device::carries_settled().await;
     vault_id
         .as_slice()
         .try_into()
@@ -920,7 +923,7 @@ pub(super) async fn adopt(d: &TestDevice, token: &[u8; 32]) {
 /// `d` sets up with `vault_id` ahead of what it does next, with the
 /// production `set_up_with` a trade runs first (SoFi Amendment S16): a test
 /// that needs the setup's position behind it, not inside its first trade.
-async fn set_up(d: &TestDevice, vault_id: &[u8; 32]) {
+pub(super) async fn set_up(d: &TestDevice, vault_id: &[u8; 32]) {
     d.enter();
     let set = canonical_set(NETWORK).expect("the pinned set");
     crate::sdk::sofi_flow::set_up_with(
@@ -987,14 +990,16 @@ async fn resolve(p: &Pair) -> (u64, i32) {
 pub(super) async fn realized_through(d: &TestDevice, route: &str, request: Vec<u8>) -> u64 {
     let realized = generated::SofiPositionState::Realized as i32;
     let (position, state) = position_of(&invoke(d, route, request).await, route);
-    if state == realized {
-        return position;
+    if state != realized {
+        let resolved = position_of(
+            &invoke(d, "sofi.resolve", args(&generated::SofiResolveRequest {})).await,
+            "sofi.resolve",
+        );
+        assert_eq!(resolved, (position, realized), "{route} on {}", d.slot);
     }
-    let resolved = position_of(
-        &invoke(d, "sofi.resolve", args(&generated::SofiResolveRequest {})).await,
-        "sofi.resolve",
-    );
-    assert_eq!(resolved, (position, realized), "{route} on {}", d.slot);
+    // The resolved position's carry is proven and published, as a person sees the trade settle on the phone: what
+    // the next step, or a restore, stands on.
+    crate::test_support::two_device::carries_settled().await;
     position
 }
 
@@ -6795,10 +6800,7 @@ impl dsm::sofi::resolve::SofiReads for CountingReads<'_> {
         genesis: &[u8; 32],
         device_id: &[u8; 32],
         position: u64,
-    ) -> Result<
-        dsm::economic::provenance::ValidatedPeerTransition,
-        dsm::economic::provenance::PeerLineageFailure,
-    > {
+    ) -> Result<dsm::sofi::resolve::VaultOwner, dsm::economic::provenance::PeerLineageFailure> {
         self.owner_walks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.live.vault_owner(genesis, device_id, position)
@@ -7658,6 +7660,7 @@ async fn a_register_keeps_the_claim_its_trader_authorized_whoever_delivers_it() 
             dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
             &ak,
             att_a,
+            dsm::economic::lineage::activation_parent(),
         )
         .expect("a claim body")
     };
@@ -7772,8 +7775,16 @@ async fn records_tombstone_of(device: &TestDevice, tombstoned: &[u8; 32]) -> boo
         .await;
     assert!(r.success, "{:?}", r.error_message);
     device.enter();
-    crate::storage::client_db::recovery::is_device_tombstoned(tombstoned)
-        .expect("the tombstone record")
+    let binding = crate::storage::client_db::get_connection().expect("conn");
+    let conn = binding.lock().expect("lock");
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM tombstoned_devices WHERE device_id = ?1",
+            rusqlite::params![tombstoned.as_slice()],
+            |row| row.get(0),
+        )
+        .expect("the tombstone record");
+    count > 0
 }
 
 /// SA-117. A tombstone is signed under the recovery authority K_A, and a
@@ -8393,7 +8404,7 @@ async fn a_conditional_parent_claim_is_an_own_closure_object_only_once_final() {
         .get(&parent)
         .expect("the claim final at the first K_root");
     match dsm::economic::register::root_claim_naming(bytes, first_cells.root().routed().key()) {
-        Some(dsm::economic::claim_envelope::RegisteredEconomicClaim::ConditionalSofi(claim)) => {
+        Some(dsm::economic::claim_envelope::RegisteredEconomicClaim::ConditionalSofi(claim, _)) => {
             assert_eq!(
                 (claim.position, claim.fulfillment_id),
                 (first, admitted_first),
@@ -9581,71 +9592,5 @@ async fn an_online_payment_asks_the_nodes_the_same_whatever_else_the_network_car
     assert!(
         now * 100 <= was * 102,
         "one payment asked the five nodes {now} times after the network grew, {was} before"
-    );
-}
-
-/// The position of `peer` that `d` kept the highest state at, if any.
-fn kept_position_of(d: &TestDevice, peer: &TestDevice) -> Option<u64> {
-    d.enter();
-    crate::storage::client_db::economic_lineage::kept_state_below(
-        &peer.genesis,
-        &peer.device_id,
-        u64::MAX,
-    )
-    .expect("the kept state reads")
-    .map(|kept| kept.economic_position())
-}
-
-/// The rig run of 2026-11-22: a wallet's first payment after a while took
-/// 63–95 s to show, because the payer had made steps since and the receiver
-/// checked each of them (the owner's ruling of 2026-11-15) only once the
-/// payment came. On five real nodes A pays C five times while B, A's other
-/// contact, is idle; B's kept state of A stays where it was. The pass the
-/// background poller runs after each cycle walks B's contacts, and B then
-/// holds a state of A proved at least five positions further, so A's next
-/// payment to B is checked from there.
-///
-/// MUTATION CONTROL: with `walk_contacts` returning before its loop, B's kept
-/// position of A does not move and the second assertion is red.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn the_poller_walks_a_contact_forward_before_its_payment_arrives() {
-    let p = Pair::boot(500, 200).await;
-    let first = p.a.send(&p.b, 1).await;
-    assert!(first.success, "{:?}", first.error_message);
-    p.b.sync().await;
-    p.a.sync().await;
-
-    let mut c = TestDevice::create("C", 0x0C);
-    c.boot(&p.fleet).await;
-    p.a.add_and_establish(&c).await;
-    c.add_and_establish(&p.a).await;
-    let before = kept_position_of(&p.b, &p.a).expect("B kept a state of A");
-    for _ in 0..5 {
-        let sent = p.a.send(&c, 1).await;
-        assert!(sent.success, "{:?}", sent.error_message);
-        c.sync().await;
-        p.a.sync().await;
-    }
-    assert_eq!(
-        kept_position_of(&p.b, &p.a),
-        Some(before),
-        "B was idle while A paid C"
-    );
-
-    p.b.enter();
-    crate::sdk::economic_registers::walk_contacts().await;
-    let after = kept_position_of(&p.b, &p.a).expect("B kept a state of A");
-    assert!(
-        after >= before + 5,
-        "B's pass over its contacts proved A from {before} only to {after}"
-    );
-
-    let sent = p.a.send(&p.b, 1).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    p.b.sync().await;
-    assert!(
-        kept_position_of(&p.b, &p.a).expect("B kept a state of A") > after,
-        "B took A's payment"
     );
 }

@@ -102,6 +102,8 @@ def rules : List (Name × Name) := [
   (``HShiftLeft.hShiftLeft, ``Rule.u32Shl),
   (``HShiftRight.hShiftRight, ``Rule.u32Shr),
   (``UInt32.toUInt64, ``Rule.u32ToUInt64),
+  (``UInt32.toNat, ``Rule.u32ToNat),
+  (``Complement.complement, ``Rule.u32Not),
   (``UInt8.toUInt32, ``Rule.u8ToUInt32),
   (``UInt64.toUInt32, ``Rule.u64ToUInt32),
   (``UInt32.toUInt8, ``Rule.u32ToUInt8),

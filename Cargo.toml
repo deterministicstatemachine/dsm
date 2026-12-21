@@ -25,6 +25,9 @@ exclude = [
     # leanVM with the BLAKE3 instruction and the vault step (per-trade vault proofs): its own workspace, which Core
     # depends on by path.
     "research/leanvm",
+    # The economic engine (leanvm-e1), a vendored SDK-only copy at its own version: its own workspace, which the
+    # SDK depends on by path under feature econ-proof (research/leanvm_econ/VENDORED_FROM).
+    "research/leanvm_econ",
     "crates/dsm-android-anchor",
     # Host bench tool (native serialport dep); built, linted and tested in its own CI step.
     "crates/dsm-anchor-bench",

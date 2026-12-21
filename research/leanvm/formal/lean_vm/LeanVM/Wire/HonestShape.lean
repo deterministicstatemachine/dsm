@@ -305,7 +305,8 @@ theorem noOpen_verifyFlockZerocheck (logN : ℕ) : NoOpen (verifyFlockZerocheck 
   exact NoOpen.bind noOpen_readE fun _ ↦ NoOpen.bind noOpen_readE fun _ ↦ noOpen_ret _
 
 /-- Flock's lincheck commits and opens nothing (research build). -/
-theorem noOpen_verifyFlockLincheck (zc : FlockZerocheck) : NoOpen (verifyFlockLincheck zc) := by
+theorem noOpen_verifyFlockLincheck (zc : FlockZerocheck) (instances : ℕ) :
+    NoOpen (verifyFlockLincheck zc instances) := by
   unfold verifyFlockLincheck
   simp only [VerifierProgram.bind_eq, VerifierProgram.pure_eq]
   refine NoOpen.bind (noOpen_grind _) fun _ ↦ NoOpen.bind noOpen_sampleE fun _ ↦ ?_
@@ -318,7 +319,7 @@ theorem noOpen_flockPhase (layout : Layout) : NoOpen (flockPhase layout) := by
   unfold flockPhase verifyFlock
   simp only [VerifierProgram.bind_eq, VerifierProgram.pure_eq, VerifierProgram.bind_assoc]
   exact NoOpen.bind (noOpen_verifyFlockZerocheck _) fun zc ↦
-    NoOpen.bind (noOpen_verifyFlockLincheck zc) fun _ ↦ noOpen_ret _
+    NoOpen.bind (noOpen_verifyFlockLincheck zc _) fun _ ↦ noOpen_ret _
 
 /-- The phases between the stack's commitment and the stacked opening. -/
 def claimsPhase (layout : Layout) (publicInput : Digest) : VerifierProgram (List StackClaim) := do
@@ -328,8 +329,9 @@ def claimsPhase (layout : Layout) (publicInput : Digest) : VerifierProgram (List
   let (claims, keccakPoint, keccakSlices) ← keccakPhaseClaims layout (claims ++ publicClaims)
   let (flockPoint, flockSlices) ← flockPhase layout
   let rings ← ringSwitch [(keccakPoint, keccakSlices), (flockPoint, flockSlices)]
-  return List.zipWith (fun region (target, weight) ↦ ringSwitchClaim layout region target weight)
-      [qkeccak, qflock] rings ++
+  return List.zipWith (fun (region, slotBits) (target, weight) ↦
+        ringSwitchClaim layout region slotBits target weight)
+      [(qkeccak, qkeccakSlotBits), (qflock, qflockSlotBits)] rings ++
     claims.map (·.stackClaim layout)
 
 theorem noOpen_claimsPhase (layout : Layout) (pi : Digest) : NoOpen (claimsPhase layout pi) := by

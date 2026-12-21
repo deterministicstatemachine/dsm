@@ -26,6 +26,41 @@ theorem flowAtom_pops {a : Atom} (h : flowAtom a = false) (rd : Reader) (σ : Va
   case hint hc => cases hc <;> simp_all [flowAtom, coreFlow, Atom.pops, Core.Hint.pops]
   all_goals rfl
 
+/-- **The call site of a frame cell, by its key** (`B2C.Site.keys`): the site there, of these
+values, whose callee is `f` or a fused dispatch's (`""`). -/
+theorem AlignCtx.siteAt_some_iff {X : AlignCtx} {q : ℕ} {f : String} {args rets : List V} {s : B2C.Site} :
+    X.siteAt q f args rets = some s ↔ getF X.sites q = some s ∧ s.args = args.map (·.idx) ∧
+      s.rets = rets.map (·.idx) ∧ (s.f.isEmpty || s.f == f) = true := by
+  unfold AlignCtx.siteAt
+  split
+  · rename_i s' hs'
+    rw [hs']
+    cases hk : s'.keys f (args.map (·.idx)) (rets.map (·.idx))
+    · simp only [Bool.cond_false, reduceCtorEq, false_iff, not_and, Option.some.injEq]
+      rintro rfl ha hr hf
+      simp [B2C.Site.keys, ha, hr, hf] at hk
+    · simp only [Bool.cond_true, Option.some.injEq]
+      simp only [B2C.Site.keys, Bool.and_eq_true, beq_iff_eq] at hk
+      constructor
+      · rintro rfl; exact ⟨rfl, hk.1.2, hk.2, hk.1.1⟩
+      · rintro ⟨rfl, -⟩; rfl
+  · rename_i hs'
+    simp [hs']
+
+/-- A fused dispatch's site (callee `""`) is the site of a call of any callee with its values. -/
+theorem AlignCtx.siteAt_dsp {X : AlignCtx} {q : ℕ} {f : String} {args rets : List V} {s : B2C.Site}
+    (h : X.siteAt q "" args rets = some s) : X.siteAt q f args rets = some s := by
+  rw [AlignCtx.siteAt_some_iff] at h ⊢
+  obtain ⟨h1, h2, h3, h4⟩ := h
+  refine ⟨h1, h2, h3, ?_⟩
+  have he : s.f.isEmpty = true := by
+    cases hs : s.f.isEmpty
+    · rw [hs, Bool.false_or, beq_iff_eq] at h4
+      rw [h4] at hs
+      exact absurd hs (by decide)
+    · rfl
+  rw [he, Bool.true_or]
+
 variable {X : AlignCtx} {body : List Stmt} {code : List OffsetInstruction}
   {d : ℕ × ℕ × List (ℕ × List Prover.Exec.Hint)} {ent : String → ℕ} {al : String → ℕ → Option (List Stmt)}
 
@@ -70,7 +105,7 @@ theorem ite_step {i oc od of : ℕ} {tabs : List (ℕ × Zip × ℕ)} {z : Zip} 
 theorem call_step {i oc od of : ℕ} {tabs : List (ℕ × Zip × ℕ)} {z : Zip} {f : String} {args rets : List V}
     {ss : List Stmt} {r : Option Zip × List (ℕ × Zip)} (hr : insStep X i (.jump oc od of) tabs z = some r)
     (hz : z.cur = .call f args rets :: ss) (hzero : X.zeroAt oc = false) (hfwd : fwdJ X i oc od of = false) :
-    X.nzAt oc = true ∧ ∃ s t c o, X.siteAt of args rets = some s ∧ X.pcAt od = some t ∧ X.entOk t f = true ∧
+    X.nzAt oc = true ∧ ∃ s t c o, X.siteAt of f args rets = some s ∧ X.pcAt od = some t ∧ X.entOk t f = true ∧
       normZ X.fuel (z.next ss) = some c ∧ X.fwdOff i s.r = some o ∧ r = (none, [(o, c)]) := by
   simp only [insStep, jumpStep, hzero, hfwd, Bool.cond_false, headStep, hz] at hr
   split at hr
@@ -90,7 +125,7 @@ theorem callIf_step {i oc od of : ℕ} {tabs : List (ℕ × Zip × ℕ)} {z : Zi
     (hz : z.cur = .callIf c f args :: ss) (hzero : X.zeroAt oc = false) (hfwd : fwdJ X i oc od of = false) :
     X.locAt c.idx = oc ∧ ∃ t ca, X.pcAt od = some t ∧ X.entOk t f = true ∧ normZ X.fuel (z.next ss) = some ca ∧
       r = (some ca, []) ∧ ((X.nextAt of = true ∧ retNil ca.pos = true) ∨
-        (X.nextAt of = false ∧ ∃ s, X.siteAt of args [] = some s ∧ s.r = X.entry + i + 1)) := by
+        (X.nextAt of = false ∧ ∃ s, X.siteAt of f args [] = some s ∧ s.r = X.entry + i + 1)) := by
   simp only [insStep, jumpStep, hzero, hfwd, Bool.cond_false, headStep, hz] at hr
   cases hb : Nat.beq (X.locAt c.idx) oc <;> simp only [hb, Bool.cond_true, Bool.cond_false] at hr
   · cases hr
@@ -139,7 +174,7 @@ theorem dispatch_step {i oc od of : ℕ} {tabs : List (ℕ × Zip × ℕ)} {z : 
     {args rets : List V} {ss : List Stmt} {r : Option Zip × List (ℕ × Zip)}
     (hr : insStep X i (.jump oc od of) tabs z = some r) (hz : z.cur = .dispatch x fs args rets :: ss)
     (hzero : X.zeroAt oc = false) (hfwd : fwdJ X i oc od of = false) :
-    X.nzAt oc = true ∧ od ≠ 0 ∧ ∃ s c o, X.siteAt of args rets = some s ∧ s.tgt = od ∧
+    X.nzAt oc = true ∧ od ≠ 0 ∧ ∃ s c o, X.siteAt of "" args rets = some s ∧ s.tgt = od ∧
       normZ X.fuel (z.next ss) = some c ∧ X.fwdOff i s.r = some o ∧ r = (none, [(o, c)]) := by
   simp only [insStep, jumpStep, hzero, hfwd, Bool.cond_false, headStep, hz] at hr
   split at hr

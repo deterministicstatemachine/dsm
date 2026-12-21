@@ -467,7 +467,7 @@ theorem vs_callsMatch {bytecode : List K} (hbl : bytecode.length = 2 ^ 23) {seed
     rw [pr (j := 3) (k := 0) (a := 274) (by norm_num) (by decide) rfl, hr3, p4]; rfl
   · -- `grind_check__L15`
     refine ⟨rfl, rfl, fun _ ↦ ⟨?_, vs_rets' hl bs outs (j := 5) (rs := []) (by norm_num) rfl (by rw [O.o5]; simp)⟩⟩
-    show [σ (.n (val% «verify_sub» "nxt[1]@3")), σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s1#1"))] = [cellsOfState S.oodSt false 1, ptr sqE * gen ^ winTabAt]
+    show [σ (.n (val% «verify_sub» "nxt[1]@3")), σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s1#1"))] = [cellsOfState S.oodSt false 1, ptr sqE * gen ^ winTabAt]
     rw [V.oodCell, V.tabs 302 (by simp)]
   · -- `squeeze_point_from`
     have hl6 : S.sZ.cap.length = 5 := vs_squeezeN_capLen _ _ (by simp [capOf])
@@ -580,7 +580,7 @@ theorem vs_callsMatch {bytecode : List K} (hbl : bytecode.length = 2 ^ 23) {seed
   · -- `grind_check__L13`
     refine ⟨rfl, rfl, fun _ ↦ ⟨?_, vs_rets' hl bs outs (j := 12) (rs := []) (by norm_num) rfl
       (by rw [O.o12]; simp)⟩⟩
-    show [σ (.n (val% «verify_sub» "nxt[1]@20")), σ (.n (val% «verify_sub» "s63.i0:fs_grind_squeeze.s0.e.s0.e.s1#1"))] = [cellsOfState S.ringSt false 1, ptr sqE * gen ^ winTabAt]
+    show [σ (.n (val% «verify_sub» "nxt[1]@20")), σ (.n (val% «verify_sub» "s72.i0:fs_grind_squeeze.s0.e.s0.e.s1#1"))] = [cellsOfState S.ringSt false 1, ptr sqE * gen ^ winTabAt]
     rw [V.ringCell, V.tabs 602 (by simp)]
   · -- `ring_switch_target`
     refine ⟨rfl, rfl, fun _ ↦ ⟨?_, vs_rets' hl bs outs (j := 13) (by norm_num) rfl

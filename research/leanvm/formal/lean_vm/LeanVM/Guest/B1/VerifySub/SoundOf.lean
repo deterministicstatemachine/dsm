@@ -302,7 +302,7 @@ theorem verify_sub_sound_of (hos : Whir.open_stacked_sound_w_Spec Whir.open_stac
     rw [F.h578, e567]; ring
   have e595' : σ (.n (val% «verify_sub» "cursor@4")) = σ (.n (val% «verify_sub» "stream")) * gen ^ (13 + F.xsG.length + F.xsT.length + xsK.length) := by
     rw [e595, e578]; ring
-  have r11 : ReadsAt L.read (σ (.n (val% «verify_sub» "stream"))) (vsWords σ ++ [σ (.n (val% «verify_sub» "x@9")), σ (.n (val% «verify_sub» "x@10"))] ++ [σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))]) := by
+  have r11 : ReadsAt L.read (σ (.n (val% «verify_sub» "stream"))) (vsWords σ ++ [σ (.n (val% «verify_sub» "x@9")), σ (.n (val% «verify_sub» "x@10"))] ++ [σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))]) := by
     intro k hk
     simp only [vsWords, List.cons_append, List.nil_append, List.length_cons, List.length_nil] at hk
     interval_cases k
@@ -318,26 +318,26 @@ theorem verify_sub_sound_of (hos : Whir.open_stacked_sound_w_Spec Whir.open_stac
     · exact F.w271.1
     · exact F.hn283
   have r13 : ReadsAt L.read (σ (.n (val% «verify_sub» "stream")))
-      (vsWords σ ++ [σ (.n (val% «verify_sub» "x@9")), σ (.n (val% «verify_sub» "x@10"))] ++ [σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))] ++ [F.v, F.nn]) := by
+      (vsWords σ ++ [σ (.n (val% «verify_sub» "x@9")), σ (.n (val% «verify_sub» "x@10"))] ++ [σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))] ++ [F.v, F.nn]) := by
     refine readsAt_append.2 ⟨r11, fun k hk ↦ ?_⟩
-    rw [show (vsWords σ ++ [σ (.n (val% «verify_sub» "x@9")), σ (.n (val% «verify_sub» "x@10"))] ++ [σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))]).length = 11 from rfl,
+    rw [show (vsWords σ ++ [σ (.n (val% «verify_sub» "x@9")), σ (.n (val% «verify_sub» "x@10"))] ++ [σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))]).length = 11 from rfl,
       ← F.h312]
     simp only [List.length_cons, List.length_nil] at hk
     interval_cases k
     · exact F.hv312
     · exact F.hnn
   have rG := readsAt_append.2 ⟨r13, by
-    rw [show (vsWords σ ++ [σ (.n (val% «verify_sub» "x@9")), σ (.n (val% «verify_sub» "x@10"))] ++ [σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))] ++ [F.v, F.nn]).length = 13
+    rw [show (vsWords σ ++ [σ (.n (val% «verify_sub» "x@9")), σ (.n (val% «verify_sub» "x@10"))] ++ [σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))] ++ [F.v, F.nn]).length = 13
       from rfl, ← e320]; exact F.hxsG⟩
   have rT := readsAt_append.2 ⟨rG, by
-    rw [List.length_append, show (vsWords σ ++ [σ (.n (val% «verify_sub» "x@9")), σ (.n (val% «verify_sub» "x@10"))] ++ [σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))] ++
+    rw [List.length_append, show (vsWords σ ++ [σ (.n (val% «verify_sub» "x@9")), σ (.n (val% «verify_sub» "x@10"))] ++ [σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))] ++
       [F.v, F.nn]).length = 13 from rfl, ← e567]; exact F.hxsT⟩
   have rK := readsAt_append.2 ⟨rT, by
     rw [List.length_append, List.length_append, show (vsWords σ ++ [σ (.n (val% «verify_sub» "x@9")), σ (.n (val% «verify_sub» "x@10"))] ++
-      [σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))] ++ [F.v, F.nn]).length = 13 from rfl, ← e578]; exact hxsK⟩
-  have rR := (readsAt_append (ys := [σ (.n (val% «verify_sub» "s63.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))])).2 ⟨rK, by
+      [σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))] ++ [F.v, F.nn]).length = 13 from rfl, ← e578]; exact hxsK⟩
+  have rR := (readsAt_append (ys := [σ (.n (val% «verify_sub» "s72.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))])).2 ⟨rK, by
     rw [List.length_append, List.length_append, List.length_append, show (vsWords σ ++
-      [σ (.n (val% «verify_sub» "x@9")), σ (.n (val% «verify_sub» "x@10"))] ++ [σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))] ++ [F.v, F.nn]).length = 13 from rfl, ← e595']
+      [σ (.n (val% «verify_sub» "x@9")), σ (.n (val% «verify_sub» "x@10"))] ++ [σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))] ++ [F.v, F.nn]).length = 13 from rfl, ← e595']
     intro k hk
     simp only [List.length_cons, List.length_nil] at hk
     interval_cases k
@@ -373,8 +373,8 @@ theorem verify_sub_sound_of (hos : Whir.open_stacked_sound_w_Spec Whir.open_stac
     ⟨F.bus.bytecodePoint, σ (.n (val% «verify_sub» "bc_value"))⟩, F.hseed, F.hpi, ?_, hcells, ?_⟩
   · show (F.bus.bytecodePoint).length = 23
     rw [F.hbp, List.length_append, htake, F.hslL]; rfl
-  · have hπ : vsPiOf L.read σ V = ⟨vsWords σ ++ [σ (.n (val% «verify_sub» "x@9")), σ (.n (val% «verify_sub» "x@10"))] ++ [σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")), F.v] ++
-        [F.nn] ++ F.xsG ++ F.xsT ++ xsK ++ [σ (.n (val% «verify_sub» "s63.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))] ++
+  · have hπ : vsPiOf L.read σ V = ⟨vsWords σ ++ [σ (.n (val% «verify_sub» "x@9")), σ (.n (val% «verify_sub» "x@10"))] ++ [σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")), F.v] ++
+        [F.nn] ++ F.xsG ++ F.xsT ++ xsK ++ [σ (.n (val% «verify_sub» "s72.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))] ++
         (vsOsW L.read V ((Tables.layoutOf bytecode F.logMem F.rowsN).stackLog - Whir.minOpenLog) F.lir (vsOsArgs σ) (vsOsRets σ)).1,
         (vsOsW L.read V ((Tables.layoutOf bytecode F.logMem F.rowsN).stackLog - Whir.minOpenLog) F.lir (vsOsArgs σ) (vsOsRets σ)).2⟩ := by
       have hrate : rateOf (σ (.n (val% «verify_sub» "rate_sel"))) = F.lir := by

@@ -113,11 +113,11 @@ theorem mark_kid {m : ℕ} (h0 : (segsOf σ Kr).a 0 ≤ m) (hm : m < LXS σ + LS
 
 variable {bytecode : List K} {wX : List E → LeanXmss.Signature} {wS : E → Sphincs.Signature}
   {wD : List E → List E → LeanVM.Da.MatrixWitness} {wV : List E → Proof}
-  {wA : List E → BatchingHints}
+  {wA : List E → BatchingHints} {wVs : List E → Vault.StepWitness}
 
 /-- **Every raw leanXMSS signature verifies its claim.** -/
 theorem xmss_raw_verify (hm : MemOk rd) (cw : CalleesWC bytecode C rd (σ (.n (val% «main» "byte_bits"))) wX wS wD wV wA) :
-    ∀ raw ∈ (decWit σ rd wX wS wD wV wA).xmssSignatures,
+    ∀ raw ∈ (decWit σ rd wX wS wD wV wA wVs).xmssSignatures,
       LeanXmss.verifyWithKeccak raw.1.1 raw.1.2 raw.2 = true := by
   have hT := MF.total.2
   have eX : LXS σ = lg σ 0 + lg σ 1 := rfl
@@ -140,7 +140,7 @@ theorem xmss_raw_verify (hm : MemOk rd) (cw : CalleesWC bytecode C rd (σ (.n (v
 
 /-- **Every raw leanSPHINCS signature verifies its claim.** -/
 theorem sphincs_raw_verify (cw : CalleesWC bytecode C rd (σ (.n (val% «main» "byte_bits"))) wX wS wD wV wA) :
-    ∀ raw ∈ (decWit σ rd wX wS wD wV wA).sphincsSignatures,
+    ∀ raw ∈ (decWit σ rd wX wS wD wV wA wVs).sphincsSignatures,
       Sphincs.verifyWithKeccak raw.1.1 raw.1.2 raw.2 = true := by
   have hT := MF.total.2
   have eX : LXS σ = lg σ 0 + lg σ 1 := rfl
@@ -169,8 +169,8 @@ include hK
 /-- **Every declared leanXMSS claim is a raw signature's or in a child's list.** -/
 theorem xmss_covered :
     ∀ claim ∈ (decStmt σ rd).claims.xmss,
-      claim ∈ (decWit σ rd wX wS wD wV wA).xmssSignatures.map (·.1) ∨
-        ∃ child ∈ (decWit σ rd wX wS wD wV wA).children, claim ∈ child.statement.claims.xmss := by
+      claim ∈ (decWit σ rd wX wS wD wV wA wVs).xmssSignatures.map (·.1) ∨
+        ∃ child ∈ (decWit σ rd wX wS wD wV wA wVs).children, claim ∈ child.statement.claims.xmss := by
   have hT := MF.total.2
   have eX : LXS σ = lg σ 0 + lg σ 1 := rfl
   have eS : LSS σ = lg σ 3 + lg σ 4 := rfl
@@ -208,8 +208,8 @@ theorem xmss_covered :
 /-- **Every declared leanSPHINCS claim is a raw signature's or in a child's list.** -/
 theorem sphincs_covered :
     ∀ claim ∈ (decStmt σ rd).claims.sphincs,
-      claim ∈ (decWit σ rd wX wS wD wV wA).sphincsSignatures.map (·.1) ∨
-        ∃ child ∈ (decWit σ rd wX wS wD wV wA).children,
+      claim ∈ (decWit σ rd wX wS wD wV wA wVs).sphincsSignatures.map (·.1) ∨
+        ∃ child ∈ (decWit σ rd wX wS wD wV wA wVs).children,
           claim ∈ child.statement.claims.sphincs := by
   have hT := MF.total.2
   have eX : LXS σ = lg σ 0 + lg σ 1 := rfl
@@ -249,7 +249,7 @@ theorem sphincs_covered :
 
 /-- **The decoded witness holds the decoded signature claims** (`SignatureClaimsHeld`). -/
 theorem signatures_held (hm : MemOk rd) (cw : CalleesWC bytecode C rd (σ (.n (val% «main» "byte_bits"))) wX wS wD wV wA) :
-    SignatureClaimsHeld (decStmt σ rd) (decWit σ rd wX wS wD wV wA) :=
+    SignatureClaimsHeld (decStmt σ rd) (decWit σ rd wX wS wD wV wA wVs) :=
   ⟨xmss_raw_verify MF hW hm cw, sphincs_raw_verify MF hW cw, xmss_covered MF hK hW,
     sphincs_covered MF hK hW⟩
 
@@ -258,19 +258,20 @@ omit hK hW in
 decoded matrix opens; without it, zeros or a child's. -/
 theorem da_rel {bytecode : List K} {wX : List E → LeanXmss.Signature} {wS : E → Sphincs.Signature}
     {wD : List E → List E → LeanVM.Da.MatrixWitness} {wV : List E → Proof} {wA : List E → BatchingHints}
+    {wVs : List E → Vault.StepWitness}
     (cw : CalleesWC bytecode C rd (σ (.n (val% «main» "byte_bits"))) wX wS wD wV wA) :
-    (∀ c m, (decWit σ rd wX wS wD wV wA).daMatrix = some (c, m) →
+    (∀ c m, (decWit σ rd wX wS wD wV wA wVs).daMatrix = some (c, m) →
       (decStmt σ rd).claims.daDigest = daClaimDigest c ∧ m.Opens c.daRoot c.membershipChallenge) ∧
-    ((decWit σ rd wX wS wD wV wA).daMatrix = none → (decStmt σ rd).claims.daDigest = zeroDigest ∨
-      ∃ c ∈ (decWit σ rd wX wS wD wV wA).children,
+    ((decWit σ rd wX wS wD wV wA wVs).daMatrix = none → (decStmt σ rd).claims.daDigest = zeroDigest ∨
+      ∃ c ∈ (decWit σ rd wX wS wD wV wA wVs).children,
         c.statement.claims.daDigest = (decStmt σ rd).claims.daDigest) := by
-  have eD : (decStmt σ rd).claims.daDigest = daDigestAt rd σ (lg σ 405) := by
+  have eD : (decStmt σ rd).claims.daDigest = daDigestAt rd σ (lg σ (val% «main» "da_pick")) := by
     unfold decStmt; simp only [gLog_lg]
   obtain ⟨-, hpl, hp1⟩ := MF.pick
   have h7 := MF.direct.2
   have hown := MF.own
   by_cases hd : lg σ 7 = 1
-  · have hdec : (decWit σ rd wX wS wD wV wA).daMatrix =
+  · have hdec : (decWit σ rd wX wS wD wV wA wVs).daMatrix =
         some (dvClaim σ, wD [σ (.n (val% «main» "byte_bits"))] [σ (.n (val% «main» "root_0")), σ (.n (val% «main» "root_1")), σ (.n (val% «main» "z"))]) := by
       unfold decWit; simp only [nDirect_eq, hd, ↓reduceIte]
     refine ⟨fun c m h => ?_, fun h => (by rw [hdec] at h; cases h)⟩
@@ -299,15 +300,15 @@ theorem da_rel {bytecode : List K} {wX : List E → LeanXmss.Signature} {wS : E 
     simp only [List.flatMap_cons, List.flatMap_nil, List.append_nil, e0, List.append_assoc]
     rfl
   · have hd0 : lg σ 7 = 0 := by omega
-    have hdec : (decWit σ rd wX wS wD wV wA).daMatrix = none := by
+    have hdec : (decWit σ rd wX wS wD wV wA wVs).daMatrix = none := by
       unfold decWit; simp only [nDirect_eq, hd, ↓reduceIte]
     refine ⟨fun c m h => (by rw [hdec] at h; cases h), fun _ => ?_⟩
-    rcases Nat.lt_or_ge (lg σ 405) (lg σ 6) with hlt | hge
+    rcases Nat.lt_or_ge (lg σ (val% «main» "da_pick")) (lg σ 6) with hlt | hge
     · show _ ∨ ∃ c ∈ (List.range (nKids σ)).map (decKid rd σ wV), _
-      refine Or.inr ⟨decKid rd σ wV (lg σ 405),
-        List.mem_map.mpr ⟨lg σ 405, List.mem_range.mpr (by rw [nKids_eq]; exact hlt), rfl⟩, ?_⟩
+      refine Or.inr ⟨decKid rd σ wV (lg σ (val% «main» "da_pick")),
+        List.mem_map.mpr ⟨lg σ (val% «main» "da_pick"), List.mem_range.mpr (by rw [nKids_eq]; exact hlt), rfl⟩, ?_⟩
       rw [eD]; rfl
-    · have hpe : lg σ 405 = lg σ 6 := by omega
+    · have hpe : lg σ (val% «main» "da_pick") = lg σ 6 := by omega
       obtain ⟨z0, z1⟩ := MF.daz hd0
       rw [hown, loadHolds_gen_pow_iff, Nat.add_zero] at z0
       rw [hown, loadHolds_gen_pow_iff] at z1

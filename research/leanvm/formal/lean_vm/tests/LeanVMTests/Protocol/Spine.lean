@@ -97,7 +97,7 @@ def badBalanceSum : Column 3 := ⟨#v[0, 0, 1, 1, 1, 0, 0, 0]⟩
 #guard (toy.column honest ⟨0, 0⟩).values = #v[1, 1]
 #guard (toy.column honest ⟨0, 2⟩).values = #v[1, 0]
 #guard toy.row honest 0 1 = ![1, 1, 0]
-#guard boolIndex (toy.layout.extend ⟨0, 2⟩ (boolVec (1 : Fin 2))) = (5 : Fin 8)
+#guard boolIndex (Toy.layout.extend ⟨0, 2⟩ (boolVec (1 : Fin 2))) = (5 : Fin 8)
 
 -- One pushed tuple per row of the table, one pulled tuple per row of the boundary block; the
 -- separator slot is `0`, slot 1 carries column 0, the other slots are zero.

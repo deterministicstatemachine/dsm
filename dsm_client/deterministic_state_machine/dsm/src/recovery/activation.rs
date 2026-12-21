@@ -44,8 +44,6 @@ fn seal_fixed32(b: &[u8], field: &str) -> Result<[u8; 32], DsmError> {
 
 const EVIDENCE_ROOT_DOMAIN: TaggedHashDomain<'static> =
     crate::common::domain_tags::TAG_DSM_RECOVERY_ACK_ROOT;
-const ACTIVATION_DOMAIN: TaggedHashDomain<'static> =
-    crate::common::domain_tags::TAG_DSM_RECOVERY_ACTIVATION;
 
 /// Commit to the complete, ordered set of per-counterparty evidence outcomes
 /// (sorted by counterparty id): each entry is `(counterparty_devid, verified_tip)`.
@@ -81,26 +79,6 @@ pub struct RecoveryActivationSeal {
 }
 
 impl RecoveryActivationSeal {
-    /// Deterministic digest binding the whole seal.
-    pub fn activation_digest(&self) -> [u8; 32] {
-        let mut h = dsm_domain_hasher(ACTIVATION_DOMAIN);
-        for f in [
-            &self.genesis_id,
-            &self.old_device_id,
-            &self.new_device_id,
-            &self.recovery_intent_digest,
-            &self.tombstone_proposal_digest,
-            &self.contact_set_commit,
-            &self.evidence_root,
-            &self.final_per_device_smt_root,
-            &self.final_receipt_roll,
-        ] {
-            h.update(f);
-        }
-        h.update(&self.synced_contact_count.to_le_bytes());
-        *h.finalize().as_bytes()
-    }
-
     /// Serialize to canonical protobuf bytes.
     pub fn to_bytes(&self) -> Vec<u8> {
         RecoveryActivationSealProto {

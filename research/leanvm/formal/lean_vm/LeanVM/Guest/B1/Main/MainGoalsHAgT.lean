@@ -32,18 +32,17 @@ theorem mainGoalAgT (cert : String → V → ℕ)
       CompleteAtDT fs cert 20 "aggregate_claims" (hLmain fs fp seed s w)
         [gen ^ (hm fs fp seed s w).nc, (hm fs fp seed s w).a394, (hm fs fp seed s w).a400,
           (hm fs fp seed s w).a406, (hm fs fp seed s w).a417,
-          (hm fs fp seed s w).et * word 133823759239872512 0] (Returns [])
+          (hm fs fp seed s w).et * word 1070590073918980096 0] (Returns [])
         (aggHonest (hm fs fp seed s w).nc) := by
   intro hnc
   have hnc' : w.children.length ≠ 0 := hnc
   have hne : w.children ≠ [] := fun h => hnc' (by rw [h, List.length_nil])
   have hb := (nodeRel_iff.mp hrel).2.2.2.2
   simp only [hne, ↓reduceIte] at hb
+  replace hb := hb.2
   have hlog : Nat.log2 bytecode.length = bytecodeVars := by rw [hbl, Nat.log2_two_pow]
   have hrl : w.batchingHints.sumcheckMessages.length = 23 := by
-    have hpt : s.deferredClaim.bytecodePoint.length = 23 := by rw [hrel.hasBytecodeShape, hlog]
-    rw [(batch_out hb).1, aggOut, aggRun, bsRun_len] at hpt
-    exact hpt
+    rw [(hrel.rounds hne).1, hlog]; rfl
   have hdst := mem_hLmain fs fp seed s w (i := 9) (by omega)
   simp only [hOwn, List.getD_cons_succ, List.getD_cons_zero] at hdst
   have := aggregate_claims_completeAtT fs cert (m := w.children.length) (by omega)

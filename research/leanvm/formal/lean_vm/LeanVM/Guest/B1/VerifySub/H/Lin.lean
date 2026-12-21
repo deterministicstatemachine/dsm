@@ -68,15 +68,15 @@ theorem subOf_mid {L : Main.Layout} {b : ℕ} {P X R : List E} (hq : (b, P ++ X 
 
 /-! ## The exponent tables -/
 
-theorem expTabAll_prefix : expTabAllWords.take 236 = expTableWords := by
+theorem expTabAll_prefix : expTabAllWords.take 239 = expTableWords := by
   apply List.ext_getElem (by simp [length_expTabAllWords, expTableWords, length_etWordsN])
   intro k h1 h2
   simp only [List.getElem_take]
-  have hk : k < 236 := by simp at h1; omega
+  have hk : k < 239 := by simp at h1; omega
   rw [← List.getD_eq_getElem _ 0, expTabAllWords_getD, ite_eq_left_of_eq_true _ _ (eq_true (by omega)),
     expTabWord, ite_eq_left_of_eq_true _ _ (eq_true hk), List.getD_eq_getElem _ _ h2]
 
-theorem expTabAll_win : (expTabAllWords.drop 236).take (2 ^ winTabBits) =
+theorem expTabAll_win : (expTabAllWords.drop 239).take (2 ^ winTabBits) =
     (List.range (2 ^ winTabBits)).map eOfNat := by
   apply List.ext_getElem (by simp [length_expTabAllWords, winTabBits])
   intro k h1 h2
@@ -86,15 +86,15 @@ theorem expTabAll_win : (expTabAllWords.drop 236).take (2 ^ winTabBits) =
   rw [← List.getD_eq_getElem _ 0, expTabAllWords_getD, ite_eq_left_of_eq_true _ _ (eq_true (by omega)),
     expTabWord, ite_eq_right_of_eq_false _ _ (eq_false (by omega)), Nat.add_sub_cancel_left]
 
-theorem expTabAll_W : expTabAllWords.take (236 + 2 ^ winTabBits) = Tables.expTableWordsW := by
-  have hl : expTableWords.length = 236 := by simp [expTableWords, length_etWordsN]
+theorem expTabAll_W : expTabAllWords.take (239 + 2 ^ winTabBits) = Tables.expTableWordsW := by
+  have hl : expTableWords.length = 239 := by simp [expTableWords, length_etWordsN]
   apply List.ext_getElem (by rw [Tables.length_expTableWordsW]; simp [length_expTabAllWords, winTabBits])
   intro k h1 h2
   simp only [List.getElem_take]
-  have hk2 : k < 2284 := by simp [length_expTabAllWords, winTabBits] at h1; omega
+  have hk2 : k < 2287 := by simp [length_expTabAllWords, winTabBits] at h1; omega
   rw [← List.getD_eq_getElem _ 0, expTabAllWords_getD, ite_eq_left_of_eq_true _ _ (eq_true hk2),
     expTabWord]
-  by_cases hk : k < 236
+  by_cases hk : k < 239
   · rw [ite_eq_left_of_eq_true _ _ (eq_true hk)]
     simp only [Tables.expTableWordsW]
     rw [List.getElem_append_left (by omega), List.getD_eq_getElem _ _ (by omega)]
@@ -105,14 +105,14 @@ theorem expTabAll_W : expTabAllWords.take (236 + 2 ^ winTabBits) = Tables.expTab
 
 /-- A section of the caller's exponent tables at `off`. -/
 theorem subOf_exp {Lin : Main.Layout} {sqE : ℕ} (hexp : ∀ q ∈ vsExpLin sqE, q ∈ Lin) (off : ℕ)
-    (ys : List E) (hl : off + ys.length ≤ 2284)
+    (ys : List E) (hl : off + ys.length ≤ 2287)
     (hy : ys = (expTabAllWords.drop off).take ys.length) : SubOf Lin (sqE + off, ys) :=
   subOf_slice (hexp _ List.mem_cons_self) off ys (by rw [length_expTabAllWords]; exact hl) hy
 
 theorem subOf_expTableWords {Lin : Main.Layout} {sqE : ℕ}
     (hexp : ∀ q ∈ vsExpLin sqE, q ∈ Lin) : SubOf Lin (sqE, expTableWords) := by
   have := subOf_exp hexp 0 expTableWords (by simp [expTableWords, length_etWordsN])
-    (by rw [List.drop_zero, show expTableWords.length = 236 by
+    (by rw [List.drop_zero, show expTableWords.length = 239 by
       simp [expTableWords, length_etWordsN], expTabAll_prefix])
   simpa using this
 
@@ -124,7 +124,7 @@ theorem subOf_expTableWordsW {Lin : Main.Layout} {sqE : ℕ}
 
 theorem subOf_winTab {Lin : Main.Layout} {sqE : ℕ} (hexp : ∀ q ∈ vsExpLin sqE, q ∈ Lin) :
     SubOf Lin (sqE + winTabAt, winTabWords) :=
-  subOf_exp hexp 236 winTabWords (by simp [winTabWords, winTabBits])
+  subOf_exp hexp 239 winTabWords (by simp [winTabWords, winTabBits])
     (by rw [show winTabWords.length = 2 ^ winTabBits by simp [winTabWords], expTabAll_win]; rfl)
 
 /-! ## The stream -/

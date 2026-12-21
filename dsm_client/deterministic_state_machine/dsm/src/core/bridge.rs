@@ -61,11 +61,6 @@ pub fn install_app_router(router: Arc<dyn AppRouter>) -> Result<(), DsmError> {
     Ok(())
 }
 
-/// Get the installed application router.
-pub fn get_app_router() -> Option<Arc<dyn AppRouter>> {
-    APP_ROUTER.read().ok()?.clone()
-}
-
 #[inline]
 fn app_router() -> Option<Arc<dyn AppRouter>> {
     APP_ROUTER.read().ok()?.clone()

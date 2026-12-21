@@ -1,0 +1,7 @@
+# Repository-wide Cargo configuration; read by every build under this folder, the nested workspaces' included.
+# x86_64 Linux hosts (CI runners, app hosts, developer machines): the economic and vault provers' binary-field
+# multiply and hashing take their AES-NI, carry-less multiply and AVX2 paths only when the build enables them; without
+# them a proof takes the portable path, minutes instead of seconds on a CI runner (2026-12-21: one reserve step
+# took 3 min 20 s). Every x86_64 CPU since 2013 has these; one without them cannot run a library built this way.
+[target.x86_64-unknown-linux-gnu]
+rustflags = ["-C", "target-feature=+aes,+pclmulqdq,+ssse3,+avx2"]

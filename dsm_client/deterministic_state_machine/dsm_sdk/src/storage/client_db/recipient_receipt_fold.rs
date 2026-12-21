@@ -420,21 +420,11 @@ pub struct AcceptedTransition {
     pub recipient_device: [u8; 32],
 }
 
-/// Persist the accepted-transition marker (idempotent for the identical record;
-/// FAILS CLOSED if a different marker already exists for the same consumed parent).
-/// The caller MUST write this in the SAME durable step as the recipient's canonical
-/// tip advance so a crash cannot leave "applied" without the exact marker.
-pub fn record_accepted_transition(m: &AcceptedTransition) -> Result<()> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    record_accepted_transition_in_tx(&conn, m)
-}
-
-/// Marker insert against a caller-supplied connection/transaction — used by the
-/// projection-sync so the marker commits (or rolls back) WITH the projection
-/// update in one client-db transaction. Same immutability semantics: identical
-/// existing marker → idempotent no-op; DIFFERENT existing marker → Err (the
-/// caller's transaction must roll back).
+/// Persist the accepted-transition marker against a caller-supplied
+/// connection/transaction — used by the projection-sync so the marker commits
+/// (or rolls back) WITH the projection update in one client-db transaction.
+/// Identical existing marker → idempotent no-op; DIFFERENT existing marker →
+/// Err (the caller's transaction must roll back).
 pub(crate) fn record_accepted_transition_in_tx(
     conn: &rusqlite::Connection,
     m: &AcceptedTransition,
@@ -596,24 +586,6 @@ pub fn promote_prepared_to_applied(
     Ok(PromoteOutcome::Applied)
 }
 
-/// Mark a prepared journal Rejected/Aborted — ONLY when the caller has proven the
-/// transition was not applied (explicit `apply_operation` failure). Idempotent.
-pub fn mark_acceptance_rejected(relationship_key: &[u8; 32], parent_tip: &[u8; 32]) -> Result<()> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    conn.execute(
-        "UPDATE acceptance_fold_journal SET status = ?1
-         WHERE relationship_key = ?2 AND parent_tip = ?3 AND status = ?4",
-        params![
-            STATUS_REJECTED,
-            relationship_key.as_slice(),
-            parent_tip.as_slice(),
-            STATUS_PREPARED
-        ],
-    )?;
-    Ok(())
-}
-
 fn mark_acceptance_journal_complete(
     relationship_key: &[u8; 32],
     parent_tip: &[u8; 32],
@@ -769,19 +741,6 @@ pub fn mark_reply_submitted(commitment: &[u8; 32]) -> Result<()> {
         params![commitment.as_slice()],
     )?;
     Ok(())
-}
-
-pub fn outbound_reply_exists(commitment: &[u8; 32]) -> Result<bool> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    Ok(conn
-        .query_row(
-            "SELECT 1 FROM recipient_outbound_reply WHERE commitment = ?1",
-            params![commitment.as_slice()],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some())
 }
 
 pub fn get_outbound_reply_bytes(commitment: &[u8; 32]) -> Result<Option<Vec<u8>>> {
@@ -989,6 +948,32 @@ mod tests {
         crate::economic_fixtures::use_test_storage_dir();
         crate::storage::client_db::reset_database_for_tests();
         crate::storage::client_db::init_database().expect("init db");
+    }
+
+    fn record_accepted_transition(m: &AcceptedTransition) -> Result<()> {
+        let binding = get_connection()?;
+        let conn = binding.lock().expect("lock");
+        record_accepted_transition_in_tx(&conn, m)
+    }
+
+    fn mark_acceptance_rejected(relationship_key: &[u8; 32], parent_tip: &[u8; 32]) {
+        let binding = get_connection().unwrap();
+        let conn = binding.lock().expect("lock");
+        conn.execute(
+            "UPDATE acceptance_fold_journal SET status = ?1
+             WHERE relationship_key = ?2 AND parent_tip = ?3 AND status = ?4",
+            params![
+                STATUS_REJECTED,
+                relationship_key.as_slice(),
+                parent_tip.as_slice(),
+                STATUS_PREPARED
+            ],
+        )
+        .unwrap();
+    }
+
+    fn outbound_reply_exists(commitment: &[u8; 32]) -> Result<bool> {
+        Ok(get_outbound_reply_bytes(commitment)?.is_some())
     }
 
     fn prepared_row(
@@ -1210,7 +1195,7 @@ mod tests {
         insert_prepared_acceptance_journal(&rec).unwrap();
 
         // apply failed → mark rejected (transition provably not applied).
-        mark_acceptance_rejected(&rel, &parent).unwrap();
+        mark_acceptance_rejected(&rel, &parent);
         assert_eq!(
             get_acceptance_journal(&rel, &parent)
                 .unwrap()

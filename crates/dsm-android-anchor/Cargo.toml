@@ -21,13 +21,18 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 # OFF by default. Compiles the appliance-factory install for paying and receiving offline and the
 # board setup (install.rs), and its JNI trigger. A default build can neither pay nor receive offline.
 on_device_installs = []
+# The prover of proof-carrying acceptance (dsm_sdk feature econ-proof, DSM Amendment A47) is in every build of this
+# library: the dsm_sdk dependency below names it, so no build can leave it out. Without it no receiver accepts the
+# wallet's payments. Gradle checks the library it packages and refuses one built without it. The feature stays
+# accepted on the command line (`--features on_device_installs,econ-proof`) and changes nothing.
+econ-proof = ["dsm_sdk/econ-proof"]
 
 [dependencies]
 # The firmware's own measurement of the Non-secure app (the monitor's `measurement_ok`), checked
 # against a release's digest before the phone burns it.
 blake3 = { version = "1.5.0" }
 # The SDK whose bridge install seams we fill. One-directional: dsm_sdk never depends back on us.
-dsm_sdk = { path = "../../dsm_client/deterministic_state_machine/dsm_sdk" }
+dsm_sdk = { path = "../../dsm_client/deterministic_state_machine/dsm_sdk", features = ["econ-proof"] }
 # The ApplianceRequest/Response codec — the Phone->Pico USB bridge frames requests and decodes
 # responses in Rust so Kotlin stays an opaque byte transport.
 dsm-anchor-core = { path = "../dsm-anchor-core" }
@@ -40,7 +45,7 @@ log = "0.4"
 # Host builds/tests don't compile this path (it's target_os="android"). Match the app's on-device
 # feature set: jni (with_env up-call) + bluetooth (the BLE code paths).
 [target.'cfg(target_os = "android")'.dependencies]
-dsm_sdk = { path = "../../dsm_client/deterministic_state_machine/dsm_sdk", features = ["jni", "bluetooth"] }
+dsm_sdk = { path = "../../dsm_client/deterministic_state_machine/dsm_sdk", features = ["jni", "bluetooth", "econ-proof"] }
 jni = "0.21"
 # `USBDEVFS_CLEAR_HALT` on the board link's usbfs descriptor, as libusb clears a halt.
 libc = "0.2"

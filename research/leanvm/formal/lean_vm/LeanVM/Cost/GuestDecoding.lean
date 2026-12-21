@@ -155,24 +155,70 @@ instance : MachineDecoding NodeClaims where
       do pure ⟨← decodeValue x, ← decodeValue s, ← decodeValue d⟩
     | _ => none
 
+/-- A byte: its number modulo `2^8`. -/
+instance : MachineDecoding UInt8 where
+  decodeValue | .nat n => some n.toUInt8 | _ => none
+
+instance : MachineDecoding DeferredMatrixClaim where
+  decodeValue
+    | .constructor 0 [p, a, b] => do pure ⟨← decodeValue p, ← decodeValue a, ← decodeValue b⟩
+    | _ => none
+
+instance : MachineDecoding Vault.VaultChain where
+  decodeValue
+    | .constructor 0 [v, f, l, g, e, k, o, p] =>
+      do pure ⟨← decodeValue v, ← decodeValue f, ← decodeValue l, ← decodeValue g, ← decodeValue e,
+        ← decodeValue k, ← decodeValue o, ← decodeValue p⟩
+    | _ => none
+
+instance : MachineDecoding Vault.StateLeaf where
+  decodeValue
+    | .constructor 0 [og, od, cp, rp, ss, g, ra, rb] =>
+      do pure ⟨← decodeValue og, ← decodeValue od, ← decodeValue cp, ← decodeValue rp,
+        ← decodeValue ss, ← decodeValue g, ← decodeValue ra, ← decodeValue rb⟩
+    | _ => none
+
+instance : MachineDecoding Vault.Kind where
+  decodeValue
+    | .constructor 0 [] => some .swap
+    | .constructor 1 [] => some .close
+    | .constructor 2 [t, v, o] => do pure (.release (← decodeValue t) (← decodeValue v) (← decodeValue o))
+    | _ => none
+
+instance : MachineDecoding Vault.StepWitness where
+  decodeValue
+    | .constructor 0 [v, st, ta, tb, fee, ina, ain, aout, k, tg, td, rb, rpres, ec, att, sp, rpath,
+        rprev] =>
+      do pure ⟨← decodeValue v, ← decodeValue st, ← decodeValue ta, ← decodeValue tb,
+        ← decodeValue fee, ← decodeValue ina, ← decodeValue ain, ← decodeValue aout, ← decodeValue k,
+        ← decodeValue tg, ← decodeValue td, ← decodeValue rb, ← decodeValue rpres, ← decodeValue ec,
+        ← decodeValue att, ← decodeValue sp, ← decodeValue rpath, ← decodeValue rprev⟩
+    | _ => none
+
 instance : MachineDecoding NodeStatement where
-  decodeValue | .constructor 0 [c, d] => do pure ⟨← decodeValue c, ← decodeValue d⟩ | _ => none
+  decodeValue
+    | .constructor 0 [c, d, m, v] =>
+      do pure ⟨← decodeValue c, ← decodeValue d, ← decodeValue m, ← decodeValue v⟩
+    | _ => none
 
 instance : MachineDecoding Child where
   decodeValue
-    | .constructor 0 [s, f, p] =>
-      do pure ⟨← decodeValue s, ← decodeValue f, ← decodeValue p⟩
+    | .constructor 0 [s, f, m, p] =>
+      do pure ⟨← decodeValue s, ← decodeValue f, ← decodeValue m, ← decodeValue p⟩
     | _ => none
 
 instance : MachineDecoding BatchingHints where
   decodeValue
-    | .constructor 0 [n, m, v] => do pure ⟨← decodeValue n, ← decodeValue m, ← decodeValue v⟩
+    | .constructor 0 [n, m, v, mn, mm, mv] =>
+      do pure ⟨← decodeValue n, ← decodeValue m, ← decodeValue v, ← decodeValue mn,
+        ← decodeValue mm, ← decodeValue mv⟩
     | _ => none
 
 instance : MachineDecoding NodeWitness where
   decodeValue
-    | .constructor 0 [c, x, s, d, h] =>
-      do pure ⟨← decodeValue c, ← decodeValue x, ← decodeValue s, ← decodeValue d, ← decodeValue h⟩
+    | .constructor 0 [c, x, s, d, h, v] =>
+      do pure ⟨← decodeValue c, ← decodeValue x, ← decodeValue s, ← decodeValue d, ← decodeValue h,
+        ← decodeValue v⟩
     | _ => none
 
 instance : MachineDecoding SeedStatementAndWitness where
@@ -329,21 +375,69 @@ instance : LawfulMachineDecoding NodeClaims := ⟨fun ⟨x, s, d⟩ ↦ by
   show (do pure ⟨← decodeValue (encodeValue x), ← decodeValue (encodeValue s), ← decodeValue (encodeValue d)⟩ : Option NodeClaims) = _
   simp⟩
 
-instance : LawfulMachineDecoding NodeStatement := ⟨fun ⟨c, d⟩ ↦ by
-  show (do pure ⟨← decodeValue (encodeValue c), ← decodeValue (encodeValue d)⟩ : Option NodeStatement) = _; simp⟩
+instance : LawfulMachineDecoding UInt8 := ⟨fun x ↦ by
+  show some x.toNat.toUInt8 = some x; simp [Nat.toUInt8_eq]⟩
 
-instance : LawfulMachineDecoding Child := ⟨fun ⟨s, f, p⟩ ↦ by
-  show (do pure ⟨← decodeValue (encodeValue s), ← decodeValue (encodeValue f), ← decodeValue (encodeValue p)⟩ : Option Child) = _
+instance : LawfulMachineDecoding DeferredMatrixClaim := ⟨fun ⟨p, a, b⟩ ↦ by
+  show (do pure ⟨← decodeValue (encodeValue p), ← decodeValue (encodeValue a),
+    ← decodeValue (encodeValue b)⟩ : Option DeferredMatrixClaim) = _; simp⟩
+
+instance : LawfulMachineDecoding Vault.VaultChain := ⟨fun ⟨v, f, l, g, e, k, o, p⟩ ↦ by
+  show (do pure ⟨← decodeValue (encodeValue v), ← decodeValue (encodeValue f),
+    ← decodeValue (encodeValue l), ← decodeValue (encodeValue g), ← decodeValue (encodeValue e),
+    ← decodeValue (encodeValue k), ← decodeValue (encodeValue o), ← decodeValue (encodeValue p)⟩ :
+    Option Vault.VaultChain) = _
   simp⟩
 
-instance : LawfulMachineDecoding BatchingHints := ⟨fun ⟨n, m, v⟩ ↦ by
-  show (do pure ⟨← decodeValue (encodeValue n), ← decodeValue (encodeValue m), ← decodeValue (encodeValue v)⟩ :
-    Option BatchingHints) = _
+instance : LawfulMachineDecoding Vault.StateLeaf := ⟨fun ⟨og, od, cp, rp, ss, g, ra, rb⟩ ↦ by
+  show (do pure ⟨← decodeValue (encodeValue og), ← decodeValue (encodeValue od),
+    ← decodeValue (encodeValue cp), ← decodeValue (encodeValue rp), ← decodeValue (encodeValue ss),
+    ← decodeValue (encodeValue g), ← decodeValue (encodeValue ra), ← decodeValue (encodeValue rb)⟩ :
+    Option Vault.StateLeaf) = _
   simp⟩
 
-instance : LawfulMachineDecoding NodeWitness := ⟨fun ⟨c, x, s, d, h⟩ ↦ by
+instance : LawfulMachineDecoding Vault.Kind := ⟨fun k ↦ by
+  cases k with
+  | swap => rfl
+  | close => rfl
+  | release t v o =>
+    show (do pure (Vault.Kind.release (← decodeValue (encodeValue t)) (← decodeValue (encodeValue v))
+      (← decodeValue (encodeValue o))) : Option Vault.Kind) = _
+    simp⟩
+
+instance : LawfulMachineDecoding Vault.StepWitness :=
+  ⟨fun ⟨v, st, ta, tb, fee, ina, ain, aout, k, tg, td, rb, rpres, ec, att, sp, rpath, rprev⟩ ↦ by
+    show (do pure ⟨← decodeValue (encodeValue v), ← decodeValue (encodeValue st),
+      ← decodeValue (encodeValue ta), ← decodeValue (encodeValue tb), ← decodeValue (encodeValue fee),
+      ← decodeValue (encodeValue ina), ← decodeValue (encodeValue ain),
+      ← decodeValue (encodeValue aout), ← decodeValue (encodeValue k), ← decodeValue (encodeValue tg),
+      ← decodeValue (encodeValue td), ← decodeValue (encodeValue rb),
+      ← decodeValue (encodeValue rpres), ← decodeValue (encodeValue ec),
+      ← decodeValue (encodeValue att), ← decodeValue (encodeValue sp),
+      ← decodeValue (encodeValue rpath), ← decodeValue (encodeValue rprev)⟩ :
+      Option Vault.StepWitness) = _
+    simp⟩
+
+instance : LawfulMachineDecoding NodeStatement := ⟨fun ⟨c, d, m, v⟩ ↦ by
+  show (do pure ⟨← decodeValue (encodeValue c), ← decodeValue (encodeValue d),
+    ← decodeValue (encodeValue m), ← decodeValue (encodeValue v)⟩ : Option NodeStatement) = _
+  simp⟩
+
+instance : LawfulMachineDecoding Child := ⟨fun ⟨s, f, m, p⟩ ↦ by
+  show (do pure ⟨← decodeValue (encodeValue s), ← decodeValue (encodeValue f),
+    ← decodeValue (encodeValue m), ← decodeValue (encodeValue p)⟩ : Option Child) = _
+  simp⟩
+
+instance : LawfulMachineDecoding BatchingHints := ⟨fun ⟨n, m, v, mn, mm, mv⟩ ↦ by
+  show (do pure ⟨← decodeValue (encodeValue n), ← decodeValue (encodeValue m),
+    ← decodeValue (encodeValue v), ← decodeValue (encodeValue mn), ← decodeValue (encodeValue mm),
+    ← decodeValue (encodeValue mv)⟩ : Option BatchingHints) = _
+  simp⟩
+
+instance : LawfulMachineDecoding NodeWitness := ⟨fun ⟨c, x, s, d, h, v⟩ ↦ by
   show (do pure ⟨← decodeValue (encodeValue c), ← decodeValue (encodeValue x), ← decodeValue (encodeValue s),
-    ← decodeValue (encodeValue d), ← decodeValue (encodeValue h)⟩ : Option NodeWitness) = _
+    ← decodeValue (encodeValue d), ← decodeValue (encodeValue h), ← decodeValue (encodeValue v)⟩ :
+    Option NodeWitness) = _
   simp⟩
 
 instance : LawfulMachineDecoding SeedStatementAndWitness := ⟨fun ⟨s, t, w⟩ ↦ by

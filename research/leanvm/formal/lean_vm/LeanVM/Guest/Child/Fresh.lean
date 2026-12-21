@@ -87,9 +87,13 @@ def execWith (ev : List K → List E → E → VerifierProgram Unit)
   let claims := claims ++ publicClaims
   let (outputs, keccakPoint, keccakSlices) ← keccakPhase layout evaluations
   let claims := claims ++ outputs
-  let (ringTarget, ringWeight) ← ringSwitch keccakPoint keccakSlices
+  let (flockPoint, flockSlices) ← flockPhase layout
+  let rings ← ringSwitch [(keccakPoint, keccakSlices), (flockPoint, flockSlices)]
   opening layout.stackLog logInverseRate
-    (ringSwitchClaim layout ringTarget ringWeight :: claims.filterMap (·.onStack layout) ++ [ood])
+    (List.zipWith (fun (region, slotBits) (target, weight) ↦
+          ringSwitchClaim layout region slotBits target weight)
+        [(qkeccak, qkeccakSlotBits), (qflock, qflockSlotBits)] rings ++
+      claims.filterMap (·.onStack layout) ++ [ood])
 
 /-- What the prefix has read when the verifier evaluates the bytecode. -/
 structure Pre where
@@ -164,9 +168,13 @@ def suffixProg (opening : ℕ → ℕ → List StackClaim → VerifierProgram Un
   let claims := claims ++ publicClaims
   let (outputs, keccakPoint, keccakSlices) ← keccakPhase layout evaluations
   let claims := claims ++ outputs
-  let (ringTarget, ringWeight) ← ringSwitch keccakPoint keccakSlices
+  let (flockPoint, flockSlices) ← flockPhase layout
+  let rings ← ringSwitch [(keccakPoint, keccakSlices), (flockPoint, flockSlices)]
   opening layout.stackLog y.rate
-    (ringSwitchClaim layout ringTarget ringWeight :: claims.filterMap (·.onStack layout) ++ [y.ood])
+    (List.zipWith (fun (region, slotBits) (target, weight) ↦
+          ringSwitchClaim layout region slotBits target weight)
+        [(qkeccak, qkeccakSlotBits), (qflock, qflockSlotBits)] rings ++
+      claims.filterMap (·.onStack layout) ++ [y.ood])
 
 /-- **The verifier, split at its evaluation of the bytecode.** -/
 theorem execSplit (ev : List K → List E → E → VerifierProgram Unit)

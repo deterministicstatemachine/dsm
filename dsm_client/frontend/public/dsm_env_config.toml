@@ -8,10 +8,11 @@
 # lock), on 2026-11-16 (UTC; 2026-11-15 ET) for schema 4 and release
 # 0.1.1-beta.5, on 2026-12-06 (UTC) for SoFi Amendment S40 (owner,
 # 2026-12-06: "We'll wipe it all out."), and again on 2026-12-08 (UTC) for
-# SoFi Amendment S45 (owner, 2026-12-08, of the wipe: "I want it done."):
+# SoFi Amendment S45 (owner, 2026-12-08, of the wipe: "I want it done."), and
+# again on 2026-12-14 (UTC) for the economic proof benchmark:
 # every database was wiped, every member minted a new register
 # incarnation into its fresh one, and the committed set id every member logs is
-#   030Y3CP7GAWXX1HF4RKC3YPDR7C8TFSVKACZKTC72TD6QQ87CAE0
+#   17BGQF39AS9GDD8HT85JEZVRDHXRV6X4SC2KZ5JSXNK1RFHJ1ZP0
 # which is the id core pins (dsm::economic::register), so this list must stay
 # exactly the pinned pairs: `dsm_sdk::sdk::storage_set::tests::
 # the_bundled_env_config_resolves_the_pinned_beta_set` refuses anything else.
@@ -40,7 +41,7 @@ mempool_api_url = "https://mempool.space"
 [[nodes]]
 name = "dsm-node-1"
 endpoint = "https://148.113.157.16:8080"
-register_incarnation = "QFMJTAY571R0S3BB2NG9YYKE08GVBF0E5897SFKGSKK18GT17ETG"
+register_incarnation = "P97NP1JWSDXWK8BEAP4RFBT3N2HNRM1R6758KWDYWAFNWFB82WNG"
 ca_cert = """
 -----BEGIN CERTIFICATE-----
 MIIFSTCCAzGgAwIBAgIUOeBVAVMR2zmh4EtFCeJYmocSQ68wDQYJKoZIhvcNAQEL
@@ -78,7 +79,7 @@ z5YOPTWcM5j1FJxV0w==
 [[nodes]]
 name = "dsm-node-2"
 endpoint = "https://167.114.146.179:8080"
-register_incarnation = "R2S6M10XVCV332GH6KFWVGMCX5A1H4QZG8YHN3JYW3BZG4B3W0SG"
+register_incarnation = "XJ6JFAR5X2R5WTJW827XN74VZBK50Q45AQZADSCQXJGA444S7GJ0"
 ca_cert = """
 -----BEGIN CERTIFICATE-----
 MIIFSTCCAzGgAwIBAgIUOeBVAVMR2zmh4EtFCeJYmocSQ68wDQYJKoZIhvcNAQEL
@@ -116,7 +117,7 @@ z5YOPTWcM5j1FJxV0w==
 [[nodes]]
 name = "dsm-node-3"
 endpoint = "https://167.114.146.40:8080"
-register_incarnation = "SFHJ5VM3Z481SRDGJGD061WK8ESY0DR6FJW1K7Y5HXB491952QZG"
+register_incarnation = "1G0GZHD67F8B967XBZAHD1H5D4CJ341PVPAJV8PGHJZAR6R9KTJG"
 ca_cert = """
 -----BEGIN CERTIFICATE-----
 MIIFSTCCAzGgAwIBAgIUOeBVAVMR2zmh4EtFCeJYmocSQ68wDQYJKoZIhvcNAQEL
@@ -154,7 +155,7 @@ z5YOPTWcM5j1FJxV0w==
 [[nodes]]
 name = "dsm-node-4"
 endpoint = "https://148.113.157.129:8080"
-register_incarnation = "JEY0DAMMNG5HZ3JEBXXAVWSH4S26P3MBF88FZXD024KTJWAA39PG"
+register_incarnation = "4PBTWG3RDKESNHZPWRNG4BDH50QAPJ4D61WP0T6235E69JD8NHF0"
 ca_cert = """
 -----BEGIN CERTIFICATE-----
 MIIFSTCCAzGgAwIBAgIUOeBVAVMR2zmh4EtFCeJYmocSQ68wDQYJKoZIhvcNAQEL
@@ -192,7 +193,7 @@ z5YOPTWcM5j1FJxV0w==
 [[nodes]]
 name = "dsm-node-5"
 endpoint = "https://167.114.146.6:8080"
-register_incarnation = "53TB9KB9ADG6RTSMAJ395F8XFA72CDSJJ5MJNZGF3MY2Q4Y1AR10"
+register_incarnation = "W2KA4VMD05WAZ7F2R3PBN398KD0JB07D6Z3JZK6CHA5RTC1AXFA0"
 ca_cert = """
 -----BEGIN CERTIFICATE-----
 MIIFSTCCAzGgAwIBAgIUOeBVAVMR2zmh4EtFCeJYmocSQ68wDQYJKoZIhvcNAQEL

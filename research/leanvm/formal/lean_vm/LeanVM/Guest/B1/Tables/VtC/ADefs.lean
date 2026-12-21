@@ -38,13 +38,13 @@ open LeanVM.Protocol.EndToEnd.Complete (termsPure blockSel)
 /-- The exponent table's words and its bit windows (`exponent_tables`). -/
 def expTableWordsW : List E := expTableWords ++ (List.range (2 ^ winTabBits)).map eOfNat
 
-theorem length_expTableWordsW : expTableWordsW.length = 236 + 2 ^ winTabBits := by
+theorem length_expTableWordsW : expTableWordsW.length = 239 + 2 ^ winTabBits := by
   simp [expTableWordsW, expTableWords, length_etWordsN]
 
 /-- **The exponent table holds what `verify_tables` reads of it.** -/
 theorem vt_expTablesAt {rd : Reader} {sq : E} (h : TbReadsAt rd sq expTableWordsW) :
     ExpTablesAt rd sq := by
-  have hl : expTableWords.length = 236 := by simp [expTableWords, length_etWordsN]
+  have hl : expTableWords.length = 239 := by simp [expTableWords, length_etWordsN]
   have hE : ExpTables rd sq := (expTables_iff_words _ _).2 fun o ho ↦ by
     have := h o (by rw [length_expTableWordsW]; exact Nat.lt_add_right _ ho)
     rw [← List.getD_eq_getElem _ 0, expTableWordsW, List.getD_append _ _ _ _ (by omega)] at this
@@ -58,11 +58,11 @@ theorem vt_expTablesAt {rd : Reader} {sq : E} (h : TbReadsAt rd sq expTableWords
   · simp only [sideTabList, List.length_map, List.length_range] at hgi
     rw [loadHolds_mul_gen_pow]
     simp only [sideTabList, List.getElem_map, List.getElem_range]
-    have h0 := fun gi (h1 : gi < 9) ↦ hE.2.2.2 0 (by decide) gi (by simp [B1.sideGroupStart]) (by
+    have h0 := fun gi (h1 : gi < 10) ↦ hE.2.2.2 0 (by decide) gi (by simp [B1.sideGroupStart]) (by
       simpa [B1.sideGroupStart] using h1)
-    have h1 := fun gi (h1 : 9 ≤ gi) (h2 : gi < 18) ↦ hE.2.2.2 1 (by decide) gi (by
+    have h1 := fun gi (h1 : 10 ≤ gi) (h2 : gi < 20) ↦ hE.2.2.2 1 (by decide) gi (by
       simpa [B1.sideGroupStart] using h1) (by simpa [B1.sideGroupStart] using h2)
-    have h2 := fun gi (h1 : 18 ≤ gi) (h2 : gi < 24) ↦ hE.2.2.2 2 (by decide) gi (by
+    have h2 := fun gi (h1 : 20 ≤ gi) (h2 : gi < 27) ↦ hE.2.2.2 2 (by decide) gi (by
       simpa [B1.sideGroupStart] using h1) (by simpa [B1.sideGroupStart] using h2)
     interval_cases gi
     all_goals first
@@ -70,9 +70,9 @@ theorem vt_expTablesAt {rd : Reader} {sq : E} (h : TbReadsAt rd sq expTableWords
       | exact h1 _ (by decide) (by decide)
       | exact h2 _ (by decide) (by decide)
   · rw [loadHolds_mul_gen_pow]
-    have := h (236 + n) (by rw [length_expTableWordsW]; exact Nat.add_lt_add_left hn 236)
+    have := h (239 + n) (by rw [length_expTableWordsW]; exact Nat.add_lt_add_left hn 239)
     rw [← List.getD_eq_getElem _ 0, expTableWordsW, List.getD_append_right _ _ _ _ (by omega),
-      show 236 + n - expTableWords.length = n by omega, List.getD_eq_getElem _ _ (by simpa using hn),
+      show 239 + n - expTableWords.length = n by omega, List.getD_eq_getElem _ _ (by simpa using hn),
       List.getElem_map, List.getElem_range] at this
     exact this
 

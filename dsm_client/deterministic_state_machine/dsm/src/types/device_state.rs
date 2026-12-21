@@ -240,9 +240,9 @@ impl RealizedHead {
     /// [`DeviceState::restored_from_register`].
     pub fn restored_from_register(
         &self,
-        lineage: &crate::economic::peer_lineage::OwnLineage,
+        head: &crate::economic::lineage::AdmittedTree,
     ) -> Result<RealizedHead, DsmError> {
-        self.0.restored_from_register(lineage).map(Self)
+        self.0.restored_from_register(head).map(Self)
     }
 
     /// This head with the offline account of `bundle` opened: see
@@ -1042,12 +1042,13 @@ impl DeviceState {
 
     /// A wallet restored from its phrase: this head, which must be its genesis
     /// head and nothing more, holding the balances its own register holds at
-    /// its head, as Core re-verified and folded them
-    /// ([`crate::economic::peer_lineage::replay_own_lineage`]). Balances are
-    /// outside the device tree, so the root is the genesis head's.
+    /// its head: the balances of the leaves that recompute the head's root
+    /// ([`crate::economic::lineage::ValidatedEconomicRoot::admitted_tree`],
+    /// DSM Amendment A49). Balances are outside the device tree, so the root
+    /// is the genesis head's.
     pub(crate) fn restored_from_register(
         &self,
-        lineage: &crate::economic::peer_lineage::OwnLineage,
+        head: &crate::economic::lineage::AdmittedTree,
     ) -> Result<Self, DsmError> {
         let genesis = Self::new(self.genesis, self.devid, self.public_key.clone());
         if self.root() != genesis.root()
@@ -1061,7 +1062,7 @@ impl DeviceState {
             ));
         }
         let mut next = self.clone();
-        next.balances = lineage
+        next.balances = head
             .balances()
             .iter()
             .filter(|(_, amount)| **amount > 0)
@@ -3097,6 +3098,7 @@ pub(crate) mod tests {
                 crate::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
                 &d.pk,
                 d.att_a,
+                crate::economic::lineage::activation_parent(),
             )
             .expect("claim body");
             let envelope = crate::economic::claim_envelope::sign_economic_root_claim(&body, &d.sk)

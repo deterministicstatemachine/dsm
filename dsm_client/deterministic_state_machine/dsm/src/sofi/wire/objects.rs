@@ -231,8 +231,15 @@ impl SofiSetupBody {
 pub enum ParentClaimRef {
     /// An exact single-root economic claim, by its exact envelope digest.
     SingleRoot { claim_ref: D32 },
-    /// A conditional SoFi position, by the fulfillment that installed it.
-    Conditional { fulfillment_id: D32 },
+    /// A conditional SoFi position: the fulfillment that installed it, by
+    /// its body's id (what a reader finds it by), and the exact value its
+    /// root cell holds, `F` under its one signature and the `P` it names, by
+    /// that value's storage-cell entry digest (schema 2, DSM Amendment A48).
+    /// A body id alone does not name `F`'s signature.
+    Conditional {
+        fulfillment_id: D32,
+        claim_entry: D32,
+    },
 }
 
 impl ParentClaimRef {
@@ -243,9 +250,13 @@ impl ParentClaimRef {
                 push_env(&mut out, class::SOFI_PARENT_SINGLE_ROOT_CLAIM);
                 push_digest32(&mut out, claim_ref);
             }
-            Self::Conditional { fulfillment_id } => {
-                push_env(&mut out, class::SOFI_PARENT_CONDITIONAL_CLAIM);
+            Self::Conditional {
+                fulfillment_id,
+                claim_entry,
+            } => {
+                push_env_at(&mut out, class::SOFI_PARENT_CONDITIONAL_CLAIM, SCHEMA_V2);
                 push_digest32(&mut out, fulfillment_id);
+                push_digest32(&mut out, claim_entry);
             }
         }
         out
@@ -260,9 +271,10 @@ impl ParentClaimRef {
                 })
             }
             class::SOFI_PARENT_CONDITIONAL_CLAIM => {
-                c.envelope(class::SOFI_PARENT_CONDITIONAL_CLAIM, SCHEMA_V1)?;
+                c.envelope(class::SOFI_PARENT_CONDITIONAL_CLAIM, SCHEMA_V2)?;
                 Ok(Self::Conditional {
                     fulfillment_id: c.digest32()?,
+                    claim_entry: c.digest32()?,
                 })
             }
             got => Err(DecodeError::WrongClass { got }),
@@ -279,7 +291,7 @@ impl ParentClaimRef {
             Self::SingleRoot { claim_ref } => ValidationRef::SingleRootClaim {
                 claim_ref: *claim_ref,
             },
-            Self::Conditional { fulfillment_id } => ValidationRef::ConditionalClaim {
+            Self::Conditional { fulfillment_id, .. } => ValidationRef::ConditionalClaim {
                 genesis: *genesis,
                 device_id: *device_id,
                 position,

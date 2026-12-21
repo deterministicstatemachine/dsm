@@ -198,16 +198,27 @@ theorem instancesOf_getD (rows : Array (Array K)) (h x : ℕ) (hx : x < 2 ^ h) :
       else paddingInstance := by
   simp [instancesOf, Array.getD, hx]
 
-/-- **Every honest instance compresses**, when the walk computes the compression: a row's and the
-padding instance are both instances `instanceOf` builds. -/
+/-- **Every honest instance of a row compresses**, when the walk computes the compression: a row's
+instance is one `instanceOf` builds. (The padding instances past the rows are zero,
+`instancesOf_padding`, and compress nothing.) -/
 theorem walkComputes_instancesOf (hc : WalkComputes) (rows : Array (Array K)) (h x : ℕ)
-    (hx : x < 2 ^ h) :
+    (hx : x < 2 ^ h) (hr : x < rows.size) :
     Blake3CellsRelation (instInputs ((instancesOf rows h).getD x default))
       (instOutputs ((instancesOf rows h).getD x default)) := by
-  rw [instancesOf_getD rows h x hx]
-  split_ifs
-  · exact hc _ _ _ _ _ _
-  · exact hc _ _ _ _ _ _
+  rw [instancesOf_getD rows h x hx, ite_eq_left hr]
+  exact hc _ _ _ _ _ _
+
+/-- **The honest instances past the rows are zero**: the padding instance, every word zero. -/
+theorem instancesOf_padding (rows : Array (Array K)) (h x : ℕ) (hx : x < 2 ^ h)
+    (hr : rows.size ≤ x) :
+    (instancesOf rows h).getD x default = paddingInstance := by
+  rw [instancesOf_getD rows h x hx, ite_eq_right (by omega)]
+
+/-- The padding instance's cells are zero. -/
+theorem instCell_paddingInstance (lo : ℕ) : instCell paddingInstance lo = 0 := by
+  unfold instCell paddingInstance
+  simp only [Array.getD_eq_getD_getElem?, Array.getElem?_replicate]
+  split_ifs <;> rfl
 
 /-- The predicate's word slots are words of an instance. -/
 theorem flockInSlots_lt : ∀ k, flockInSlots k + 1 < 256 := by decide

@@ -36,21 +36,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 use super::get_connection;
 use crate::storage::codecs::{read_len_u32, read_u8, read_vec, take};
 
-/// Store a compact suspicious-activity report (bytes-only).
-pub fn store_bcr_report(report: &[u8]) -> Result<()> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|poisoned| {
-        log::warn!("DB lock poisoned, recovering");
-        poisoned.into_inner()
-    });
-    conn.execute(
-        "INSERT INTO bcr_reports(report) VALUES (?1)",
-        params![report],
-    )?;
-
-    Ok(())
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 // RelationshipChainState + DeviceState codecs and storage.
 //
@@ -843,23 +828,6 @@ mod tests {
             dsm::crypto::SignatureKeyPair::generate_from_entropy(b"DSM/test/bcr-device-head")
                 .expect("owner keypair")
         })
-    }
-
-    #[test]
-    #[serial]
-    fn store_and_get_bcr_report() {
-        init_test_db();
-        let report = b"suspicious-activity-report-data";
-        store_bcr_report(report).unwrap();
-    }
-
-    #[test]
-    #[serial]
-    fn store_multiple_bcr_reports() {
-        init_test_db();
-        store_bcr_report(b"report-1").unwrap();
-        store_bcr_report(b"report-2").unwrap();
-        store_bcr_report(b"report-3").unwrap();
     }
 
     fn sample_device_and_rel() -> (

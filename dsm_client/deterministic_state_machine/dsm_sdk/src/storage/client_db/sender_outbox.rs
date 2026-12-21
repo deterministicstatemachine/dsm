@@ -165,10 +165,6 @@ const COLS: &str = "relationship_key, canonical_parent, canonical_child, commitm
      projection_parent, projection_target, routing_address, submission_id, envelope_bytes, \
      proposal_nonce, local_expected_prev, is_first_ek_step, status, message_ids";
 
-fn to32(v: Vec<u8>, what: &str) -> Result<[u8; 32]> {
-    <[u8; 32]>::try_from(v.as_slice()).map_err(|_| anyhow!("{what} is not 32 bytes"))
-}
-
 fn row_to_record(row: &rusqlite::Row) -> rusqlite::Result<SenderOutboxRecord> {
     let g = |i: usize| -> rusqlite::Result<Vec<u8>> { row.get::<_, Vec<u8>>(i) };
     Ok(SenderOutboxRecord {
@@ -785,21 +781,6 @@ pub fn finalization_checkpoint_pending_sender_outbox() -> Result<Vec<SenderOutbo
     Ok(rows)
 }
 
-/// Look up by the finalization identity (the receipt commitment).
-pub fn get_sender_outbox_by_commitment(
-    commitment: &[u8; 32],
-) -> Result<Option<SenderOutboxRecord>> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(conn
-        .query_row(
-            &format!("SELECT {COLS} FROM sender_outbox WHERE commitment = ?1"),
-            params![commitment.as_slice()],
-            row_to_record,
-        )
-        .optional()?)
-}
-
 /// Look up by the durable proposal identity.
 pub fn get_sender_outbox(
     relationship_key: &[u8; 32],
@@ -824,12 +805,6 @@ pub fn get_sender_outbox(
         .optional()?)
 }
 
-/// Does ANY durable send record exist for this identity?
-///
-/// This is the rollback gate. Rollback is permitted only when this returns
-/// `false`; once a row exists the transfer is forward-only regardless of its
-/// status, because a crash can strand a row mid-status while the message is
-/// already accepted.
 /// Advance the lifecycle status by proposal identity.
 pub fn set_sender_outbox_status(
     relationship_key: &[u8; 32],
@@ -839,27 +814,6 @@ pub fn set_sender_outbox_status(
 ) -> Result<bool> {
     let binding = get_connection()?;
     let conn = binding.lock().unwrap_or_else(|e| e.into_inner());
-    let n = conn.execute(
-        "UPDATE sender_outbox SET status = ?4
-         WHERE relationship_key = ?1 AND canonical_parent = ?2 AND proposal_nonce = ?3",
-        params![
-            relationship_key.as_slice(),
-            canonical_parent.as_slice(),
-            proposal_nonce.as_slice(),
-            status
-        ],
-    )?;
-    Ok(n > 0)
-}
-
-/// Same, but inside a caller-owned transaction (used by the atomic finalizer).
-pub fn set_sender_outbox_status_with_conn(
-    conn: &Connection,
-    relationship_key: &[u8; 32],
-    canonical_parent: &[u8; 32],
-    proposal_nonce: &[u8; 32],
-    status: &str,
-) -> Result<bool> {
     let n = conn.execute(
         "UPDATE sender_outbox SET status = ?4
          WHERE relationship_key = ?1 AND canonical_parent = ?2 AND proposal_nonce = ?3",
@@ -1126,24 +1080,6 @@ pub fn release_staged_gate_with_conn(
     Ok(())
 }
 
-/// Recovery sweep: a held row with NO pending admission means the admission
-/// reached its terminal state but the same-transaction promotion did not run
-/// (possible only across schema evolution or a defensive re-check) — promote.
-/// Never promotes while an admission is actually pending.
-pub fn promote_held_outbox_rows_if_admitted() -> Result<usize> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|e| e.into_inner());
-    let pending: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM economic_pending_admissions",
-        [],
-        |r| r.get(0),
-    )?;
-    if pending > 0 {
-        return Ok(0);
-    }
-    promote_held_outbox_rows_with_conn(&conn)
-}
-
 /// Finalized rows whose spool copies still need collecting.
 pub fn gc_pending_sender_outbox() -> Result<Vec<SenderOutboxRecord>> {
     let binding = get_connection()?;
@@ -1157,11 +1093,6 @@ pub fn gc_pending_sender_outbox() -> Result<Vec<SenderOutboxRecord>> {
     Ok(rows)
 }
 
-/// Validate a 32-byte field coming from an untrusted/loaded row.
-pub fn checked32(v: &[u8], what: &str) -> Result<[u8; 32]> {
-    to32(v.to_vec(), what)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1171,6 +1102,20 @@ mod tests {
         crate::economic_fixtures::use_test_storage_dir();
         crate::storage::client_db::reset_database_for_tests();
         crate::storage::client_db::init_database().expect("init db");
+    }
+
+    fn get_sender_outbox_by_commitment(
+        commitment: &[u8; 32],
+    ) -> Result<Option<SenderOutboxRecord>> {
+        let binding = get_connection()?;
+        let conn = binding.lock().expect("lock");
+        Ok(conn
+            .query_row(
+                &format!("SELECT {COLS} FROM sender_outbox WHERE commitment = ?1"),
+                params![commitment.as_slice()],
+                row_to_record,
+            )
+            .optional()?)
     }
 
     fn rec(nonce: u8) -> SenderOutboxRecord {
@@ -1234,6 +1179,17 @@ mod tests {
         f(&conn)
     }
 
+    fn local_step_count(relationship_key: &[u8]) -> i64 {
+        with_conn(|c| {
+            c.query_row(
+                "SELECT step_count FROM cert_chain_heads WHERE relationship_key = ?1 AND side = 0",
+                rusqlite::params![relationship_key],
+                |row| row.get(0),
+            )
+        })
+        .expect("local cert head")
+    }
+
     // =====================================================================
     // DEFECT 1 — the finalization must be ONE transaction.
     //
@@ -1282,21 +1238,25 @@ mod tests {
             token_id: "ERA".into(),
             status: crate::storage::client_db::PROPOSAL_PROPOSED.into(),
         };
-        crate::storage::client_db::insert_sender_proposal(&proposal).expect("seed proposal");
+        with_conn(|c| crate::storage::client_db::insert_sender_proposal_with_conn(c, &proposal))
+            .expect("seed proposal");
         crate::storage::client_db::mark_sender_proposal_submitted(
             &r.relationship_key,
             &r.canonical_parent,
             "MSGID",
         )
         .expect("submit proposal");
-        crate::storage::client_db::stash_pending_local_head(
-            &r.relationship_key,
-            &r.commitment,
-            &[0xE1u8; 8],
-            &[0x55u8; 128],
-            &[0x77u8; 32],
-            true,
-        )
+        with_conn(|c| {
+            crate::storage::client_db::stash_pending_local_head_with_conn(
+                c,
+                &r.relationship_key,
+                &r.commitment,
+                &[0xE1u8; 8],
+                &[0x55u8; 128],
+                &[0x77u8; 32],
+                true,
+            )
+        })
         .expect("seed pending head");
         with_conn(|c| insert_sender_outbox_with_conn(c, r)).expect("seed outbox");
         set_sender_outbox_status(
@@ -1672,12 +1632,7 @@ mod tests {
             })
         };
         call().expect("first finalization");
-        let head_after_first = crate::storage::client_db::load_cert_chain_head(
-            &r.relationship_key,
-            crate::storage::client_db::CertChainSide::Local,
-        )
-        .unwrap()
-        .unwrap();
+        let head_after_first = local_step_count(&r.relationship_key);
 
         let err = call().expect_err("a re-entrant finalize after the commit is refused");
         assert!(
@@ -1685,14 +1640,9 @@ mod tests {
             "{err}"
         );
 
-        let head_after_second = crate::storage::client_db::load_cert_chain_head(
-            &r.relationship_key,
-            crate::storage::client_db::CertChainSide::Local,
-        )
-        .unwrap()
-        .unwrap();
+        let head_after_second = local_step_count(&r.relationship_key);
         assert_eq!(
-            head_after_first.step_count, head_after_second.step_count,
+            head_after_first, head_after_second,
             "a redelivered acceptance must NOT double-advance the cert chain"
         );
         assert_eq!(tips().0, T1.to_vec(), "tip stays at target");
@@ -2151,7 +2101,7 @@ mod tests {
         .expect("atomic commit");
 
         assert!(
-            super::super::sender_proposal::get_sender_proposal(&rel, &p.canonical_parent)
+            super::super::sender_proposal::get_sender_proposal_by_commitment(&p.commitment)
                 .unwrap()
                 .is_some(),
             "proposal must be durable before anything is sent"
@@ -2209,7 +2159,7 @@ mod tests {
         assert!(err.to_string().contains("unknown contact"), "got: {err}");
 
         assert!(
-            super::super::sender_proposal::get_sender_proposal(&rel, &p.canonical_parent)
+            super::super::sender_proposal::get_sender_proposal_by_commitment(&p.commitment)
                 .unwrap()
                 .is_none(),
             "proposal must NOT survive an aborted commit"
@@ -2323,7 +2273,7 @@ mod tests {
         );
         // The debit's justification is still fully intact.
         assert!(
-            super::super::sender_proposal::get_sender_proposal(&rel, &p.canonical_parent)
+            super::super::sender_proposal::get_sender_proposal_by_commitment(&p.commitment)
                 .unwrap()
                 .is_some()
         );

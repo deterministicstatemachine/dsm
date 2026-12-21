@@ -2060,6 +2060,7 @@ mod tests {
                 dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
                 &trader.ak_public_key,
                 trader.att_a,
+                dsm::economic::lineage::activation_parent(),
             )
             .expect("a claim body"),
             &trader.ak_secret_key,

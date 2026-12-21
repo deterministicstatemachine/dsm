@@ -9,7 +9,15 @@
 module
 
 public import LeanVM.Guest.Batch.RomSpec
-public import LeanVM.Protocol.EndToEnd.Sound.Statements
+public import LeanVM.Protocol.EndToEnd.Sound.Reads
+public import LeanVM.Protocol.EndToEnd.Sound.Moves
+public import LeanVM.Protocol.EndToEnd.Sound.Returns
+public import LeanVM.Protocol.Compile.Rom.Sound
+public import LeanVM.Protocol.Compile.Rom.Bridge
+public import LeanVM.Protocol.Compile.Rom.History
+public import LeanVM.Protocol.Compile.Rom.Final
+public import LeanVM.Protocol.Compile.Cost
+public import LeanVM.Protocol.ToVCVio.Rom.Potential
 public import LeanVM.Protocol.WithHash
 public import LeanVM.Guest.AcceptableChild
 
@@ -134,7 +142,7 @@ theorem after_readCount {M n : ℕ} (hM : M ≤ 2 ^ 64 - 1) (hn : n < M) :
 theorem after_batchAny {M : ℕ} (hM : M ≤ 2 ^ 64 - 1) {bytecode : List K} {cs : List ChildClaims}
     (hn : cs.length < M) (hs : ∀ c ∈ cs, ChildHasBytecodeShape bytecode c) (l : List Ev) :
     (boundedBatchingProgram M bytecode).after ((cellsBeforeChallenge cs).map Ev.read ++ l) =
-      (batchingAfterChildren (DeferredBytecodeClaim.HoldsWithShape bytecode) bytecode cs).after l := by
+      (batchingAfterChildren (fun d : DeferredClaim ↦ DeferredBytecodeClaim.HoldsWithShape bytecode d.toBytecodeClaim) bytecode cs).after l := by
   rw [cellsBeforeChallenge, List.map_append, List.append_assoc]
   exact (VerifierProgram.after_bind_append _ (after_readCount hM hn) _).trans
     (VerifierProgram.after_bind_append _ (after_readChildren hs) l)
@@ -193,15 +201,36 @@ theorem movesOK_roundsProg : ∀ (k : ℕ) (claim : E), BMoves (sumcheckRoundsPr
 theorem movesOK_require (q : Prop) (inst : Decidable q) : BMoves (@VerifierProgram.require q inst) :=
   (Moves.require q).mono (fun _ h ↦ h) id (fun _ _ ↦ trivial) fun _ h ↦ h
 
+/-- The matrix batch's moves (research build): its proof of work, followed by its challenge, its
+rounds, the three final values and the check (`endSpec`'s program). -/
+theorem movesOK_matrixTail (claim : E → E) (n : ℕ) (C : E → List E × E → E → E → E → Prop)
+    {inst : ∀ l r a b c, Decidable (C l r a b c)} :
+    BMoves (do
+      VerifierProgram.grindProofOfWork matrixLambdaGrindBits
+      let l ← VerifierProgram.sampleChallenge
+      let r ← sumcheckRoundsProgram (claim l) n
+      let a ← VerifierProgram.readScalar
+      let b ← VerifierProgram.readScalar
+      let c ← VerifierProgram.readScalar
+      VerifierProgram.require (C l r a b c)
+      return true) := by
+  refine Moves.seq (Moves.grindP fun _ ↦ by decide +kernel) (fun _ _ ↦ ?_)
+    (fun _ _ _ ↦ Moves.startsSample_sampleChallenge _)
+  refine Moves.seq' Moves.sampleE fun _ _ ↦ ?_
+  refine Moves.seq' (movesOK_roundsProg _ _) fun _ _ ↦ ?_
+  refine Moves.seq' Moves.readE fun _ _ ↦ ?_
+  refine Moves.seq' Moves.readE fun _ _ ↦ ?_
+  refine Moves.seq' Moves.readE fun _ _ ↦ ?_
+  exact Moves.seq' (movesOK_require _ _) fun _ _ ↦ trivial
+
 theorem movesOK_batchRest (bytecode : List K) (cs : List ChildClaims) :
-    BMoves (batchingAfterChildren (DeferredBytecodeClaim.HoldsWithShape bytecode) bytecode cs) := by
+    BMoves (batchingAfterChildren (fun d : DeferredClaim ↦ DeferredBytecodeClaim.HoldsWithShape bytecode d.toBytecodeClaim) bytecode cs) := by
   unfold batchingAfterChildren
   refine Moves.seq (Moves.grindP fun _ ↦ by decide) (fun _ _ ↦ ?_)
     (fun _ _ _ ↦ Moves.startsSample_sampleChallenge _)
   refine Moves.seq' Moves.sampleE fun _ _ ↦ ?_
   refine Moves.seq' (movesOK_roundsProg _ _) fun _ _ ↦ ?_
-  refine Moves.seq' Moves.readE fun _ _ ↦ ?_
-  exact Moves.seq' (movesOK_require _ _) fun _ _ ↦ trivial
+  exact movesOK_matrixTail _ _ _
 
 /-! ## The certificate -/
 
@@ -226,11 +255,11 @@ def hist (p : BatchPre M bytecode) : List Ev := (cellsBeforeChallenge p.cs).map 
 
 /-- The certificate of the batching after a prefix's children: `restSpec`'s. -/
 noncomputable def cert (hb : bytecode.length = 2 ^ Nat.log2 bytecode.length)
-    (p : BatchPre M bytecode) : Cert (batchingAfterChildren (DeferredBytecodeClaim.HoldsWithShape bytecode) bytecode p.cs) :=
+    (p : BatchPre M bytecode) : Cert (batchingAfterChildren (fun d : DeferredClaim ↦ DeferredBytecodeClaim.HoldsWithShape bytecode d.toBytecodeClaim) bytecode p.cs) :=
   (restSpec hb p.lt p.shaped p.gap).toCertOfLead
 
 theorem after_hist (hM : M ≤ 2 ^ 64 - 1) (p : BatchPre M bytecode) :
-    (boundedBatchingProgram M bytecode).after p.hist = some (batchingAfterChildren (DeferredBytecodeClaim.HoldsWithShape bytecode) bytecode p.cs) := by
+    (boundedBatchingProgram M bytecode).after p.hist = some (batchingAfterChildren (fun d : DeferredClaim ↦ DeferredBytecodeClaim.HoldsWithShape bytecode d.toBytecodeClaim) bytecode p.cs) := by
   rw [hist, ← List.append_nil (List.map _ _), after_batchAny hM p.lt p.shaped]
   simp [VerifierProgram.after]
 
@@ -353,7 +382,7 @@ theorem batchCert_bound (hM : M ≤ 2 ^ 64 - 1) (h : List Ev) :
   · obtain ⟨p, h', rfl⟩ := hx
     show _ * batchCertε hb _ ≤ _
     rw [batchCertε_eq hb hM, p.grindBits_hist]
-    by_cases hr : (batchingAfterChildren (DeferredBytecodeClaim.HoldsWithShape bytecode) bytecode p.cs).Reachable h'
+    by_cases hr : (batchingAfterChildren (fun d : DeferredClaim ↦ DeferredBytecodeClaim.HoldsWithShape bytecode d.toBytecodeClaim) bytecode p.cs).Reachable h'
     · rw [min_eq_left ((movesOK_batchRest bytecode p.cs).grindBits_le hr)]
       exact Spec.toCertOfLead_bound _ le_rfl h'
     · simp only [BatchPre.cert, Spec.toCertOfLead, Spec.toCert_ε, hr, false_and, ↓reduceIte,
@@ -415,14 +444,21 @@ theorem costs_roundsProg : ∀ (k : ℕ) (claim : E), Costs 0 (sumcheckRoundsPro
     exact Costs.seq (costs_roundsProg k _) (fun _ _ ↦ trivial) (by omega)
 
 /-- The batching after its children costs `5` for the proof of work, `4` for the challenge, `6`
-per round, and the final read. -/
+per round; research build: as much for the matrix batch's proof of work, challenge and rounds; and
+the three final reads. -/
 theorem costs_batchRest (bytecode : List K) (cs : List ChildClaims) :
-    CostLE 0 (batchingAfterChildren (DeferredBytecodeClaim.HoldsWithShape bytecode) bytecode cs)
-      (5 + 4 + 6 * Nat.log2 bytecode.length + 1) := by
+    CostLE 0 (batchingAfterChildren
+        (fun d ↦ DeferredBytecodeClaim.HoldsWithShape bytecode d.toBytecodeClaim) bytecode cs)
+      (5 + 4 + 6 * Nat.log2 bytecode.length + 5 + 4 + 6 * (2 * blake3R1csLogSize) + 3) := by
   unfold batchingAfterChildren
   refine Costs.seq (Costs.grindP _) (fun _ _ ↦ ?_) (by omega)
   refine Costs.seq Costs.sampleE (fun _ _ ↦ ?_) (by omega)
   refine Costs.seq (costs_roundsProg _ _) (fun _ _ ↦ ?_) (by omega)
+  refine Costs.seq (Costs.grindP _) (fun _ _ ↦ ?_) (by omega)
+  refine Costs.seq Costs.sampleE (fun _ _ ↦ ?_) (by omega)
+  refine Costs.seq (costs_roundsProg _ _) (fun _ _ ↦ ?_) (by omega)
+  refine Costs.seq Costs.readE (fun _ _ ↦ ?_) (by omega)
+  refine Costs.seq Costs.readE (fun _ _ ↦ ?_) (by omega)
   refine Costs.seq Costs.readE (fun _ _ ↦ ?_) (by omega)
   exact Costs.seq (costs_require _ _ (n := 0)) (fun _ _ ↦ trivial) (by omega)
 
@@ -432,7 +468,7 @@ theorem costs_batchAny (M : ℕ) (bytecode : List K) :
     CostLE 0 (boundedBatchingProgram M bytecode)
       (rateScalars + (M * (childWordCount (Nat.log2 bytecode.length) +
         zerosToWholeRate (childWordCount (Nat.log2 bytecode.length))) + 5 + 4 + 6 * Nat.log2 bytecode.length +
-          1)) :=
+          5 + 4 + 6 * (2 * blake3R1csLogSize) + 3)) :=
   Costs.bind (costs_readCount M) fun n hn ↦
     (Costs.bind (costs_readChildren _ n) fun cs _ ↦ costs_batchRest bytecode cs).mono
       (by nlinarith) fun _ h ↦ h
@@ -475,7 +511,7 @@ theorem someGap_of_false (hb : bytecode.length = 2 ^ Nat.log2 bytecode.length)
     (hn : ¬ ∀ c ∈ cs, c.freshClaim.Holds bytecode ∧ c.carriedClaim.HoldsWithShape bytecode) :
     SomeGap bytecode cs := by
   by_contra hz
-  refine hn (holds_of_gaps (fun g hg ↦ ?_) hb.symm fun c hc ↦ (hs c hc).2)
+  refine hn (holds_of_gaps (fun g hg ↦ ?_) hb.symm fun c hc ↦ (hs c hc).2.1)
   by_contra h
   exact hz ⟨g, hg, h⟩
 
@@ -491,7 +527,7 @@ theorem doomed_of_falseChildren (hb : bytecode.length = 2 ^ Nat.log2 bytecode.le
   refine ⟨p.hist, ?_, Nat.zero_le _, ?_, ?_⟩
   · obtain ⟨seed, s, -, hxr⟩ := xrun_of_verify_from [] hv
     have ha : (boundedBatchingProgram M bytecode).after ((cellsBeforeChallenge cs).map Ev.read) =
-        some (batchingAfterChildren (DeferredBytecodeClaim.HoldsWithShape bytecode) bytecode cs) := p.after_hist hM
+        some (batchingAfterChildren (fun d : DeferredClaim ↦ DeferredBytecodeClaim.HoldsWithShape bytecode d.toBytecodeClaim) bytecode cs) := p.after_hist hM
     have h := xrun_reads _ _ _ _ _ [] ha hpre hxr
     rw [List.nil_append] at h
     exact h

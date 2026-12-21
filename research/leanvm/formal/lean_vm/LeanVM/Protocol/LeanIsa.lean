@@ -12,6 +12,7 @@ public import LeanVM.Arithmetization.Statement
 public import LeanVM.Protocol.Bus
 public import LeanVM.Protocol.FixedColumns
 public import LeanVM.Protocol.Stack
+public import LeanVM.Protocol.PLayout
 public import Statement.Prover.Flock
 
 /-!
@@ -53,10 +54,15 @@ verifier's (`idxColumn`), as the Rust's `Coord::Index` is.
 **The stack** (`crates/lean_vm_core/src/witness.rs`). Every committed column has a
 log-size, its table's; the `KECCAK` table's columns `0 … 64` but `14` have none (`IsVirtual`: the
 fifty value lanes and the fourteen columns riding `QKECCAK`'s spare slots; `Placement::VIRTUAL`,
-`witness.rs`; `layout.rs`), so `94` of the `158` columns are committed. The committed
-columns, in global order, are sorted by log-size, largest first, ties in global order
-(`stack_offsets`), and laid end to end at aligned offsets (`Blocks.layout`); the stack has
-`μ = max(⌈log₂ total⌉, 16)` variables (`placements_of`). Input lane `l` of the `KECCAK` table is
+`witness.rs`; `layout.rs`), so `94` of the `158` columns are committed. `QFLOCK` and every
+`BLAKE3` column are in two pieces (`blake3Pieces`, `Sizes.piece1`, `Sizes.piece2`): the rows below
+`2 ^ piece1` (`firstCube`) and, past them, `2 ^ piece2` rows (`secondCube`), every row the table
+announces (`Sizes.rows6_le_pieces`), the rows past both padding, read as `0`. The blocks
+(`committedBlocks`, `stacked_blocks`) are the committed columns' first pieces in global order,
+then the second pieces of `QFLOCK` and of the `BLAKE3` columns; they are sorted by log-size,
+largest first, ties in that order (`stack_offsets`), and laid end to end at aligned offsets
+(`Blocks.layout`); the stack has `μ = max(⌈log₂ total⌉, 16)` variables. Input lane `l` of the
+`KECCAK` table is
 read at slot `l` of `QKECCAK`, and its columns `0 … 13` at slots `50 … 63` (`qSlot`,
 `Blocks.sliceLayout`; `qkeccak_slot`, `crates/verifier/src/layout.rs`): cell `x`
 of the column at slot `k` is cell `x + k · 2^τ_KECCAK` of the region. The output lanes are *derived*
@@ -67,9 +73,13 @@ the Rust commits none. This is what the Keccak reduction proves of the claims on
 claim checks the output against the second segment of the committed middle state and the middle
 state against the first segment of the input, at the point the table sumcheck drew. With the
 Keccak predicate of `M3Holds` (every step's middle state is the first segment of its input), an
-output lane is the lane of Keccak-f[1600] of the row's input lanes (`keccakF_eq_segments`). The layout is `Layout.piecewise` of the blocks and the
-slices, renamed to the instance's columns; an output lane is routed to its input lane's slice,
-a reading no one makes, since the instance reads a derived column through `derived`.
+output lane is the lane of Keccak-f[1600] of the row's input lanes (`keccakF_eq_segments`). The
+layout is in pieces (`PLayout`, `colPieces`): a column riding `QKECCAK` one slice of it; a
+`BLAKE3` value limb its word of `QFLOCK`'s two pieces; `QFLOCK` itself `512` windows, one per
+word and piece, each that word over the piece's instances (`flockCube`); a `BLAKE3` column its
+two blocks; every
+other column its block, the output lanes included, a reading no one makes, since the instance
+reads a derived column through `derived`.
 
 **The public lines** (§8.2). Two: cells `0, 1` of `MEMORY_0` are `input₀, input₂`, of
 `MEMORY_1` are `input₁, input₃`. None is sent: the verifier computes every limb's value on its line
@@ -385,21 +395,178 @@ variable (prog : LeanIsaProgram) (s : Sizes)
 /-- The log-height of a column: its table's. -/
 abbrev kappa (c : Col) : ℕ := height prog s c.1
 
-/-- The committed columns in stacking order: largest first, ties in global order
-(`witness.rs`; `List.mergeSort` is stable). -/
-def stackOrder : List Col :=
-  committedColumns.mergeSort fun a b ↦ decide (kappa prog s b ≤ kappa prog s a)
+/-- A column riding `QKECCAK` has `KECCAK`'s log-height. -/
+theorem kappa_of_isKVirtual {c : Col} (h : IsKVirtual c) : kappa prog s c = s.τ 5 := by
+  simp only [kappa, h.1]
+  rfl
+
+/-- A column of the `BLAKE3` table has `BLAKE3`'s log-height. -/
+theorem kappa_of_blake3 {c : Col} (h : c.1 = opIdx 6) : kappa prog s c = s.τ 6 := by
+  simp only [kappa, h]
+  rfl
+
+/-- A `BLAKE3` value limb has `BLAKE3`'s log-height. -/
+theorem kappa_of_isLimb {c : Col} (h : IsLimb c) : kappa prog s c = s.τ 6 :=
+  kappa_of_blake3 prog s h.1
+
+/-- A lane has `KECCAK`'s log-height. -/
+theorem kappa_of_isLane {c : Col} (h : IsLane c) : kappa prog s c = s.τ 5 :=
+  kappa_of_isKVirtual prog s h.isKVirtual
+
+/-- `QFLOCK` has `τ_BLAKE3 + 8` variables. -/
+theorem kappa_flockCol : kappa prog s flockCol = s.τ 6 + 8 := rfl
+
+/-! ### The two pieces of the `BLAKE3` columns -/
+
+/-- The `BLAKE3` table's two committed pieces' log-heights (`blake3_pieces`,
+`crates/verifier/src/layout.rs`; `blake3Pieces`): `2 ^ piece1` rows from row `0`, where
+`piece1 = τ_BLAKE3 - 1`, then `2 ^ piece2` rows from row `2 ^ piece1`; the rows past both are
+padding rows, zero, and are not committed. A function of the announced rows. -/
+def Sizes.pieces (s : Sizes) : ℕ × ℕ := Verifier.blake3Pieces (s.rows 6) (s.τ 6)
+
+/-- The first piece's log-height. -/
+abbrev Sizes.piece1 (s : Sizes) : ℕ := s.pieces.1
+
+/-- The second piece's log-height. -/
+abbrev Sizes.piece2 (s : Sizes) : ℕ := s.pieces.2
+
+/-- The `BLAKE3` table has at least `2 ^ 3` rows (`TABLE_LOG_FLOORS`, `BLAKE3_PIECE_STEPS + 1`). -/
+theorem Sizes.three_le_τ6 (s : Sizes) : 3 ≤ s.τ 6 := by
+  have h : Verifier.tableLogFloors.getD ((6 : Fin 7) : ℕ) 0 = 3 := by decide
+  have := le_max_right (Nat.clog 2 (s.rows 6)) (Verifier.tableLogFloors.getD ((6 : Fin 7) : ℕ) 0)
+  unfold Sizes.τ
+  omega
+
+/-- The first piece is the table's first half. -/
+theorem Sizes.piece1_eq (s : Sizes) : s.piece1 = s.τ 6 - 1 := rfl
+
+/-- The first piece and one more variable are the table's. -/
+theorem Sizes.piece1_succ (s : Sizes) : s.piece1 + 1 = s.τ 6 := by
+  rw [s.piece1_eq]; have := s.three_le_τ6; omega
+
+/-- The second piece is at most the first. -/
+theorem Sizes.piece2_le (s : Sizes) : s.piece2 ≤ s.piece1 := by
+  simp only [Sizes.piece2, Sizes.piece1, Sizes.pieces, Verifier.blake3Pieces]
+  exact Nat.sub_le _ _
+
+/-- The table's height is two first pieces. -/
+theorem Sizes.pow_τ6 (s : Sizes) : 2 ^ s.τ 6 = 2 ^ s.piece1 + 2 ^ s.piece1 := by
+  rw [← s.piece1_succ, pow_succ]; ring
+
+/-- The second piece's height is at most the first's. -/
+theorem Sizes.pow_piece2_le (s : Sizes) : 2 ^ s.piece2 ≤ 2 ^ s.piece1 :=
+  Nat.pow_le_pow_right (by norm_num) s.piece2_le
+
+/-- The second piece's size divides the first's. -/
+theorem Sizes.pow_piece2_dvd (s : Sizes) : 2 ^ s.piece2 ∣ 2 ^ s.piece1 :=
+  Nat.pow_dvd_pow 2 s.piece2_le
+
+/-- **The `BLAKE3` table's rows fit in its two pieces** (`blake3_pieces`): the rows past the
+first piece are under `2 ^ piece2`, so every row is committed; only padding rows are not. -/
+theorem Sizes.rows6_le_pieces (s : Sizes) : s.rows 6 ≤ 2 ^ s.piece1 + 2 ^ s.piece2 := by
+  obtain ⟨b, hb⟩ : ∃ b, s.τ 6 = b + 3 := ⟨s.τ 6 - 3, by have := s.three_le_τ6; omega⟩
+  have hr := s.rows_le 6
+  rw [hb] at hr
+  simp only [Sizes.piece1, Sizes.piece2, Sizes.pieces, Verifier.blake3Pieces, hb,
+    show b + 3 - 1 = b + 2 from rfl, show b + 2 - 1 = b + 1 from rfl,
+    show Verifier.blake3PieceSteps = 2 from rfl, show List.range 2 = [0, 1] from rfl,
+    List.takeWhile_cons, List.takeWhile_nil, Nat.shiftRight_eq_div_pow, decide_eq_true_eq,
+    show b + 1 - 0 = b + 1 from rfl, show b + 1 - 1 = b from rfl]
+  generalize s.rows 6 = r at hr ⊢
+  have hp : 0 < 2 ^ b := Nat.two_pow_pos b
+  have e1 : r / 2 ^ (b + 1) = r / 2 ^ b / 2 := by rw [pow_succ, Nat.div_div_eq_div_mul]
+  have e2 : r / 2 ^ (b + 2) = r / 2 ^ b / 4 := by
+    rw [show b + 2 = b + 1 + 1 from rfl, pow_succ, ← Nat.div_div_eq_div_mul, e1,
+      Nat.div_div_eq_div_mul]
+  have hQ : r / 2 ^ b ≤ 8 := by
+    calc r / 2 ^ b ≤ 2 ^ (b + 3) / 2 ^ b := Nat.div_le_div_right hr
+      _ = 8 := by rw [pow_add, Nat.mul_div_cancel_left _ hp]; rfl
+  have h1 := Nat.div_mul_le_self r (2 ^ b)
+  have h2 := Nat.lt_div_mul_add (a := r) hp
+  have p3 : 2 ^ (b + 3) = 8 * 2 ^ b := by rw [pow_add]; ring
+  have p2 : 2 ^ (b + 2) = 4 * 2 ^ b := by rw [pow_add]; ring
+  have p1 : 2 ^ (b + 1) = 2 * 2 ^ b := by rw [pow_add]; ring
+  rw [e1, e2]
+  rw [p3] at hr
+  split_ifs <;>
+    simp only [List.length_cons, List.length_nil, show b + 2 - 0 = b + 2 from rfl,
+      show b + 2 - (0 + 1) = b + 1 from rfl, show b + 2 - (0 + 1 + 1) = b from rfl, p1, p2] <;>
+    (generalize r / 2 ^ b = Q at *; interval_cases Q <;> omega)
+
+/-- The first piece of a `BLAKE3` column, of height `2 ^ k = 2 ^ τ_BLAKE3`: its rows `0` to
+`2 ^ piece1`. -/
+def firstCube (k : ℕ) (hk : s.τ 6 = k) : SubCube k :=
+  SubCube.window k s.piece1 0 (by have := s.piece1_succ; omega)
+    (by subst hk; have := s.pow_τ6; have := Nat.two_pow_pos s.piece1; omega)
+
+/-- The second piece of a `BLAKE3` column: its `2 ^ piece2` rows from row `2 ^ piece1`. -/
+def secondCube (k : ℕ) (hk : s.τ 6 = k) : SubCube k :=
+  SubCube.window k s.piece2 (2 ^ s.piece1) (by have := s.piece1_succ; have := s.piece2_le; omega)
+    (by subst hk; rw [s.pow_τ6]; have := s.pow_piece2_le; omega)
+
+/-- `QFLOCK`'s piece `j` (`place`, `blake3flock.rs`): word `j / 2` of the instances of the first
+piece (`j` even: instances `0` to `2 ^ piece1`) or of the second (`j` odd: `2 ^ piece2` instances
+from `2 ^ piece1`), cells `2 ^ τ · (j / 2) + x` of the column of height `2 ^ k = 2 ^ (τ + 8)`. -/
+def flockCube (k : ℕ) (hk : s.τ 6 + 8 = k) (j : Fin 512) : SubCube k :=
+  if j.val % 2 = 0 then
+    SubCube.window k s.piece1 (2 ^ s.τ 6 * (j.val / 2)) (by have := s.piece1_succ; omega) (by
+      subst hk; rw [pow_add]
+      have h1 : j.val / 2 + 1 ≤ 2 ^ 8 := by have := j.isLt; norm_num; omega
+      have h2 := Nat.mul_le_mul_left (2 ^ s.τ 6) h1
+      have := s.pow_τ6
+      rw [Nat.mul_add, Nat.mul_one] at h2
+      omega)
+  else
+    SubCube.window k s.piece2 (2 ^ s.τ 6 * (j.val / 2) + 2 ^ s.piece1)
+      (by have := s.piece1_succ; have := s.piece2_le; omega) (by
+      subst hk; rw [pow_add]
+      have h1 : j.val / 2 + 1 ≤ 2 ^ 8 := by have := j.isLt; norm_num; omega
+      have h2 := Nat.mul_le_mul_left (2 ^ s.τ 6) h1
+      have := s.pow_τ6
+      have := s.pow_piece2_le
+      rw [Nat.mul_add, Nat.mul_one] at h2
+      omega)
+
+/-! ### The blocks -/
+
+/-- The column is committed in two pieces (`blake3_pieces`, `second_piece`,
+`crates/verifier/src/layout.rs`): `QFLOCK` and the `BLAKE3` table's columns. Of the latter, the
+value limbs have no block: they ride `QFLOCK`'s two pieces. -/
+abbrev HasSecond (c : Col) : Prop := c = flockCol ∨ c.1 = opIdx 6
+
+instance (c : Col) : Decidable (HasSecond c) := inferInstanceAs (Decidable (_ ∨ _))
+
+/-- A block of the stack: the first (or only) piece of a committed column (`.inl c`), or the
+second piece of a committed column in two pieces (`.inr c`). -/
+abbrev BlockId : Type := Col ⊕ Col
+
+/-- The blocks, as `stacked_blocks` lists them (`crates/verifier/src/layout.rs`): the committed
+columns' first pieces in global order, then the second pieces, in the same order. -/
+def committedBlocks : List BlockId :=
+  committedColumns.map .inl ++ (committedColumns.filter fun c ↦ decide (HasSecond c)).map .inr
+
+/-- A block's log-size (`column_kappas`): a column's in one piece its height; `QFLOCK`'s pieces
+`piece1 + 8` and `piece2 + 8`, a `BLAKE3` column's `piece1` and `piece2`. -/
+def blockSize : BlockId → ℕ
+  | .inl c => if c = flockCol then s.piece1 + 8 else if c.1 = opIdx 6 then s.piece1
+    else kappa prog s c
+  | .inr c => if c = flockCol then s.piece2 + 8 else s.piece2
+
+/-- The blocks in stacking order: largest first, ties in the order listed (`stack_offsets`;
+`List.mergeSort` is stable). -/
+def stackOrder : List BlockId :=
+  committedBlocks.mergeSort fun a b ↦ decide (blockSize prog s b ≤ blockSize prog s a)
 
 /-- Largest first. -/
 theorem stackOrder_pairwise :
-    (stackOrder prog s).Pairwise fun a b ↦ decide (kappa prog s b ≤ kappa prog s a) :=
+    (stackOrder prog s).Pairwise fun a b ↦ decide (blockSize prog s b ≤ blockSize prog s a) :=
   List.pairwise_mergeSort (fun _ _ _ h₁ h₂ ↦ by simp only [decide_eq_true_eq] at *; omega)
     (fun a b ↦ by simp only [Bool.or_eq_true, decide_eq_true_eq]; omega) _
 
-/-- The committed columns as aligned blocks, in stacking order. -/
+/-- The blocks as aligned blocks, in stacking order. -/
 def blocks : Blocks where
   n := (stackOrder prog s).length
-  size b := kappa prog s (stackOrder prog s)[b]
+  size b := blockSize prog s (stackOrder prog s)[b]
   descending a b hab := by
     rcases (Fin.le_iff_val_le_val.mp hab).eq_or_lt with h | h
     · rw [Fin.ext h]
@@ -414,29 +581,72 @@ def minMu : ℕ := 16
 def maxMu : ℕ := 30
 
 /-- The stack's number of variables: the blocks' total, rounded up to a power of two, at least
-`2 ^ MIN_MU` (`placements_of`, `witness.rs`). -/
+`2 ^ MIN_MU` (`build_layout`). -/
 def leanIsaμ : ℕ := max (Nat.clog 2 (blocks prog s).total) minMu
 
 /-- The blocks fit on the stack. -/
 theorem blocks_fits : (blocks prog s).total ≤ 2 ^ leanIsaμ prog s :=
   (Nat.le_pow_clog (by norm_num) _).trans (Nat.pow_le_pow_right (by norm_num) (le_max_left _ _))
 
-variable {prog s} in
-/-- The block of a committed column. -/
-def blockOf (c : Col) (h : ¬ IsVirtual c) : Fin (blocks prog s).n :=
-  ⟨(stackOrder prog s).idxOf c,
-    List.idxOf_lt_length_of_mem (List.mem_mergeSort.mpr (mem_committedColumns h))⟩
+/-- A committed column's first piece is a block. -/
+theorem inl_mem_stackOrder {c : Col} (h : ¬ IsVirtual c) : .inl c ∈ stackOrder prog s :=
+  List.mem_mergeSort.mpr (List.mem_append_left _ (List.mem_map_of_mem (mem_committedColumns h)))
 
-/-- The block of a committed column holds that column. -/
+/-- A committed column in two pieces has its second piece as a block. -/
+theorem inr_mem_stackOrder {c : Col} (h : ¬ IsVirtual c) (h2 : HasSecond c) :
+    .inr c ∈ stackOrder prog s :=
+  List.mem_mergeSort.mpr (List.mem_append_right _ (List.mem_map_of_mem
+    (List.mem_filter.mpr ⟨mem_committedColumns h, decide_eq_true h2⟩)))
+
+variable {prog s} in
+/-- The block of a committed column's first (or only) piece. -/
+def blockOf (c : Col) (h : ¬ IsVirtual c) : Fin (blocks prog s).n :=
+  ⟨(stackOrder prog s).idxOf (.inl c), List.idxOf_lt_length_of_mem (inl_mem_stackOrder prog s h)⟩
+
+variable {prog s} in
+/-- The block of the second piece of a committed column in two pieces. -/
+def blockOf2 (c : Col) (h : ¬ IsVirtual c) (h2 : HasSecond c) : Fin (blocks prog s).n :=
+  ⟨(stackOrder prog s).idxOf (.inr c),
+    List.idxOf_lt_length_of_mem (inr_mem_stackOrder prog s h h2)⟩
+
+/-- The block of a committed column holds its first piece. -/
 theorem stackOrder_blockOf (c : Col) (h : ¬ IsVirtual c) :
-    (stackOrder prog s)[(blockOf (prog := prog) (s := s) c h : ℕ)] = c :=
+    (stackOrder prog s)[(blockOf (prog := prog) (s := s) c h : ℕ)] = .inl c :=
   List.getElem_idxOf _
 
-/-- A committed column's block has the column's log-height. -/
-theorem size_blockOf (c : Col) (h : ¬ IsVirtual c) :
-    (blocks prog s).size (blockOf c h) = kappa prog s c := by
-  show kappa prog s (stackOrder prog s)[(blockOf (prog := prog) (s := s) c h : ℕ)] = _
+/-- The second block of a column in two pieces holds its second piece. -/
+theorem stackOrder_blockOf2 (c : Col) (h : ¬ IsVirtual c) (h2 : HasSecond c) :
+    (stackOrder prog s)[(blockOf2 (prog := prog) (s := s) c h h2 : ℕ)] = .inr c :=
+  List.getElem_idxOf _
+
+/-- A committed column's first block has its first piece's log-size. -/
+theorem size_blockOf' (c : Col) (h : ¬ IsVirtual c) :
+    (blocks prog s).size (blockOf c h) = blockSize prog s (.inl c) := by
+  show blockSize prog s (stackOrder prog s)[(blockOf (prog := prog) (s := s) c h : ℕ)] = _
   rw [stackOrder_blockOf]
+
+/-- A committed column in one piece has its block at its log-height. -/
+theorem size_blockOf (c : Col) (h : ¬ IsVirtual c) (h2 : ¬ HasSecond c) :
+    (blocks prog s).size (blockOf c h) = kappa prog s c := by
+  rw [size_blockOf']
+  have h1 : c ≠ flockCol := fun e ↦ h2 (.inl e)
+  have h3 : c.1 ≠ opIdx 6 := fun e ↦ h2 (.inr e)
+  simp only [blockSize, h1, h3, ↓reduceIte]
+
+/-- A committed `BLAKE3` column's first block has `piece1` variables. -/
+theorem size_blockOf_blake3 (c : Col) (h : ¬ IsVirtual c) (hb : c.1 = opIdx 6) :
+    (blocks prog s).size (blockOf c h) = s.piece1 := by
+  rw [size_blockOf']
+  have h1 : c ≠ flockCol := fun e ↦ by rw [e] at hb; exact absurd hb (by decide)
+  simp only [blockSize, h1, hb, ↓reduceIte]
+
+/-- A committed `BLAKE3` column's second block has `piece2` variables. -/
+theorem size_blockOf2_blake3 (c : Col) (h : ¬ IsVirtual c) (hb : c.1 = opIdx 6) :
+    (blocks prog s).size (blockOf2 c h (.inr hb)) = s.piece2 := by
+  show blockSize prog s (stackOrder prog s)[(blockOf2 (prog := prog) (s := s) c h _ : ℕ)] = _
+  rw [stackOrder_blockOf2]
+  have h1 : c ≠ flockCol := fun e ↦ by rw [e] at hb; exact absurd hb (by decide)
+  simp only [blockSize, h1, ↓reduceIte]
 
 /-- `QKECCAK` is committed. -/
 theorem not_isVirtual_keccakCol : ¬ IsVirtual keccakCol := by decide
@@ -446,17 +656,27 @@ def keccakBlock : Fin (blocks prog s).n := blockOf keccakCol not_isVirtual_kecca
 
 /-- The block of `QKECCAK` has `τ_KECCAK + 6` variables. -/
 theorem size_keccakBlock : (blocks prog s).size (keccakBlock prog s) = s.τ 5 + 6 :=
-  size_blockOf prog s _ _
+  size_blockOf prog s _ _ (by decide)
 
 /-- `QFLOCK` is committed. -/
 theorem not_isVirtual_flockCol : ¬ IsVirtual flockCol := by decide
 
-/-- The block of `QFLOCK`. -/
-def flockBlock : Fin (blocks prog s).n := blockOf flockCol not_isVirtual_flockCol
+/-- The block of `QFLOCK`'s first piece. -/
+def flockBlock1 : Fin (blocks prog s).n := blockOf flockCol not_isVirtual_flockCol
 
-/-- The block of `QFLOCK` has `τ_BLAKE3 + 8` variables. -/
-theorem size_flockBlock : (blocks prog s).size (flockBlock prog s) = s.τ 6 + 8 :=
-  size_blockOf prog s _ _
+/-- The block of `QFLOCK`'s second piece. -/
+def flockBlock2 : Fin (blocks prog s).n := blockOf2 flockCol not_isVirtual_flockCol (.inl rfl)
+
+/-- The block of `QFLOCK`'s first piece has `piece1 + 8` variables. -/
+theorem size_flockBlock1 : (blocks prog s).size (flockBlock1 prog s) = s.piece1 + 8 := by
+  rw [flockBlock1, size_blockOf']
+  simp only [blockSize, ↓reduceIte]
+
+/-- The block of `QFLOCK`'s second piece has `piece2 + 8` variables. -/
+theorem size_flockBlock2 : (blocks prog s).size (flockBlock2 prog s) = s.piece2 + 8 := by
+  show blockSize prog s (stackOrder prog s)[((flockBlock2 prog s : Fin _) : ℕ)] = _
+  rw [flockBlock2, stackOrder_blockOf2]
+  simp only [blockSize, ↓reduceIte]
 
 /-- The slot of `QKECCAK` a virtual column is read at: input lane `l`'s is `l`, output lane `l`
 is routed to input lane `l`'s (a reading no one makes, `derived`), and the spare columns `0 … 13`
@@ -484,57 +704,151 @@ def limbSlot : Fin 30 → Fin 256 :=
 def fSlot (c : Col) : Fin 256 :=
   if h : 12 ≤ c.2.val ∧ c.2.val < 42 then limbSlot ⟨c.2.val - 12, by omega⟩ else 0
 
-/-- Where a column is read: a committed column at its block, a column riding `QKECCAK` at its
-slot there, a `BLAKE3` value limb at its word of `QFLOCK`. -/
-def route (c : Col) : Fin (blocks prog s).n ⊕ (Fin 64 ⊕ Fin 256) :=
-  if h : IsKVirtual c then .inr (.inl (qSlot c))
-  else if h' : IsLimb c then .inr (.inr (fSlot c))
-  else .inl (blockOf c (by rintro (h₁ | h₁) <;> contradiction))
+/-! ### The layout -/
 
-/-- A route keeps the column's log-height. -/
-theorem route_kappa (c : Col) :
-    Sum.elim (blocks prog s).size (Sum.elim (fun _ ↦ s.τ 5) (fun _ ↦ s.τ 6)) (route prog s c) =
-      kappa prog s c := by
-  unfold route
-  split_ifs with h h'
-  · simp only [Sum.elim_inr, Sum.elim_inl, kappa, h.1]
-    rfl
-  · simp only [Sum.elim_inr, kappa, h'.1]
-    rfl
-  · simp only [Sum.elim_inl, size_blockOf]
+/-- The aligned blocks' lifts. -/
+abbrev blockLayout : Layout (leanIsaμ prog s) (Fin (blocks prog s).n) (blocks prog s).size :=
+  (blocks prog s).layout (blocks_fits prog s)
 
-/-- The layout of the stack: the committed columns at their aligned blocks, a column of the
-`KECCAK` table riding `QKECCAK` at its slot (`qSlot`), a `BLAKE3` value limb at its word of
-`QFLOCK` (`fSlot`). -/
-def layout : Layout (leanIsaμ prog s) Col (kappa prog s) :=
-  (((blocks prog s).layout (blocks_fits prog s)).piecewise
-    (((blocks prog s).sliceLayout (blocks_fits prog s) (keccakBlock prog s) 6
-      (fun l : Fin 64 ↦ (⟨l, by omega⟩ : Fin (2 ^ 6)))
-      (κ := fun _ ↦ s.τ 5) fun _ ↦ size_keccakBlock prog s).piecewise
-    ((blocks prog s).sliceLayout (blocks_fits prog s) (flockBlock prog s) 8
-      (fun l : Fin 256 ↦ (⟨l, by omega⟩ : Fin (2 ^ 8)))
-      (κ := fun _ ↦ s.τ 6) fun _ ↦ size_flockBlock prog s))).comap (route prog s)
-    (route_kappa prog s)
+/-- The slots of `QKECCAK`: slot `l` the block's cells `l · 2 ^ τ_KECCAK + x`. -/
+abbrev keccakSlices : Layout (leanIsaμ prog s) (Fin 64) (fun _ ↦ s.τ 5) :=
+  (blocks prog s).sliceLayout (blocks_fits prog s) (keccakBlock prog s) 6
+    (fun l : Fin 64 ↦ (⟨l, by omega⟩ : Fin (2 ^ 6))) fun _ ↦ size_keccakBlock prog s
 
-/-- A column riding `QKECCAK` has `KECCAK`'s log-height. -/
-theorem kappa_of_isKVirtual {c : Col} (h : IsKVirtual c) : kappa prog s c = s.τ 5 := by
-  simp only [kappa, h.1]
-  rfl
+/-- The words of `QFLOCK`'s first piece: word `w` the block's cells `w · 2 ^ piece1 + x`. -/
+abbrev flockSlices1 : Layout (leanIsaμ prog s) (Fin 256) (fun _ ↦ s.piece1) :=
+  (blocks prog s).sliceLayout (blocks_fits prog s) (flockBlock1 prog s) 8
+    (fun l : Fin 256 ↦ (⟨l, by omega⟩ : Fin (2 ^ 8))) fun _ ↦ size_flockBlock1 prog s
 
-/-- A `BLAKE3` value limb has `BLAKE3`'s log-height. -/
-theorem kappa_of_isLimb {c : Col} (h : IsLimb c) : kappa prog s c = s.τ 6 := by
-  simp only [kappa, h.1]
-  rfl
+/-- The words of `QFLOCK`'s second piece: word `w` the block's cells `w · 2 ^ piece2 + x`. -/
+abbrev flockSlices2 : Layout (leanIsaμ prog s) (Fin 256) (fun _ ↦ s.piece2) :=
+  (blocks prog s).sliceLayout (blocks_fits prog s) (flockBlock2 prog s) 8
+    (fun l : Fin 256 ↦ (⟨l, by omega⟩ : Fin (2 ^ 8))) fun _ ↦ size_flockBlock2 prog s
 
-/-- A lane has `KECCAK`'s log-height. -/
-theorem kappa_of_isLane {c : Col} (h : IsLane c) : kappa prog s c = s.τ 5 :=
-  kappa_of_isKVirtual prog s h.isKVirtual
+/-- `QFLOCK`'s piece `j`: word `j / 2` of its first piece's instances (`j` even) or of its
+second's (`j` odd). -/
+def flockPiece (k : ℕ) (hk : s.τ 6 + 8 = k) (j : Fin 512) : LPiece (leanIsaμ prog s) k :=
+  if h : j.val % 2 = 0 then
+    LPiece.ofLayout (flockSlices1 prog s) ⟨j.val / 2, by omega⟩ (flockCube s k hk j)
+      (by simp only [flockCube, h, ↓reduceIte, SubCube.window])
+  else
+    LPiece.ofLayout (flockSlices2 prog s) ⟨j.val / 2, by omega⟩ (flockCube s k hk j)
+      (by simp only [flockCube, h, ↓reduceIte, SubCube.window])
+
+/-- `QFLOCK`'s piece `j` holds the cells of its sub-cube. -/
+theorem flockPiece_cube (k : ℕ) (hk : s.τ 6 + 8 = k) (j : Fin 512) :
+    (flockPiece prog s k hk j).cube = flockCube s k hk j := by
+  unfold flockPiece; split_ifs <;> rfl
+
+/-- The pieces a column is read in (`Layout::pieces`, `crates/verifier/src/layout.rs`): a
+column riding `QKECCAK` its slot there, whole; a `BLAKE3` value limb its word of each of
+`QFLOCK`'s two pieces, its first and second pieces; `QFLOCK` its `2 · 256` words of its two
+pieces; a committed `BLAKE3` column its two blocks; any other column its block, whole. -/
+def colPieces (c : Col) : List (LPiece (leanIsaμ prog s) (kappa prog s c)) :=
+  if hk : IsKVirtual c then
+    [LPiece.ofLayout (keccakSlices prog s) (qSlot c) (SubCube.whole _)
+      (kappa_of_isKVirtual prog s hk).symm]
+  else if hl : IsLimb c then
+    [LPiece.ofLayout (flockSlices1 prog s) (fSlot c)
+        (firstCube s _ (kappa_of_isLimb prog s hl).symm) rfl,
+      LPiece.ofLayout (flockSlices2 prog s) (fSlot c)
+        (secondCube s _ (kappa_of_isLimb prog s hl).symm) rfl]
+  else if hf : c = flockCol then
+    List.ofFn (flockPiece prog s _ (by rw [hf]; rfl))
+  else if hb : c.1 = opIdx 6 then
+    [LPiece.ofLayout (blockLayout prog s) (blockOf c (by rintro (h | h) <;> contradiction))
+        (firstCube s _ (kappa_of_blake3 prog s hb).symm) (size_blockOf_blake3 prog s c _ hb),
+      LPiece.ofLayout (blockLayout prog s) (blockOf2 c (by rintro (h | h) <;> contradiction)
+          (.inr hb))
+        (secondCube s _ (kappa_of_blake3 prog s hb).symm) (size_blockOf2_blake3 prog s c _ hb)]
+  else
+    [LPiece.ofLayout (blockLayout prog s) (blockOf c (by rintro (h | h) <;> contradiction))
+      (SubCube.whole _) (size_blockOf prog s c _ (by rintro (h | h) <;> contradiction))]
+
+/-- The first piece of a `BLAKE3` column holds its rows below `2 ^ piece1`. -/
+theorem mem_firstCube (k : ℕ) (hk : s.τ 6 = k) (i : Fin (2 ^ k)) :
+    (firstCube s k hk).Mem i ↔ i.val < 2 ^ s.piece1 := by
+  rw [firstCube, SubCube.mem_window _ _ (dvd_zero _)]
+  omega
+
+/-- The second piece of a `BLAKE3` column holds its rows from `2 ^ piece1` to
+`2 ^ piece1 + 2 ^ piece2`. -/
+theorem mem_secondCube (k : ℕ) (hk : s.τ 6 = k) (i : Fin (2 ^ k)) :
+    (secondCube s k hk).Mem i ↔ 2 ^ s.piece1 ≤ i.val ∧ i.val < 2 ^ s.piece1 + 2 ^ s.piece2 :=
+  SubCube.mem_window _ _ s.pow_piece2_dvd i
+
+/-- `QFLOCK`'s piece `j` holds the cells `2 ^ τ · (j / 2) + x`, `x` an instance of the piece. -/
+theorem mem_flockCube (k : ℕ) (hk : s.τ 6 + 8 = k) (j : Fin 512) (i : Fin (2 ^ k)) :
+    (flockCube s k hk j).Mem i ↔
+      if j.val % 2 = 0 then
+        2 ^ s.τ 6 * (j.val / 2) ≤ i.val ∧ i.val < 2 ^ s.τ 6 * (j.val / 2) + 2 ^ s.piece1
+      else 2 ^ s.τ 6 * (j.val / 2) + 2 ^ s.piece1 ≤ i.val ∧
+        i.val < 2 ^ s.τ 6 * (j.val / 2) + 2 ^ s.piece1 + 2 ^ s.piece2 := by
+  have hd1 : 2 ^ s.piece1 ∣ 2 ^ s.τ 6 := Nat.pow_dvd_pow 2 (by have := s.piece1_succ; omega)
+  unfold flockCube
+  split_ifs with h
+  · exact SubCube.mem_window _ _ (Dvd.dvd.mul_right hd1 _) i
+  · exact SubCube.mem_window _ _ (Nat.dvd_add (Dvd.dvd.mul_right (s.pow_piece2_dvd.trans hd1) _)
+      s.pow_piece2_dvd) i
+
+/-- The piece of `QFLOCK` a cell is in: twice its word, plus one past the first piece. -/
+def flockTag (k : ℕ) (i : Fin (2 ^ k)) : ℕ :=
+  2 * (i.val / 2 ^ s.τ 6) + if i.val % 2 ^ s.τ 6 < 2 ^ s.piece1 then 0 else 1
+
+/-- A cell of `QFLOCK`'s piece `j` is tagged `j`. -/
+theorem flockTag_of_mem (k : ℕ) (hk : s.τ 6 + 8 = k) (j : Fin 512) (i : Fin (2 ^ k))
+    (h : (flockCube s k hk j).Mem i) : flockTag s k i = j.val := by
+  rw [mem_flockCube] at h
+  have hT := s.pow_τ6
+  have h2 := s.pow_piece2_le
+  have hp : 0 < 2 ^ s.τ 6 := Nat.two_pow_pos _
+  have hm := Nat.mod_add_div i.val (2 ^ s.τ 6)
+  unfold flockTag
+  split_ifs at h with hj
+  · have hd : i.val / 2 ^ s.τ 6 = j.val / 2 :=
+      Nat.div_eq_of_lt_le (by rw [Nat.mul_comm]; exact h.1)
+        (by rw [Nat.add_mul, one_mul, Nat.mul_comm]; omega)
+    rw [hd] at hm ⊢
+    rw [ite_eq_left (by omega)]
+    omega
+  · have hd : i.val / 2 ^ s.τ 6 = j.val / 2 :=
+      Nat.div_eq_of_lt_le (by rw [Nat.mul_comm]; omega)
+        (by rw [Nat.add_mul, one_mul, Nat.mul_comm]; omega)
+    rw [hd] at hm ⊢
+    rw [ite_eq_right (by omega)]
+    omega
+
+/-- No cell of a column is in two of its pieces. -/
+theorem colPieces_disjoint (c : Col) :
+    (colPieces prog s c).Pairwise fun p p' ↦ ∀ i, ¬ (p.cube.Mem i ∧ p'.cube.Mem i) := by
+  unfold colPieces
+  split_ifs with hk hl hf hb
+  · exact List.pairwise_singleton _ _
+  · refine List.pairwise_pair.mpr fun i ⟨h1, h2⟩ ↦ ?_
+    simp only [LPiece.ofLayout] at h1 h2
+    rw [mem_firstCube] at h1
+    rw [mem_secondCube] at h2
+    omega
+  · refine pairwise_ofFn_of_tag _ (flockTag s _) fun j i h ↦ ?_
+    rw [flockPiece_cube] at h
+    exact flockTag_of_mem s _ _ j i h
+  · refine List.pairwise_pair.mpr fun i ⟨h1, h2⟩ ↦ ?_
+    simp only [LPiece.ofLayout] at h1 h2
+    rw [mem_firstCube] at h1
+    rw [mem_secondCube] at h2
+    omega
+  · exact List.pairwise_singleton _ _
+
+/-- The layout of the stack (`Layout::pieces`): every column read in its pieces (`colPieces`). -/
+def layout : PLayout (leanIsaμ prog s) Col (kappa prog s) :=
+  ⟨colPieces prog s, colPieces_disjoint prog s⟩
 
 /-- The Keccak region: `QKECCAK`, `2 ^ τ_KECCAK` steps. -/
 def keccakRegion : KeccakRegion (shape prog s) := ⟨keccakCol, s.τ 5, rfl⟩
 
-/-- The Flock region: `QFLOCK`, `2 ^ τ_BLAKE3` instances (research build). -/
-def flockRegion : FlockRegion (shape prog s) := ⟨flockCol, s.τ 6, rfl⟩
+/-- The Flock region: `QFLOCK`, `2 ^ τ_BLAKE3` instances, the first `rows_BLAKE3` compressions, the
+`BLAKE3` table's announced rows (research build). -/
+def flockRegion : FlockRegion (shape prog s) := ⟨flockCol, s.τ 6, s.rows 6, rfl⟩
 
 /-- The state after twelve rounds the stack commits at step `x`: slots `25 … 49` of `QKECCAK`. -/
 def midState (q : Column (leanIsaμ prog s)) (x : Fin (2 ^ s.τ 5)) : KeccakState :=
@@ -589,16 +903,12 @@ def publicLines (input : PublicInput) : Vector (PublicLine (shape prog s)) 2 :=
 
 /-- The verifier's padding row of a table, in `K` (`Table::padding`,
 `crates/verifier/src/layout.rs`): zero, but for the `KECCAK` output lanes, which hold
-Keccak-f[1600] of the zero state, and the `BLAKE3` value limbs, which hold Flock's padding
-instance (`blake3_padding_word`). -/
+Keccak-f[1600] of the zero state (the `BLAKE3` value limbs are `q_flock`'s words, whose padding
+instances are zero). -/
 def padRowK (t : Verifier.Table) : List K :=
   (List.range t.width).map fun i ↦
     if t.opcode = Verifier.opKeccak ∧ Verifier.keccakOut ≤ i ∧ i < Verifier.keccakOut + 25 then
       K.ofBits (Keccak.lane (keccakF1600 (Vector.replicate 25 0)) (i - Verifier.keccakOut)).toNat
-    else if t.opcode = Verifier.opBlake3 then
-      match Verifier.blake3Slot (t.columns.getD i "") with
-      | some slot => K.ofBits (Verifier.blake3PaddingWord slot)
-      | none => 0
     else 0
 
 theorem padRowK_length (t : Verifier.Table) : (padRowK t).length = t.width := by
@@ -611,7 +921,6 @@ theorem padding_eq_map_ofK (t : Verifier.Table) : t.padding = (padRowK t).map of
   simp only [Function.comp_apply]
   split_ifs
   · rfl
-  · rcases Verifier.blake3Slot (t.columns.getD i "") with _ | slot <;> simp [Verifier.eOfNat]
   · rfl
 
 /-! ### The `KECCAK` padding row, by column -/
@@ -643,8 +952,7 @@ theorem padRowK_keccak_getD (i : ℕ) (hi : i < 92) :
     congr 1
     apply BitVec.eq_of_toNat_eq
     simp
-  · have hb : (Verifier.tables.getD 5 default).opcode ≠ Verifier.opBlake3 := by rw [ho]; decide
-    rw [ite_eq_right (fun h' ↦ h h'.2), dite_eq_right h, ite_eq_right (fun h' ↦ absurd h' hb)]
+  · rw [ite_eq_right (fun h' ↦ h h'.2), dite_eq_right h]
 
 /-- The public row a padding row holds: the verifier's (`padRowK`) for an opcode table, zero for
 the column groups, which have no padding row. -/
@@ -1030,11 +1338,24 @@ def witnessColumn (w : EnsembleWitness (leanIsaEnsemble prog κ)) :
   | ⟨⟨3, _⟩, _⟩ => flockWitness prog s w
   | ⟨⟨j + 4, h⟩, i⟩ => Vector.ofFn fun x ↦ cellOf (tableAt w ⟨j, by omega⟩) x i
 
-/-- The stack of a witness at the sizes `s`: its committed columns at their blocks, zero past
-the last. -/
+/-- Cell `i` of block `b` of a witness's stack (`stack`, `crates/verifier/src/layout.rs`): a
+column in one piece its cell `i`; a `BLAKE3` column's first piece its row `i`, its second piece
+its row `2 ^ piece1 + i`; `QFLOCK`'s pieces the instances' words, slot-major over each piece's
+own instances: word `i / 2 ^ piece1` of instance `i mod 2 ^ piece1`, and word `i / 2 ^ piece2` of
+instance `2 ^ piece1 + i mod 2 ^ piece2` (`place`, `blake3flock.rs`). -/
+def blockCell (w : EnsembleWitness (leanIsaEnsemble prog κ)) : BlockId → ℕ → K
+  | .inl c, i => if c = flockCol then
+      (flockWitness prog s w).toArray.getD (i % 2 ^ s.piece1 + 2 ^ s.τ 6 * (i / 2 ^ s.piece1)) 0
+    else (witnessColumn prog s w c).toArray.getD i 0
+  | .inr c, i => if c = flockCol then
+      (flockWitness prog s w).toArray.getD
+        (2 ^ s.piece1 + i % 2 ^ s.piece2 + 2 ^ s.τ 6 * (i / 2 ^ s.piece2)) 0
+    else (witnessColumn prog s w c).toArray.getD (2 ^ s.piece1 + i) 0
+
+/-- The stack of a witness at the sizes `s`: its blocks in stacking order, zero past the last. -/
 def stackOf (w : EnsembleWitness (leanIsaEnsemble prog κ)) : Column (leanIsaμ prog s) :=
-  (blocks prog s).stackColumn (fun b ↦ witnessColumn prog s w (stackOrder prog s)[b])
-    (leanIsaμ prog s)
+  (blocks prog s).stackColumn
+    (fun b ↦ Vector.ofFn fun i ↦ blockCell prog s w (stackOrder prog s)[b] i.val) (leanIsaμ prog s)
 
 end StackOf
 

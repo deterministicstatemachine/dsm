@@ -184,6 +184,7 @@ fn body(pk: &[u8], set_id: [u8; 32]) -> EconomicRootClaimBody {
         sigalg::SPHINCS_PLUS_SPX256F,
         pk,
         ATT_A,
+        dsm::economic::lineage::activation_parent(),
     )
     .expect("valid body")
 }
@@ -298,6 +299,7 @@ fn registering_an_arbitrary_root_yields_nothing_validated() {
         dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
         &pk,
         ATT_A,
+        dsm::economic::lineage::activation_parent(),
     )
     .expect("a claim body");
     let envelope =

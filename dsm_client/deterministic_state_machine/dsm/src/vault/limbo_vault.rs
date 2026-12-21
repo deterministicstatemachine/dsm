@@ -482,21 +482,6 @@ pub struct LimboVault {
     /// eventually disagree with nothing to say which was right. See
     /// `dsm_sdk::sdk::vault_rehydration`.
     pub current_sequence: u64,
-    /// DEPRECATION RESIDUE — SEMANTICALLY DEAD. Do not read this for any
-    /// decision, and do not add a reader. SCHEDULED FOR REMOVAL together with
-    /// the `amm_vault_records.anchor_enforcement` column.
-    ///
-    /// It was meant to select whether a `RouteCommitHop`'s anchor binding
-    /// fields were mandatory, accepted-if-present or grandfathered. The code
-    /// that decides that — `route_commit_sdk::enforce_parent_binding` — is
-    /// UNCONDITIONAL and never consulted this, so the selector could only ever
-    /// have described a weaker posture than the one in force. AMM `dlv.create`
-    /// now refuses any spec that is not the canonical `Required`, and
-    /// `vault_rehydration` derives the posture instead of reading it back.
-    ///
-    /// It is not in `LimboVaultProto` either: the decoder hardcodes 0, so a
-    /// loaded vault has never carried a meaningful value here.
-    pub anchor_enforcement: i32,
     /// THE DLV-POLICY DIGEST - the vault's behavioural-policy identity, and a
     /// creator-SIGNED one: it is folded into `parameters_hash`, so `verify`
     /// refuses a vault whose digest was altered after birth. For an AMM DLV it
@@ -655,7 +640,6 @@ impl TryFrom<crate::types::proto::LimboVaultProto> for LimboVault {
             // Deprecation residue: not in the proto, and nothing reads it for
             // a decision. The 0 here is NOT "no enforcement" — anchor binding
             // is unconditional; see the field's doc.
-            anchor_enforcement: 0,
             // Phase 13 follow-up: decode the persisted policy_digest if
             // present.  Length is strict-validated as 32 bytes; any
             // other length is treated as `None` so a legacy proto with
@@ -945,44 +929,6 @@ fn encode_fulfillment_condition(
 // DeviceState root, RelationshipChainState tip, etc.) before calling.
 
 impl LimboVault {
-    /// Rehydrate and verify a vault from its decentralized storage post.
-    pub fn from_vault_post(post: &VaultPost) -> Result<Self, DsmError> {
-        // Decode proto
-        let proto = crate::types::proto::LimboVaultProto::decode(post.vault_data.as_ref())
-            .map_err(|e| {
-                DsmError::serialization_error("LimboVaultProto", "decode", None::<&str>, Some(e))
-            })?;
-
-        let vault = Self::try_from(proto)?;
-
-        // Parameter commitment matches
-        if !secure_eq(&vault.parameters_hash, &post.commitment_hash) {
-            return Err(DsmError::invalid_operation("commitment hash mismatch"));
-        }
-
-        // Vault ID matches
-        if vault.id != post.vault_id {
-            return Err(DsmError::invalid_operation("vault id mismatch"));
-        }
-
-        // Creator label matches (decimal label of creator public key)
-        let expected_creator = decimal_label("pk-", &vault.creator_public_key);
-        if post.creator_id != expected_creator {
-            return Err(DsmError::invalid_operation("creator label mismatch"));
-        }
-
-        // Signature over parameters
-        if !sphincs::sphincs_verify(
-            &vault.creator_public_key,
-            &vault.parameters_hash,
-            &vault.creator_signature,
-        )? {
-            return Err(DsmError::invalid_operation("invalid creator signature"));
-        }
-
-        Ok(vault)
-    }
-
     /// Construct a minimal `LimboVault` from only the essential fields needed for
     /// dBTC exit operations. Used when loading vaults from storage nodes where only
     /// the `LimboVaultProto` is available, carrying the fulfillment condition and
@@ -1022,7 +968,6 @@ impl LimboVault {
             reference_state_hash,
             entry_header: None,
             current_sequence: 0,
-            anchor_enforcement: 0,
             // Phase 13 follow-up: no policy digest at construction time;
             // dlv.create stamps the real value via `dlv_manager.get_vault()`
             // immediately after `finalize_vault` returns.
@@ -1257,7 +1202,6 @@ impl LimboVaultDraft {
             reference_state_hash: self.reference_state_hash,
             entry_header: None,
             current_sequence: 0,
-            anchor_enforcement: 0,
             // Phase 13 follow-up: no policy digest at finalize time;
             // dlv.create stamps the real value via `dlv_manager.get_vault()`
             // after this function returns.
@@ -2276,7 +2220,6 @@ impl Default for LimboVault {
             reference_state_hash: [0u8; 32],
             entry_header: None,
             current_sequence: 0,
-            anchor_enforcement: 0,
             // Phase 13 follow-up: no policy digest at construction time;
             // dlv.create stamps the real value via `dlv_manager.get_vault()`
             // immediately after `finalize_vault` returns.

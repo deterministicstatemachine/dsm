@@ -221,6 +221,8 @@ const SELECT_COLS: &str =
 
 /// The artifact row for `object_key`.
 pub fn get_artifact(object_key: &str) -> Result<Option<FrozenArtifact>> {
+    #[cfg(feature = "econ-proof")]
+    crate::sdk::econ_proof::meter::addressed_read();
     let binding = get_connection()?;
     let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
     Ok(conn

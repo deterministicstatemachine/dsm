@@ -25,7 +25,7 @@ import LeanVM.Guest.Data.ValNames.«verify_sub»
   the seed's capacity (the first four permuted in);
 * `vsRootsT_holds`, `vs_absorbRoot`: the last four announced words permuted in, the root's two
   words read and waiting;
-* `vsSqzT_holds`: a squeeze with nothing waiting; `vsTabsT_holds`: `tabs = g_squares·g^236`;
+* `vsSqzT_holds`: a squeeze with nothing waiting; `vsTabsT_holds`: `tabs = g_squares·g^239`;
 * `mem_size`, `mem_size_le`: a memory image holding `n` words at one pointer has at least `n`.
 -/
 
@@ -78,12 +78,12 @@ theorem readsAt_ext {p : E} {xs ys : List E} (hl : xs.length = ys.length)
 /-! ## The window table -/
 
 set_option maxRecDepth 100000 in
-/-- `tabs = g_squares · g^236`'s word. -/
+/-- `tabs = g_squares · g^239`'s word. -/
 theorem vsWinWord_eq : vsWinWord = gen ^ winTabAt := by
   rw [vsWinWord, word_eOfNat, gen_pow_eq_ofK, eOfNat, ← gpowK_eq (by unfold u128Bound winTabAt; omega)]
   congr 1
 
-/-- `tabs` into `d`: `g_squares · g^236`. -/
+/-- `tabs` into `d`: `g_squares · g^239`. -/
 theorem vsTabsT_holds {c d : ℕ} {X : Prop}
     (h : Stmt.HoldsList C rd σ (vsTabsT c d) X kret) : σ (.n d) = σ (.n (val% «verify_sub» "g_squares")) * gen ^ winTabAt ∧ X := by
   simp only [vsTabsT, vsConst, vsMul, Stmt.HoldsList, Stmt.Holds, Atom.Holds] at h
@@ -330,7 +330,7 @@ theorem mem_size_le {κ : ℕ} (hκ : κ ≤ 32) (L : MemoryImage κ) {p : E} {x
   have : 2 ^ κ ≤ 2 ^ 32 := Nat.pow_le_pow_right (by norm_num) hκ
   omega
 
-/-- The window table at `g_squares·g^236` gives the memory at least `2^11` words. -/
+/-- The window table at `g_squares·g^239` gives the memory at least `2^11` words. -/
 theorem winTab_kappa {κ : ℕ} (hκ : κ ≤ 32) (L : MemoryImage κ) {q : E} (h : ExpWinTab L.read q) :
     winTabBits ≤ κ := by
   have hs := mem_size hκ L (p := q * gen ^ winTabAt) (n := 2 ^ winTabBits) (by norm_num)

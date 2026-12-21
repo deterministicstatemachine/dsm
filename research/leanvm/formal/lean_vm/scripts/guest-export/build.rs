@@ -138,6 +138,12 @@ fn main() {
     }
     let export = manifest.join("src/export/mod.rs");
     let mut text = std::fs::read_to_string(&aggregation).unwrap();
+    // The crate's own tests are not part of the overlay: they read test vectors by a path relative to the crate and
+    // link dev-dependencies from outside leanVM (`dsm-sphincs`), and the exporters use none of them (`guest_diff`
+    // reads only the test-only hooks of the crate's other modules, such as `hints.rs`'s `FORGE`).
+    let tests = "#[cfg(test)]\nmod tests;\n";
+    assert!(text.contains(tests), "the crate declares its tests in its root");
+    text = text.replace(tests, "");
     text.push_str(&format!(
         "\n// Appended by leanvm-guest-export's build.rs.\n#[path = {:?}]\npub mod lean_export;\n",
         export.display().to_string()
@@ -157,6 +163,17 @@ fn main() {
         let text = std::fs::read_to_string(&f).unwrap();
         std::fs::write(&f, text.replace("crate::", "crate::compiler_overlay::")).unwrap();
     }
+
+    // The digest the crate's tests pin the first program by (`FIRST_PROGRAM_IV`, which
+    // `the_first_program_is_the_one_earlier_proofs_were_made_with` compares with `unified_guest`'s Fiat-Shamir IV),
+    // read from the crate's own source: the export fails unless the program it writes has it (`main.rs`).
+    let pin = std::fs::read_to_string(crate_dir.join("src/tests.rs")).unwrap();
+    let pin = pin
+        .lines()
+        .find_map(|l| l.strip_prefix("const FIRST_PROGRAM_IV: &str = \"")?.strip_suffix("\";"))
+        .expect("the crate's tests pin the first program's digest");
+    assert!(pin.len() == 64 && pin.bytes().all(|b| b.is_ascii_hexdigit()), "the pin is a 32-byte digest in hex");
+    println!("cargo:rustc-env=FIRST_PROGRAM_IV={pin}");
 
     // The leanVM checkout the data is exported from.
     println!("cargo:rustc-env=LEANVM_DIR={}", leanvm.display());

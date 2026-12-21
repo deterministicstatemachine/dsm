@@ -388,7 +388,7 @@ fn parent_binds_the_key(
             }
             Ok(())
         }
-        ParentClaimRef::Conditional { fulfillment_id } => {
+        ParentClaimRef::Conditional { fulfillment_id, .. } => {
             let parent = evidence
                 .parent_fulfillment
                 .as_ref()
@@ -493,7 +493,7 @@ pub(crate) fn closure_object_verifies(reference: &ValidationRef, bytes: &[u8]) -
             // Amendments S20 and S40).
         } => matches!(
             crate::economic::claim_envelope::decode_registered_economic_claim(bytes),
-            Ok(crate::economic::claim_envelope::RegisteredEconomicClaim::ConditionalSofi(c))
+            Ok(crate::economic::claim_envelope::RegisteredEconomicClaim::ConditionalSofi(c, _))
                 if c.genesis == *genesis
                     && c.device_id == *device_id
                     && c.position == *position
@@ -1169,6 +1169,7 @@ mod tests {
             SIG_ALG,
             pk,
             crate::sofi::validation::fixtures::TRADER_ATT_A,
+            crate::economic::lineage::activation_parent(),
         )
         .unwrap();
         crate::economic::claim_envelope::sign_economic_root_claim(&body, sk).unwrap()
@@ -1397,6 +1398,7 @@ mod tests {
             let (f, closure) = one_hop_with(BTreeMap::from([(reference, claim)]));
             let parent = ParentClaimRef::Conditional {
                 fulfillment_id: derive::fulfillment_id(named),
+                claim_entry: [0xE1; 32],
             };
             let (fb, f_sig, mut ev) = exercised(&f, closure, parent, pk(), sk());
             ev.parent_fulfillment = in_hand.cloned();

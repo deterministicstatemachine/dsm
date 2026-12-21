@@ -244,6 +244,11 @@ theorem runOp_cursor {C : Ctx} {s s' : St} {op : Op} (e : runOp C s op = .ok s')
     obtain ⟨_, -, _, -, _, -, s1, h1, rfl⟩ := e
     have := cur_withMem h1
     exact this
+  | blake3 ins out =>
+    simp only [runOp, bind_ok, pure_ok] at e
+    obtain ⟨_, -, _, -, _, -, s1, h1, rfl⟩ := e
+    have := cur_withMem h1
+    exact this
 
 /-! ## The guest's streams -/
 

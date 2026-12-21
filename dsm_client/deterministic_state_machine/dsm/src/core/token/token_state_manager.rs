@@ -11,8 +11,6 @@ use std::collections::HashMap;
 
 use parking_lot::RwLock;
 
-use crate::types::error::DsmError;
-
 /// ERA destroyed to create a token.
 ///
 /// This lives in CORE, not in the SDK's mutable `fee_schedule` map, because the
@@ -314,32 +312,9 @@ const DBTC_POLICY_COMMIT: [u8; 32] = [
     0x45, 0xb9, 0x68, 0xfd, 0xb1, 0xab, 0xcb, 0x03, 0x31, 0x2d, 0x91, 0x4e, 0x35, 0x01, 0x62, 0x22,
 ];
 
-/// Resolve policy_commit for a token by ticker.
-///
-/// §9.1: all TokenOps MUST include `policy_commit`. Builtins resolve to
-/// theirs: ERA's derived from its committed policy, dBTC's fixed. For every
-/// other token the canonical policy_commit is
-/// `BLAKE3(DSM/policy ‖ 0x00 ‖ TokenPolicyV3 bytes)` and can only be produced
-/// by reading the registered policy — not derived from the ticker string.
-///
-/// This function therefore strict-fails for any non-builtin token.  Callers
-/// that handle custom tokens MUST carry `policy_commit` explicitly on the
-/// `BalanceDelta` (the `execute_on_relationship` path) so the transition
-/// layer applies the authoritative value from the producing SDK.
-pub fn resolve_policy_commit(token_id: &str) -> Result<[u8; 32], DsmError> {
-    builtin_policy_commit_for_token(token_id).ok_or_else(|| {
-        DsmError::invalid_operation(format!(
-            "resolve_policy_commit: no registered policy for token_id {token_id}; custom tokens must carry policy_commit on the BalanceDelta (no fallback derivation)"
-        ))
-    })
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{
-        builtin_ticker_read_in, derive_canonical_balance_key, resolve_policy_commit,
-        ticker_invisible_char,
-    };
+    use super::{builtin_ticker_read_in, derive_canonical_balance_key, ticker_invisible_char};
 
     /// A ticker a person reads as a built-in one is read as it (SA-104,
     /// SA-145): look-alike Cyrillic, Greek, full-width and mathematical
@@ -408,31 +383,6 @@ mod tests {
         );
         assert_eq!(super::builtin_policy_commit_for_token("era"), None);
         assert_eq!(super::builtin_policy_commit_for_token("WILD"), None);
-    }
-
-    #[test]
-    fn resolve_policy_commit_succeeds_for_builtins() {
-        let era = resolve_policy_commit("ERA").expect("ERA is a builtin");
-        let dbtc = resolve_policy_commit("dBTC").expect("dBTC is a builtin");
-        assert_ne!(era, [0u8; 32]);
-        assert_ne!(dbtc, [0u8; 32]);
-        assert_ne!(era, dbtc);
-    }
-
-    #[test]
-    fn resolve_policy_commit_fails_for_unregistered_token() {
-        // No BLAKE3-of-token-id fallback: custom tokens MUST carry policy_commit
-        // on the BalanceDelta path.  Strict-fail closed here.
-        let err = resolve_policy_commit("FOOBAR").unwrap_err();
-        let msg = format!("{err}");
-        assert!(
-            msg.contains("FOOBAR"),
-            "error must name the offending token_id, got: {msg}"
-        );
-        assert!(
-            msg.contains("no registered policy"),
-            "error must explain missing registration, got: {msg}"
-        );
     }
 
     #[test]

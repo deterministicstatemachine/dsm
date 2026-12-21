@@ -707,6 +707,51 @@ mod tests {
         .encode()
     }
 
+    /// Source correspondence for `research/leanvm/formal/core_acceptance`
+    /// (`admitted`): a member keeps a trader's signed claim at position 1
+    /// whatever root it names. The root is never computed or checked here:
+    /// two claims at position 1 differing only in their root, one of them a
+    /// root no transition from the empty root produced, are each kept. Core
+    /// draws the line between a registered root and a validated one in
+    /// `economic/lineage.rs` (`activate`, `advance_validated`), not here.
+    #[test]
+    fn a_register_keeps_a_signed_opening_claim_whatever_root_it_names() {
+        use crate::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F as ALG;
+        use crate::economic::claim::EconomicRootClaimBody;
+        use crate::economic::claim_envelope::device_fixture::device;
+        use crate::economic::claim_envelope::sign_economic_root_claim;
+        use crate::economic::tree::empty_economic_root;
+        use crate::economic::register::{economic_root_namespace, economic_root_register_key};
+        let ns = economic_root_namespace();
+        let trader = device([0xA9; 32]).expect("a trader");
+        let genesis = [0x11; 32];
+        let key = economic_root_register_key(&genesis, &trader.devid, 1);
+        let claim_with = |root: [u8; 32]| {
+            let body = EconomicRootClaimBody::new(
+                genesis,
+                trader.devid,
+                1,
+                root,
+                [0x0F; 32],
+                [0x5E; 32],
+                ALG,
+                &trader.pk,
+                trader.att_a,
+                crate::economic::lineage::activation_parent(),
+            )
+            .expect("a claim body");
+            sign_economic_root_claim(&body, &trader.sk).expect("signed")
+        };
+        let unproduced = [0xEE; 32];
+        assert_ne!(unproduced, empty_economic_root());
+        for root in [empty_economic_root(), unproduced] {
+            assert_eq!(
+                admit_cell_write(ns, &key, &register_entry(key, claim_with(root), 0), &[]),
+                Ok(())
+            );
+        }
+    }
+
     /// The trader authorizes; anyone delivers (owner, 2026-11-19). A claim the
     /// trader's key signed for its own `K_root(q)` is kept at the leader and
     /// as a relayed copy at a later seat, with no proof and whoever submits
@@ -840,6 +885,7 @@ mod tests {
             ALG,
             &trader.pk,
             trader.att_a,
+            crate::economic::lineage::activation_parent(),
         )
         .expect("a claim body");
         let signed = sign_economic_root_claim(&body, &trader.sk).expect("signed");

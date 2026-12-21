@@ -19,8 +19,8 @@ use serial_test::serial;
 
 use super::node_e2e_tests::{
     admitted_position, adopt, args, balance, create_non_transferable_token, create_token, entered,
-    era, head_agrees_with_admitted_root, history_rows, invoke, payload, pending_position,
-    position_of, realized_through, rows_on_the_nodes,
+    create_vault, era, head_agrees_with_admitted_root, history_rows, invoke, payload,
+    pending_position, position_of, realized_through, realized_trade, rows_on_the_nodes, Market,
 };
 use crate::bridge::AppResult;
 use crate::economic_fixtures::{whole_era, NETWORK};
@@ -32,17 +32,17 @@ use crate::sdk::storage_set::{as_ccb_members, canonical_set};
 use crate::test_support::two_device::{Pair, TestDevice};
 
 /// One match both players locked a stake against.
-struct Match {
-    era: [u8; 32],
-    stake: u64,
-    verdict_cell: [u8; 32],
-    a_vault: [u8; 32],
-    b_vault: [u8; 32],
+pub(super) struct Match {
+    pub(super) era: [u8; 32],
+    pub(super) stake: u64,
+    pub(super) verdict_cell: [u8; 32],
+    pub(super) a_vault: [u8; 32],
+    pub(super) b_vault: [u8; 32],
 }
 
 /// The referee: a third device on the pair's nodes. It holds nothing; it
 /// signs and adjudicates.
-async fn referee(p: &Pair) -> TestDevice {
+pub(super) async fn referee(p: &Pair) -> TestDevice {
     let mut r = TestDevice::create("R", 0x0C);
     r.boot(&p.fleet).await;
     r
@@ -109,7 +109,7 @@ async fn lock(
     counterpart: Option<[u8; 32]>,
 ) -> AppResult {
     let era = era();
-    invoke(
+    let answered = invoke(
         d,
         "escrow.create",
         args(&generated::EscrowCreateRequest {
@@ -123,7 +123,10 @@ async fn lock(
             },
         }),
     )
-    .await
+    .await;
+    // Others meet the escrow vault's genesis through the owner's carry of its creation (DSM Amendment A47).
+    crate::test_support::two_device::carries_settled().await;
+    answered
 }
 
 fn created(r: &AppResult) -> generated::EscrowCreatedResponse {
@@ -139,7 +142,7 @@ fn d32(bytes: &[u8]) -> [u8; 32] {
 
 /// A locks 25 ERA for the match `external`, then B locks 25 ERA against A's
 /// vault.
-async fn open_match(p: &Pair, r: &TestDevice, external: &[u8]) -> Match {
+pub(super) async fn open_match(p: &Pair, r: &TestDevice, external: &[u8]) -> Match {
     let (pa, pb, pr) = (party(&p.a).await, party(&p.b).await, party(r).await);
     let stake = whole_era(25);
     let a = created(&lock(&p.a, external, stake, branches(&pa, &pb, &pr, &pa), None).await);
@@ -185,7 +188,7 @@ fn verdict_of(r: &AppResult, route: &str) -> generated::EscrowVerdictResponse {
     }
 }
 
-async fn adjudicate(d: &TestDevice, vault_id: &[u8; 32], outcome: &[u8]) -> AppResult {
+pub(super) async fn adjudicate(d: &TestDevice, vault_id: &[u8; 32], outcome: &[u8]) -> AppResult {
     invoke(d, "escrow.adjudicate", outcome_request(vault_id, outcome)).await
 }
 
@@ -914,7 +917,7 @@ async fn lock_named(
     outcomes: Vec<generated::EscrowLockOutcomeV1>,
 ) -> AppResult {
     let era = era();
-    invoke(
+    let answered = invoke(
         d,
         "escrow.lock",
         args(&generated::EscrowLockRequest {
@@ -925,7 +928,10 @@ async fn lock_named(
             counterpart_vault_id: Vec::new(),
         }),
     )
-    .await
+    .await;
+    // Others meet the escrow vault's genesis through the owner's carry of its creation (DSM Amendment A47).
+    crate::test_support::two_device::carries_settled().await;
+    answered
 }
 
 /// What the one vault `r` lists means for the device that listed it: its
@@ -1204,4 +1210,151 @@ async fn an_escrow_past_the_sdk_check_is_refused_by_core_and_moves_nothing() {
             "nothing moved"
         );
     }
+}
+
+/// `vault_id`'s genesis as `d` accepts it, with a verifier that holds nothing of this process.
+fn accepted_genesis(
+    d: &TestDevice,
+    vault_id: &[u8; 32],
+) -> dsm::sofi::lineage::AcceptedVaultGenesis {
+    d.enter();
+    let set = canonical_set(NETWORK).expect("the pinned set");
+    let ctx = VerifierContext::new(&set, None, None).expect("a verifier");
+    match ctx
+        .verifier()
+        .vault_genesis(vault_id)
+        .expect("the genesis read")
+    {
+        VaultGenesis::Accepted(genesis) => *genesis,
+        other => panic!("the vault's genesis is not accepted: {other:?}"),
+    }
+}
+
+/// The step statement of the carry `owner` published for its step at `position`, verified as Core verifies it.
+async fn published_statement(owner: &TestDevice, position: u64) -> [u8; 32] {
+    let set = canonical_set(NETWORK).expect("the pinned set");
+    let records =
+        crate::sdk::payer_carries::payer_carries(&set, &owner.genesis, &owner.device_id, position)
+            .await
+            .expect("the owner's carries read");
+    let mut statements: Vec<[u8; 32]> = Vec::new();
+    let mut refused = Vec::new();
+    for r in &records {
+        match dsm::economic::payer_carry::verified_carry(
+            r,
+            &owner.genesis,
+            &owner.device_id,
+            position,
+        ) {
+            Ok(c) => statements.push(c.terms),
+            Err(why) => refused.push(why),
+        }
+    }
+    statements.dedup();
+    assert_eq!(
+        statements.len(),
+        1,
+        "one carry of the owner's step at {position}; refused: {refused:?}"
+    );
+    statements[0]
+}
+
+/// DSM Amendment A47 for the single-root SoFi steps, end to end on the storage nodes with every device's own
+/// prover: A creates a market vault and an escrow vault, and B, a peer that kept nothing of A, accepts each vault's
+/// genesis only through A's carry of its creation at `p_create`. Each genesis holds that carry's step statement `T`,
+/// taken from the carry Core verified and bound to the creation, never from what this process keeps in memory: the
+/// in-memory list of accepted carries is emptied before each acceptance, and flooded with more than 64 other carries
+/// before B trades on the market vault. Kept with the genesis, T comes back with it in a later operation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_peer_accepts_a_market_vault_and_an_escrow_vault_through_their_owners_carries() {
+    let p = Pair::boot(500, 200).await;
+    let r = referee(&p).await;
+    let tkn = create_token(&p.a, "TKN", 10_000).await;
+    let m = Market {
+        vault_id: create_vault(&p.a, (era(), 100), (tkn, 1_000)).await,
+        era: era(),
+        tkn,
+    };
+    adopt(&p.b, &tkn).await;
+    let (pa, pb, pr) = (party(&p.a).await, party(&p.b).await, party(&r).await);
+    let escrow = created(
+        &lock(
+            &p.a,
+            b"carried-match",
+            whole_era(25),
+            branches(&pa, &pb, &pr, &pa),
+            None,
+        )
+        .await,
+    );
+    let escrow_vault = d32(&escrow.vault_id);
+    // A's prover publishes its carries of both creations; nothing of A is accepted before.
+    crate::test_support::two_device::carries_settled().await;
+
+    let mut statements = Vec::new();
+    for vault in [m.vault_id, escrow_vault] {
+        crate::sdk::payer_carries::forget_accepted();
+        let genesis = accepted_genesis(&p.b, &vault);
+        let state = genesis.state();
+        assert_eq!(
+            (state.owner_genesis, state.owner_device_id),
+            (p.a.genesis, p.a.device_id),
+            "A owns it"
+        );
+        let p_create = state.create_position;
+        let t = *genesis
+            .owner_statement()
+            .expect("the genesis holds the owner's T");
+        assert_eq!(
+            t,
+            published_statement(&p.a, p_create).await,
+            "T is the anchors of A's carry at {p_create}"
+        );
+        // Kept with the genesis: a later operation, holding nothing in memory, stands on the same T.
+        crate::sdk::payer_carries::forget_accepted();
+        p.b.enter();
+        let kept = crate::storage::client_db::sofi_vault_genesis::kept(&vault)
+            .expect("the kept genesis reads")
+            .expect("B kept the genesis");
+        assert_eq!(kept.owner.statement, t, "the kept T");
+        assert_eq!(
+            accepted_genesis(&p.b, &vault).owner_statement(),
+            Some(&t),
+            "the kept genesis's T"
+        );
+        statements.push((genesis, t));
+    }
+
+    // More than 64 other carries accepted since: B's trade on the market vault (its setup first, then the swap) is
+    // realized all the same.
+    p.b.enter();
+    let (first, ..) = statements.first().expect("the market vault's genesis");
+    let p_create = first.state().create_position;
+    crate::sdk::payer_carries::forget_accepted();
+    let records = {
+        let set = canonical_set(NETWORK).expect("the pinned set");
+        crate::sdk::payer_carries::payer_carries(&set, &p.a.genesis, &p.a.device_id, p_create)
+            .await
+            .expect("A's carries read")
+    };
+    let record = records.first().expect("A's carry at p_create").clone();
+    let carried =
+        dsm::economic::payer_carry::verified_carry(&record, &p.a.genesis, &p.a.device_id, p_create)
+            .expect("A's carry verifies");
+    let others: Vec<dsm::economic::payer_carry::AcceptedCarry> = (0..65u64)
+        .map(|k| dsm::economic::payer_carry::AcceptedCarry {
+            genesis: [0x5A; 32],
+            device: [0x5B; 32],
+            position: 1 + k,
+            record: record.clone(),
+            carried: carried.clone(),
+            claim: Vec::new(),
+        })
+        .collect();
+    crate::sdk::payer_carries::keep_accepted(&others);
+    assert!(
+        crate::sdk::payer_carries::accepted_carry(&p.a.genesis, &p.a.device_id, p_create).is_none()
+    );
+    realized_trade(&p, &m, 10).await;
 }

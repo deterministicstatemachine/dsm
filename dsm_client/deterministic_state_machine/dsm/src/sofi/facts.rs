@@ -95,6 +95,8 @@ pub fn refuted_in_hand(exercise: &RecognizedExercise) -> Option<InHandRefutation
 /// result and never recorded: the caller reads, relays and retries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NotEstablished {
+    /// The exercise's `F`, signed, and `P` are no `K_root(q)` value.
+    NotAHeldClaim(String),
     /// The reads of the position pair do not decide registration yet.
     Registration(CellMissing),
     /// Conformance evidence not in hand after the retry budget.
@@ -211,18 +213,21 @@ impl ResolvedParent {
                 economic_position,
                 selected_root,
                 fulfillment_id,
+                claim_entry,
                 ..
             } => Some(Self {
                 economic_position: *economic_position,
                 selected_root: *selected_root,
                 named: ParentClaimRef::Conditional {
                     fulfillment_id: *fulfillment_id,
+                    claim_entry: *claim_entry,
                 },
             }),
             AdmittedEconomicPosition::SingleRoot {
                 economic_position,
                 economic_root,
                 claim_ref,
+                ..
             } => Some(Self {
                 economic_position: *economic_position,
                 selected_root: *economic_root,
@@ -312,6 +317,10 @@ impl GroundFacts {
 #[derive(Debug, Clone)]
 pub struct EstablishedFacts {
     pub(crate) fulfillment_id: D32,
+    /// The storage-cell entry digest of `K_root(q)`'s exact value: `F`, under
+    /// its one signature, and `P` (SoFi Amendment S40). What the claim at
+    /// `q + 1` names as its parent (`parent_claim_ref`, DSM Amendment A48).
+    pub(crate) claim_entry: D32,
     pub(crate) external_commitment: D32,
     pub(crate) pair: PairStanding,
     pub(crate) conformance: Validation,
@@ -388,6 +397,8 @@ pub enum Established {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RefutedPosition {
     pub(crate) fulfillment_id: D32,
+    /// As [`EstablishedFacts`]' `claim_entry`.
+    pub(crate) claim_entry: D32,
     pub(crate) external_commitment: D32,
     pub(crate) refuted: RefutedInHand,
     pub(crate) pair: PairStanding,
@@ -413,6 +424,7 @@ impl Established {
         }
         Ok(Self::RefutedInHand(RefutedPosition {
             fulfillment_id: refutation.fulfillment_id,
+            claim_entry: held_claim_entry(exercise)?,
             external_commitment: refutation.external_commitment,
             refuted: refutation.refuted,
             pair: registration.standing_of(exercise.precommit(), &exercise.fulfillment().body),
@@ -426,12 +438,39 @@ impl Established {
         }
     }
 
+    /// The entry digest of `K_root(q)`'s exact value, `F` signed and `P`.
+    pub fn claim_entry(&self) -> &D32 {
+        match self {
+            Self::Facts(facts) => &facts.claim_entry,
+            Self::RefutedInHand(refuted) => &refuted.claim_entry,
+        }
+    }
+
     pub fn external_commitment(&self) -> &D32 {
         match self {
             Self::Facts(facts) => &facts.external_commitment,
             Self::RefutedInHand(refuted) => &refuted.external_commitment,
         }
     }
+}
+
+/// The storage-cell entry digest of the value `K_root(q)` holds for this
+/// exercise: `F`, under its one signature, and `P` (SoFi Amendment S40), the
+/// bytes a relayer writes there. The exact signed `F` is in it, not only its
+/// body's id (DSM Amendment A48).
+fn held_claim_entry(exercise: &RecognizedExercise) -> Result<D32, NotEstablished> {
+    let not_held = |e: super::wire::SofiWireError| NotEstablished::NotAHeldClaim(e.to_string());
+    let signed = exercise.fulfillment();
+    let f_bytes = super::publication::Publication::Fulfillment {
+        body: &signed.body,
+        signature: &signed.signature,
+    }
+    .object_bytes()
+    .map_err(not_held)?;
+    let held =
+        super::wire::AuthorizedSofiResolutionClaim::new(f_bytes, exercise.precommit().encode())
+            .map_err(not_held)?;
+    Ok(crate::storage_cell::entry_digest(&held.encode()))
 }
 
 /// A reserved key permanently resolved for the route bound to `e`: final on
@@ -521,6 +560,7 @@ pub fn establish(reads: &ExerciseReads<'_>) -> Result<EstablishedFacts, NotEstab
         && legs.iter().all(|l| permanently_resolved(&l.cell, &e));
     Ok(EstablishedFacts {
         fulfillment_id: derive::fulfillment_id(fulfillment),
+        claim_entry: held_claim_entry(exercise)?,
         external_commitment: e,
         pair: ground.pair,
         conformance,
@@ -1022,6 +1062,7 @@ mod tests {
             economic_position: p.position(),
             economic_root: *p.void_root(),
             claim_ref,
+            claim_entry: crate::economic::lineage::activation_parent(),
         })
         .unwrap()
     }
@@ -1255,6 +1296,7 @@ mod tests {
         let (position, root) = (7, [0x77; 32]);
         let named = ParentClaimRef::Conditional {
             fulfillment_id: [0xF7; 32],
+            claim_entry: [0xE7; 32],
         };
         let held = |claim| {
             Some(TraderAtParent::Held(ResolvedParent {
@@ -1272,6 +1314,13 @@ mod tests {
         for other in [
             ParentClaimRef::Conditional {
                 fulfillment_id: [0xF8; 32],
+                claim_entry: [0xE7; 32],
+            },
+            // The same F's body under another signature: another value at
+            // K_root(p), so not the claim P names (DSM Amendment A48).
+            ParentClaimRef::Conditional {
+                fulfillment_id: [0xF7; 32],
+                claim_entry: [0xE8; 32],
             },
             ParentClaimRef::SingleRoot {
                 claim_ref: [0xC7; 32],
@@ -1311,6 +1360,7 @@ mod tests {
             },
             ParentClaimRef::Conditional {
                 fulfillment_id: [0xF7; 32],
+                claim_entry: [0xE7; 32],
             },
         ] {
             assert_eq!(

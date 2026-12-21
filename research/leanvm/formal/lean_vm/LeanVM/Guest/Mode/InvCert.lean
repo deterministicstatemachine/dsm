@@ -32,6 +32,8 @@ def offSmall : OffsetInstruction → Bool
   | .jump a b c => decide (a < 2 ^ 28) && decide (b < 2 ^ 28) && decide (c < 2 ^ 28)
   | .keccak m0 m1 m2 m3 tail b8 cap out _ _ _ =>
     (keccakIns m0 m1 m2 m3 tail b8 cap).all (fun x ↦ decide (x < 2 ^ 28)) && decide (out < 2 ^ 28)
+  | .blake3 m0 m1 m2 m3 cv out md x y w =>
+    (blake3Ins m0 m1 m2 m3 cv md x y w).all (fun x ↦ decide (x < 2 ^ 28)) && decide (out < 2 ^ 28)
 
 theorem gpow_eq {a b : ℕ} (ha : a < 2 ^ 28) (hb : b < 2 ^ 28) (h : g ^ a = g ^ b) : a = b :=
   gpow_inj (by omega) (by omega) h
@@ -88,6 +90,28 @@ theorem opOf_eq {ins : OffsetInstruction} {op : Op} (hs : offSmall ins = true)
       have hk := keccakInOffset_gpow m0 m1 m2 m3 tail b8 cap ⟨c, hc⟩
       have he : (keccakIns m0 m1 m2 m3 tail b8 cap)[c]'h2 = keccakInOff m0 m1 m2 m3 tail b8 cap c := by
         simp [keccakIns]
+      have hm := hs.1 _ (List.getElem_mem h2)
+      rw [he] at hm ⊢
+      refine gpow_eq (s1 _ (by simp)) hm ?_
+      simp only [Fin.cast_mk] at hR
+      rw [hR]
+      exact hk
+    rw [gpow_eq s2 hs.2 h1, hl']
+    rfl
+  | blake3 m0 m1 m2 m3 cv out md x y w =>
+    cases op <;> simp only [OffsetInstruction.toLeanIsaInstruction, OpOf] at hop
+    simp only [offSmall, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at hs
+    obtain ⟨h1, l, rfl, hl⟩ := hop
+    obtain ⟨s1, s2⟩ := hsm
+    have hl' : l = blake3Ins m0 m1 m2 m3 cv md x y w := by
+      have hlen : l.length = 13 := by rw [← hl.length_eq, List.length_finRange]
+      refine List.ext_getElem (by rw [hlen]; simp [blake3Ins]) fun c h1 h2 ↦ ?_
+      have hc : c < 13 := by omega
+      have hR := hl.get (show c < (List.finRange 13).length by simp; omega) h1
+      simp only [List.get_eq_getElem, List.getElem_finRange] at hR
+      have hk := blake3InOffset_gpow m0 m1 m2 m3 cv md x y w ⟨c, hc⟩
+      have he : (blake3Ins m0 m1 m2 m3 cv md x y w)[c]'h2 = blake3InOff m0 m1 m2 m3 cv md x y w c := by
+        simp [blake3Ins]
       have hm := hs.1 _ (List.getElem_mem h2)
       rw [he] at hm ⊢
       refine gpow_eq (s1 _ (by simp)) hm ?_

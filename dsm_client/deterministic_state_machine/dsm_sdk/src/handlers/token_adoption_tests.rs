@@ -21,6 +21,14 @@ use crate::storage::client_db::token_registry;
 use crate::test_support::one_device::Device;
 use crate::test_support::two_device::{Pair, TestDevice};
 
+fn insert_token(
+    row: &crate::storage::client_db::token_registry::TokenRegistryRow,
+) -> anyhow::Result<()> {
+    let binding = crate::storage::client_db::get_connection()?;
+    let conn = binding.lock().expect("lock");
+    crate::storage::client_db::token_registry::insert_token_with_conn(&conn, row)
+}
+
 /// Adopt from the TEXT a user supplied — a bare Base32 anchor or a scanned
 /// `dsm:token/v1:` payload. Decoding it is Rust's job.
 async fn adopt(router: &AppRouterImpl, text: &str) -> AppResult {
@@ -121,7 +129,7 @@ async fn an_adoption_whose_registry_row_cannot_be_written_adopts_nothing() {
     let anchor = economic_fixtures::create_asset(p.a.router(), "ROLL", 2, 1_000).await;
     p.b.enter();
     let token_id = derive_token_id(&anchor, "ROLL");
-    token_registry::insert_token(&token_registry::TokenRegistryRow {
+    insert_token(&token_registry::TokenRegistryRow {
         token_id: token_id.clone(),
         policy_commit: [0x5E; 32],
         ticker: "STALE".to_string(),

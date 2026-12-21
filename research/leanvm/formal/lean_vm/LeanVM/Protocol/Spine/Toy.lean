@@ -116,7 +116,7 @@ abbrev toy : M3Instance where
   padRow := fun _ _ ↦ 0
   boundary := [boundary]
   μ := 3
-  layout := layout
+  layout := layout.toPLayout
   nLines := 1
   publicLines := fun v ↦ #v[⟨⟨0, 2⟩, v, 0, true, by decide⟩]
   derived := fun _ ↦ none

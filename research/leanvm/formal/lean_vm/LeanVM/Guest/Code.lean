@@ -57,6 +57,19 @@ def keccakIns (m0 m1 m2 m3 tail b8 cap : ℕ) : List ℕ :=
 `outCells.cellCount`). -/
 def keccakOuts (out n : ℕ) : List ℕ := (List.range n).map (out + ·)
 
+/-- The frame offset of read cell `c < 13` of `OffsetInstruction.blake3 m0 m1 m2 m3 cv _ md x y w`:
+`m0, …, m3`, then `cv + k`, `md`, then `x + k`, `y + k`, `w + k` (`k < 2`)
+(`blake3InputCellOffset` in offset form, `blake3InOffset_gpow`). -/
+def blake3InOff (m0 m1 m2 m3 cv md x y w c : ℕ) : ℕ :=
+  if c = 0 then m0 else if c = 1 then m1 else if c = 2 then m2 else if c = 3 then m3
+  else if c = 4 then cv else if c = 5 then cv + 1 else if c = 6 then md
+  else if c = 7 then x else if c = 8 then x + 1 else if c = 9 then y else if c = 10 then y + 1
+  else if c = 11 then w else w + 1
+
+/-- The frame offsets of the thirteen cells a `BLAKE3` reads, in order. -/
+def blake3Ins (m0 m1 m2 m3 cv md x y w : ℕ) : List ℕ :=
+  (List.range 13).map (blake3InOff m0 m1 m2 m3 cv md x y w)
+
 /-- Whether an instruction is a `JUMP`, the one that may not fall through. -/
 def OffsetInstruction.isJump : OffsetInstruction → Bool
   | .jump .. => true
@@ -113,6 +126,24 @@ theorem keccakInOffset_gpow (m0 m1 m2 m3 tail b8 cap : ℕ) (c : Fin 13) :
 theorem keccakOutOffset_gpow (out k : ℕ) : g ^ k * addressOfIndex out = addressOfIndex (out +
     k) := by
   simp [addressOfIndex, ← pow_add, Nat.add_comm]
+
+/-- `BLAKE3`'s read offsets in offset form: read cell `c` of the instruction `toLeanIsaInstruction`
+gives is at the frame offset `blake3InOff … c`. -/
+theorem blake3InOffset_gpow (m0 m1 m2 m3 cv md x y w : ℕ) (c : Fin 13) :
+    blake3InputCellOffset ![addressOfIndex m0, addressOfIndex m1, addressOfIndex m2, addressOfIndex
+        m3] (addressOfIndex cv) (addressOfIndex md) (addressOfIndex x) (addressOfIndex y)
+        (addressOfIndex w) c =
+      addressOfIndex (blake3InOff m0 m1 m2 m3 cv md x y w c.val) := by
+  fin_cases c <;> simp [blake3InputCellOffset, blake3InOff, addressOfIndex, ← pow_succ']
+
+theorem blake3Ins_eq (m0 m1 m2 m3 cv md x y w : ℕ) :
+    blake3Ins m0 m1 m2 m3 cv md x y w =
+      [m0, m1, m2, m3, cv, cv + 1, md, x, x + 1, y, y + 1, w, w + 1] := by
+  simp [blake3Ins, blake3InOff, List.range_succ]
+
+theorem blake3Ins_getD (m0 m1 m2 m3 cv md x y w : ℕ) {c : ℕ} (hc : c < 13) :
+    (blake3Ins m0 m1 m2 m3 cv md x y w).getD c 0 = blake3InOff m0 m1 m2 m3 cv md x y w c := by
+  simp [blake3Ins, hc]
 
 theorem keccakIns_eq (m0 m1 m2 m3 tail b8 cap : ℕ) :
     keccakIns m0 m1 m2 m3 tail b8 cap =

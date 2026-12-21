@@ -190,6 +190,13 @@ impl TestDevice {
         }
     }
 
+    /// From now on this device makes no carries, as a wallet built without
+    /// the prover: no receiver can accept its payments (DSM Amendment A47).
+    #[cfg(feature = "econ-proof")]
+    pub fn makes_no_carries(&self) {
+        crate::sdk::econ_proof::job::withhold(self.device_id);
+    }
+
     /// The device's router. Only meaningful while [`enter`](Self::enter)ed.
     pub fn router(&self) -> &AppRouterImpl {
         self.router.as_deref().expect("device not booted")
@@ -406,6 +413,8 @@ impl TestDevice {
                 .map(drop);
             }
         }
+        // Each claim's carry is proven before the device pays from it.
+        carries_settled().await;
     }
 
     /// `method` for `amount` ERA, entered as the wallet shows it. An admission the
@@ -497,8 +506,10 @@ impl TestDevice {
             .await;
         // The Send route answers once the debit is committed and delivers
         // beside it: what a test reads on the recipient's side next waits for
-        // that delivery, as a recipient's next poll would.
+        // that delivery, as a recipient's next poll would, and for the
+        // payer's carry, which the recipient accepts the debit through.
         background_deliveries_settled().await;
+        carries_settled().await;
         answered
     }
 
@@ -507,6 +518,18 @@ impl TestDevice {
     /// bound pair, converges and posts the countersign delta; on a sender it
     /// consumes deltas (finalize), re-drives unsettled outbox rows and runs GC.
     pub async fn sync(&self) -> generated::StorageSyncResponse {
+        let synced = self.sync_unsettled().await;
+        // What this device admitted is proven before it pays from it.
+        carries_settled().await;
+        synced
+    }
+
+    /// [`sync`](Self::sync), answered before the carries of what it admitted
+    /// are proven: the moment a person sees the payment credited.
+    pub async fn sync_unsettled(&self) -> generated::StorageSyncResponse {
+        // Every payer's carry is proven and published first, as a person
+        // syncs once the payment shows on the other phone.
+        carries_settled().await;
         self.enter();
         let params = generated::ArgPack {
             codec: generated::Codec::Proto as i32,
@@ -656,6 +679,17 @@ impl Pair {
 /// Returns once no background delivery started by `wallet.send` is still
 /// running (`app_router_impl::BACKGROUND_DELIVERIES`): what a test that reads
 /// the recipient's side next waits on.
+/// Every carry the devices' admissions owe is proven, and kept and published,
+/// or waits on an admission that has not finished: the carries are the
+/// devices' own, made by the prover each wallet runs (`econ_proof`), and a
+/// receiver accepts a payer's step only through the payer's carry (DSM
+/// Amendment A47). One process holds every device, so the harness waits for
+/// them as each device's own process would have made them meanwhile.
+pub(crate) async fn carries_settled() {
+    #[cfg(feature = "econ-proof")]
+    crate::sdk::econ_proof::job::settled().await;
+}
+
 pub(crate) async fn background_deliveries_settled() {
     use crate::handlers::app_router_impl::{BACKGROUND_DELIVERIES, DELIVERIES_SETTLED};
     loop {

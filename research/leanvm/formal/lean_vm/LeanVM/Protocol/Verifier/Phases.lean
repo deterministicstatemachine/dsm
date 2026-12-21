@@ -157,8 +157,7 @@ def publicClaims (layout : Layout) (publicInput : Digest) (publicChallenge : E) 
   let halves := digestHalves publicInput
   let publicLimbs := ([0, 1] : List (Fin 2)).map fun limb ↦
     multilinearEval [ofK (halves.1.limb limb), ofK (halves.2.limb limb)] [publicChallenge]
-  let publicPoint := publicChallenge ::
-    List.replicate ((layout.placement memory0).variableCount - 1) 0
+  let publicPoint := publicChallenge :: List.replicate (layout.logMemory - 1) 0
   List.zipWith (fun column value ↦ ⟨column, publicPoint, value⟩) [memory0, memory1] publicLimbs
 
 /-- What `publicInputPhase` makes of its challenge. -/

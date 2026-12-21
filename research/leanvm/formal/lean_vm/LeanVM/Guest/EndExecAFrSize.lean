@@ -52,11 +52,14 @@ def CallOf (σ : Val) (c : Call) : Stmt → Prop
       ∃ j, fs[j]? = some c.f ∧ σ x = ofK (addressOfIndex j)
   | _ => False
 
-theorem callOf_args {σ : Val} {c : Call} {st : Stmt} (h : CallOf σ c st) : stArgs st = c.args ∧ stRets st = c.rets := by
+theorem callOf_args {σ : Val} {c : Call} {st : Stmt} (h : CallOf σ c st) :
+    stArgs st = c.args ∧ stRets st = c.rets ∧ c.f ∈ stCallees st := by
   cases st with
-  | call f args rets => subst h; exact ⟨rfl, rfl⟩
-  | callIf b f args => exact ⟨h.2.1.symm, h.2.2.1.symm⟩
-  | dispatch x fs args rets => exact ⟨h.1.symm, h.2.1.symm⟩
+  | call f args rets => subst h; exact ⟨rfl, rfl, List.mem_singleton_self _⟩
+  | callIf b f args => exact ⟨h.2.1.symm, h.2.2.1.symm, by rw [h.1]; exact List.mem_singleton_self _⟩
+  | dispatch x fs args rets =>
+    obtain ⟨j, hj, -⟩ := h.2.2.2
+    exact ⟨h.1.symm, h.2.1.symm, List.mem_of_getElem? hj⟩
   | _ => exact h.elim
 
 section
@@ -524,12 +527,36 @@ theorem spEqPtr_spec {sp : List Atom} {rd : Reader} {σ : Val} (hsp : ∀ a ∈ 
     | _ => simp at hq
   | _ => simp at hp
 
+theorem spSameWord_spec {sp : List Atom} {rd : Reader} {σ : Val} (hsp : ∀ a ∈ sp, a.Holds rd σ) {w w' : V}
+    (h : spSameWord sp w w' = true) : σ w = σ w' := by
+  unfold spSameWord at h
+  split at h
+  · rename_i c c' h1 h2
+    simp only [beq_iff_eq] at h
+    subst h
+    exact (hsp _ (spWord_spec h1)).trans (hsp _ (spWord_spec h2)).symm
+  · simp at h
+
 theorem spEq_spec {sp : List Atom} {rd : Reader} {σ : Val} (hsp : ∀ a ∈ sp, a.Holds rd σ) {x y : V}
     (h : spEq sp x y = true) : σ x = σ y := by
   unfold spEq at h
   simp only [Bool.or_eq_true, beq_iff_eq, List.any_eq_true] at h
-  rcases h with rfl | ⟨a, ha, hp⟩
+  rcases h with (rfl | ⟨a, ha, hp⟩) | ⟨a, ha, hp⟩
   · rfl
+  rotate_left
+  · cases a with
+    | mul x' u w =>
+      simp only [Bool.and_eq_true, beq_iff_eq, List.any_eq_true] at hp
+      obtain ⟨rfl, c, hc, hq⟩ := hp
+      cases c with
+      | mul y' u' w' =>
+        simp only [Bool.and_eq_true, beq_iff_eq] at hq
+        obtain ⟨⟨rfl, rfl⟩, hw⟩ := hq
+        have h1 : σ x' = σ u * σ w := hsp _ ha
+        have h2 : σ y' = σ u * σ w' := hsp _ hc
+        rw [h1, h2, spSameWord_spec hsp hw]
+      | _ => simp at hq
+    | _ => simp at hp
   cases a with
   | load x' p o =>
     simp only [Bool.and_eq_true, beq_iff_eq, List.any_eq_true] at hp
@@ -603,10 +630,12 @@ theorem frameSize_alignA : FrameSize alignA := by
   have hsp : ∀ a ∈ sp', a.Holds rd' e.σ := fun a ha ↦ hpath a (hsp' a ha)
   have hq := List.all_eq_true.mp hP (off, h) hqm
   simp only [hp] at hq
-  obtain ⟨hargs, hrets⟩ := callOf_args hco
+  obtain ⟨hargs, hrets, hcf⟩ := callOf_args hco
   rw [hargs, hrets] at hq
-  change (ctxOf (i0 + 1)).siteAt p c.args c.rets = some s0 at hsite
-  rw [hsite, Option.isNone_some, Bool.false_or] at hq
+  change (ctxOf (i0 + 1)).siteAt p c.f c.args c.rets = some s0 at hsite
+  have hno : ((stCallees stm).all fun f ↦ ((ctxOf (i0 + 1)).siteAt p f c.args c.rets).isNone) = false :=
+    List.all_eq_false.mpr ⟨c.f, hcf, by rw [hsite]; rfl⟩
+  rw [hno, Bool.false_or] at hq
   -- the callee
   have hlt : e.nc < e.I.t.kids.length := lt_of_lt_of_le hkC (kidsC_length_le _)
   have hkC' : (e.I.t.kidsC coreProgram.loop)[e.nc]? = some e.I.t.kids[e.nc] := by

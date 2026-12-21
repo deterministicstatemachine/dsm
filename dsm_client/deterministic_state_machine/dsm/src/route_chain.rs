@@ -1306,6 +1306,21 @@ where
     })
 }
 
+/// The route positions after the leader whose seat `ev` holds no read of: each may hold a further link of the value
+/// holding the cell that the reads in hand do not show. A value whose shown further links and these together are
+/// fewer than finality's two is not final at the reads' time, whatever those seats would answer; otherwise the reads
+/// do not decide whether it is final.
+pub fn unread_after_leader(cell: &RoutedCell, ev: &CellEvidence) -> usize {
+    (1..cell.route.seats().len())
+        .filter(|&position| {
+            matches!(
+                ev.seats.get(position).map(|seat| seat.values.as_ref()),
+                None | Some(None)
+            )
+        })
+        .count()
+}
+
 /// A completion proof (storage spec §9): the value it proves final, and one
 /// slot per route position from 0 through the second later link: the leader
 /// link first, two later links, and an empty at every other position, in
@@ -1760,6 +1775,37 @@ pub(crate) mod fixtures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every seat after the leader a read holds an answer from is read; a seat with no log, or none in the
+    /// evidence at all, is not.
+    #[test]
+    fn the_unread_seats_are_those_with_no_answer() {
+        let cell = fixtures::Cell::new(b"ns", [0x11; 32], [0x22; 32]);
+        let mut ev = cell.evidence();
+        assert_eq!(
+            unread_after_leader(&cell.routed(), &ev),
+            0,
+            "every seat answered"
+        );
+        ev.seats[2].values = None;
+        assert_eq!(
+            unread_after_leader(&cell.routed(), &ev),
+            1,
+            "one seat with no log"
+        );
+        ev.seats.truncate(ROUTE_LEN - 1);
+        assert_eq!(
+            unread_after_leader(&cell.routed(), &ev),
+            2,
+            "and one seat absent from the evidence"
+        );
+        ev.seats[0].values = None;
+        assert_eq!(
+            unread_after_leader(&cell.routed(), &ev),
+            2,
+            "the leader is not counted"
+        );
+    }
 
     fn set(ids: &[&str]) -> StorageSetMembers {
         let entries: Vec<(&[u8], [u8; 32])> =

@@ -82,6 +82,10 @@ theorem shareStatic_eqD (j : ℕ) :
 theorem shareWin_eqD (j : ℕ) (snaps : List Snap) (k : ℕ) :
     shareWin j snaps k = shareWinD (coreOf j) (certOf j) (plumbOf j) (fsN j) snaps k := rfl
 
+/-- Outside `main` the static check does not read `main`'s cell count. -/
+theorem shareStaticD_notMain (cf : Core.Fn) (C : Cert) (P : Plumb) (fs : ℕ) (snaps : List Snap) (a b : ℕ) :
+    shareStaticD cf C P fs snaps false a = shareStaticD cf C P fs snaps false b := rfl
+
 /-- **A function's sharing check from its pack's**, over its data (`Check.Link`). -/
 theorem shareOk_of_link {j : ℕ} {G : Glob} {f : CompiledFunction} {cf : Core.Fn} {C : Cert} {P : Plumb}
     {fs : ℕ} {snaps : List Snap} {main : Bool} {mc : ℕ} (h : Link j G f cf C) (hP : plumbOf j = P)
@@ -90,7 +94,7 @@ theorem shareOk_of_link {j : ℕ} {G : Glob} {f : CompiledFunction} {cf : Core.F
   have hst : shareStatic j = shareStaticD cf C P fs snaps main mc := by
     rw [shareStatic_eqD, h.core, h.cert, hP, hfs, hs, hm]
     cases main
-    · rfl
+    · exact shareStaticD_notMain _ _ _ _ _ _ _
     · rw [hmc rfl]
   refine ⟨by rw [hst]; exact ok.1, fun k hk ↦ ?_⟩
   rw [hs] at hk ⊢

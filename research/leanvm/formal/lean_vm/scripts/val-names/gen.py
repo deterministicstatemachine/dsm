@@ -12,7 +12,9 @@ the names cited: `V.«f/name»` a value's number, `S.«f/name»` the position of
 that names it first (by that value's source name or path; `ret`, a body's final `ret`; `NAME+d` the
 statement `d` past `NAME`'s, those between naming no new value). A cited name the core IR no longer
 has fails, naming the proofs that cite it: the function changed, and those proofs follow it.
-`--check` writes nothing and fails when a file differs. Run from `lean_vm`.
+`--check` writes nothing and fails when a file differs. `--keep-going` writes the names that resolve
+and still lists and fails on those that do not, so the proofs that cite a stale name fail on it in the
+build while the rest build. Run from `lean_vm`.
 """
 import os, re, subprocess, sys
 
@@ -92,6 +94,7 @@ def render(f, rows):
 
 def main():
     check = "--check" in sys.argv
+    keep_going = "--keep-going" in sys.argv
     dump = sys.argv[sys.argv.index("--dump") + 1] if "--dump" in sys.argv else None
     c = cited()
     t = names(dump) if c else {}
@@ -124,13 +127,14 @@ def main():
         files[os.path.join(OUT, f + ".lean")] = render(f, rows)
     if bad:
         print("\n".join(bad), file=sys.stderr)
-        return 1
+        if not keep_going:
+            return 1
     existing = [os.path.join(OUT, x) for x in (os.listdir(OUT) if os.path.isdir(OUT) else [])]
     stale = genfiles.sync(files, existing, check)
     genfiles.fail_if_stale(stale, check)
     if not check:
         print(f"val-names: {sum(len(r) for r in c.values())} names of {len(files)} functions, {len(stale)} written or removed")
-    return 0
+    return 1 if bad else 0
 
 if __name__ == "__main__":
     sys.exit(main())

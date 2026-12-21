@@ -71,7 +71,7 @@ fn bytes32(rng: &mut StdRng) -> [u8; 32] {
 
 pub fn file() -> File {
     let mut rng = StdRng::seed_from_u64(0x6c65_616e_766d);
-    let kbcv = bytecode_vars();
+    let kbcv = bytecode_vars(VERSION);
 
     // Claims as raw keys: the root and parameter halves the lists hash.
     let xmss: Vec<([u8; 32], [u8; 32])> = (0..3).map(|_| (bytes32(&mut rng), bytes32(&mut rng))).collect();
@@ -110,23 +110,23 @@ pub fn file() -> File {
             b: element(&mut rng),
         },
     };
-    let seed = fs_seed();
+    let seed = fs_seed(VERSION);
     let claims = AggregateClaims { lean_xmss: xmss_typed, lean_sphincs: sphincs_typed, da_commitment: Some(root), vaults: vec![] };
-    let statement = statement_digest(&claims, &defer);
+    let statement = statement_digest(VERSION, &claims, None, &defer);
 
     // Two children with true claims on the stacked bytecode: each one's public input and fresh claim.
     let subproofs: Vec<([F128; 2], DeferredBytecodeClaim)> = (0..2)
         .map(|_| {
             let point = elements(&mut rng, kbcv);
             let scalars: Vec<_> = point.iter().map(to_scalar).collect();
-            let value = from_scalar(unified_guest().bytecode().evaluate(&scalars).unwrap());
+            let value = from_scalar(guest_of(VERSION).bytecode().evaluate(&scalars).unwrap());
             let canonical = |rng: &mut StdRng| F128::new(rng.random(), rng.random());
             let public_input = [canonical(&mut rng), canonical(&mut rng)];
             (public_input, DeferredBytecodeClaim { bytecode_point: point, bytecode_value: value })
         })
         .collect();
     let carried: Vec<DeferredClaim> = (0..2)
-        .map(|_| DeferredClaim::recompute(elements(&mut rng, kbcv), elements(&mut rng, MATRIX_VARS)))
+        .map(|_| DeferredClaim::recompute(VERSION, elements(&mut rng, kbcv), elements(&mut rng, MATRIX_VARS)))
         .collect();
     // Research build: each child's fresh Flock claim, random but true, its matrix part the verifier's
     // `matrix_term` at its point.
@@ -160,9 +160,9 @@ pub fn file() -> File {
         .collect();
     let points: Vec<Vec<F128>> = claims.iter().map(|claim| claim.bytecode_point.clone()).collect();
     <StableProver as isa::Prover>::init();
-    let sums = bytecode_sums::<StableProver>(&points);
+    let sums = bytecode_sums::<StableProver>(VERSION, &points);
     let (hints, batched) =
-        aggregate_deferred_claims::<StableProver>(&public_inputs, &claims, sums, &fresh_flock, &carried_matrix);
+        aggregate_deferred_claims::<StableProver>(VERSION, &public_inputs, &claims, sums, &fresh_flock, &carried_matrix);
     let hint = |name: &str| &hints.iter().find(|(n, _)| *n == name).unwrap().1;
     let msgs = hint("bc_sumcheck_msgs");
     let star = hint("bc_star_hint");
@@ -233,17 +233,33 @@ pub fn file() -> File {
         cells_digest(&statement)
     )
     .unwrap();
+    // Each child's public input, its fresh claims (the bytecode's, then Flock's, as `FreshFlockClaim`'s fields read
+    // off its cells), then its carried claims (the bytecode's, then the matrices').
+    let rounds_lc = verifier::layout::FLOCK_NUM_LINCHECK_ROUNDS;
     let children: Vec<String> = subproofs
         .iter()
         .zip(&carried)
-        .map(|((public_input, s), c)| {
+        .zip(&fresh_flock)
+        .map(|(((public_input, s), c), f)| {
+            let cells = f.cells();
+            let (zchi, rest) = cells[3..].split_at(rounds_lc);
+            let (rs, slices) = rest.split_at(rounds_lc);
             format!(
-                "⟨{},\n   ⟨{},\n    {}⟩,\n   ⟨{},\n    {}⟩⟩",
+                "⟨{},\n   ⟨{},\n    {}⟩,\n   ⟨{}, {}, {},\n    {},\n    {},\n    {}⟩,\n   ⟨{},\n    {}⟩,\n   ⟨{},\n    {}, {}⟩⟩",
                 cells_digest(public_input),
                 es(&s.bytecode_point),
                 e(s.bytecode_value),
+                e(cells[0]),
+                e(cells[1]),
+                e(cells[2]),
+                es(zchi),
+                es(rs),
+                es(slices),
                 es(&c.bytecode.bytecode_point),
-                e(c.bytecode.bytecode_value)
+                e(c.bytecode.bytecode_value),
+                es(&c.matrix.point),
+                e(c.matrix.a),
+                e(c.matrix.b)
             )
         })
         .collect();
@@ -273,7 +289,8 @@ pub fn file() -> File {
     .unwrap();
     writeln!(
         out,
-        "/-- Two children, true claims on the guest's stacked bytecode. -/\ndef children : List ChildClaims :=\n  {}\n",
+        "/-- Two children, true claims on the guest's stacked bytecode, their fresh Flock claims and carried matrix \
+         claims. -/\ndef children : List ChildClaims :=\n  {}\n",
         list(children)
     )
     .unwrap();
@@ -294,7 +311,7 @@ pub fn file() -> File {
     .unwrap();
     writeln!(
         out,
-        "/-- The claim the batching defers. -/\ndef batched : DeferredBytecodeClaim :=\n  ⟨{},\n   {}⟩\n",
+        "/-- The bytecode claim the batching defers. -/\ndef batched : DeferredBytecodeClaim :=\n  ⟨{},\n   {}⟩\n",
         es(&batched.bytecode.bytecode_point),
         e(batched.bytecode.bytecode_value)
     )

@@ -820,7 +820,7 @@ class Pass:
             return 'pointer-from-memory'
         if 'ret' in kinds:
             return 'callee-returned'
-        if kinds & {'hint', 'add', 'keccak', 'witness'}:
+        if kinds & {'hint', 'add', 'keccak', 'blake3', 'witness'}:
             return 'data-index'
         if kinds & {'alloc', 'frameAddr'}:
             return 'own-buffer-unwritten'
@@ -946,9 +946,9 @@ class Pass:
             # over value numbers when the bound is a constant (the checked word itself, whatever its monomial)
             ci = (('val', x), ('num', mk_[1] + 1)) if mk_ is not None and not mk_[0] and 0 <= mk_[1] < 2 ** 40 else None
             self.fact(st, self.mono(st, x), shift(mk_, 1), 'rangeCheck', cidx=ci)
-        elif k == 'keccak':
+        elif k in ('keccak', 'blake3'):
             for v in a[2]:
-                self.define(st, v, None, 'keccak')
+                self.define(st, v, None, k)
         elif k == 'frameAddr':
             p, run = a[1], a[2]
             self.define(st, p, None, 'frameAddr')

@@ -17,6 +17,11 @@ def keccakIns(m0, m1, m2, m3, tail, b8, cap):
     return [m0, m1, m2, m3, tail, tail + 1, tail + 2, tail + 3, b8, cap, cap + 1, cap + 2, cap + 3]
 
 
+def blake3Ins(m0, m1, m2, m3, cv, md, x, y, w):
+    """`blake3Ins`: the thirteen cells a `BLAKE3` reads, in order."""
+    return [m0, m1, m2, m3, cv, cv + 1, md, x, x + 1, y, y + 1, w, w + 1]
+
+
 # ------------------------------------------------------------------ ExecCore's step (a mirror)
 # Sym: ('z',) | ('gp', e) | ('fpg', e)
 Z = ('z',)
@@ -328,6 +333,10 @@ class Walk:
             m0, m1, m2, m3, tail, b8, cap, out = a[:8]
             for o in keccakIns(m0, m1, m2, m3, tail, b8, cap): self.reqW(A, o, i)
             for j in range(KECCAK_N[a[10]]): self.addW(A, out + j)
+        elif op == 'blake3':
+            m0, m1, m2, m3, cv, out, md, x, y, w = a[:10]
+            for o in blake3Ins(m0, m1, m2, m3, cv, md, x, y, w): self.reqW(A, o, i)
+            for j in range(2): self.addW(A, out + j)
         else:
             self.fail('op', i, op)
         facts, env, mem = nonJump(F, self.entry + i, A.st, op, a)

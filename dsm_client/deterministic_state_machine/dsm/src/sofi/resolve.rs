@@ -56,9 +56,9 @@ use super::facts::{
     LegReads, NotEstablished, ResolvedParent, TraderAtParent,
 };
 use super::lineage::{
-    advance_own_replayed, advance_peer_resolved, AdvanceError, PeerResolvedAdvance,
-    ResolvedAdvance, genesis_accepted, kept_genesis_accepted, AcceptedVaultGenesis,
-    KeptOwnerCreation, GenesisInvalid, GenesisMissing, GenesisRefusal,
+    advance_peer_resolved, AdvanceError, PeerResolvedAdvance, genesis_accepted,
+    kept_genesis_accepted, AcceptedVaultGenesis, KeptOwnerCreation, GenesisInvalid, GenesisMissing,
+    GenesisRefusal,
 };
 use super::publication::{recognize_setup, Signed};
 use super::registration::{
@@ -262,13 +262,14 @@ pub trait SofiReads {
         Ok(())
     }
     /// The owner's transition at its creation position, validated by the
-    /// peer lineage walk.
+    /// peer lineage walk, with the step statement `T` of the carry it was
+    /// accepted through when the reads hold it ([`VaultOwner`]).
     fn vault_owner(
         &self,
         genesis: &D32,
         device_id: &D32,
         position: u64,
-    ) -> Result<ValidatedPeerTransition, PeerLineageFailure>;
+    ) -> Result<VaultOwner, PeerLineageFailure>;
     /// This device's own record of vault `vault_id`'s state leaf at the
     /// generation it established `root` at, or `None` when it established no
     /// generation there. Every other leaf an operation reads is proven by
@@ -722,6 +723,35 @@ impl core::fmt::Display for LegProofMissing {
 /// ([`Verifier::new`]). A verdict is reused only for those bytes.
 pub type AcceptedGeneses =
     std::sync::Arc<std::sync::Mutex<BTreeMap<(D32, D32), AcceptedVaultGenesis>>>;
+
+/// The owner's transition at its creation position as acceptance validated
+/// it, and the step statement `T` of the owner's carry it was accepted
+/// through (the verified carry's anchors, `payer_carry::CarriedState::terms`,
+/// which the transition holds: `ValidatedPeerTransition::carry_statement`):
+/// what a conditional carry's witness W names for a leg on the vault.
+#[derive(Debug, Clone)]
+pub struct VaultOwner {
+    pub transition: ValidatedPeerTransition,
+    pub statement: D32,
+}
+
+impl VaultOwner {
+    /// The owner's step as acceptance validated it, with the statement of
+    /// the carry the same check accepted it through. A step accepted through
+    /// no carry has none: refused as a missing carry (DSM Amendment A47),
+    /// never taken without its `T`.
+    pub fn of(transition: ValidatedPeerTransition) -> Result<Self, PeerLineageFailure> {
+        let statement = *transition
+            .carry_statement()
+            .ok_or(PeerLineageFailure::CarryRefused(
+                crate::economic::payer_carry::CarryRefusal::Missing,
+            ))?;
+        Ok(Self {
+            transition,
+            statement,
+        })
+    }
+}
 
 /// What a device keeps of a vault genesis it accepted (SoFi Amendment S43):
 /// the exact preimage bytes, the owner's creation operation the walk of the
@@ -1724,7 +1754,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         // Item 1 for a conditional parent: the F whose id P names, by that
         // id. Its id is the hash of its body, so the kept bytes are that F.
         let parent_fulfillment = match objects.precommit.parent_claim_ref() {
-            ParentClaimRef::Conditional { fulfillment_id } => {
+            ParentClaimRef::Conditional { fulfillment_id, .. } => {
                 match self.reads.fulfillment(fulfillment_id)? {
                     Resolved::Kept(signed) => Some(signed.body),
                     Resolved::None | Resolved::Unavailable => None,
@@ -2278,13 +2308,21 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         let Some((first, ..)) = candidates.first() else {
             return not_published();
         };
-        let owner = match self.reads.vault_owner(
+        let VaultOwner {
+            transition: owner,
+            statement,
+        } = match self.reads.vault_owner(
             &first.owner_genesis,
             &first.owner_device_id,
             first.create_position,
         ) {
             Ok(owner) => owner,
-            Err(PeerLineageFailure::Incomplete(why)) => {
+            Err(PeerLineageFailure::Incomplete(why) | PeerLineageFailure::NotFinal(why)) => {
+                return Err(VerifierFailure::Read(format!("vault owner lineage: {why}")))
+            }
+            // Not accepted without a binding carry (DSM Amendment A47); one may
+            // still be published, so it is read again, never taken as refused.
+            Err(PeerLineageFailure::CarryRefused(why)) => {
                 return Err(VerifierFailure::Read(format!("vault owner lineage: {why}")))
             }
             Err(PeerLineageFailure::Unresolved(why)) => {
@@ -2298,6 +2336,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         for (.., bytes) in &candidates {
             match self.accept_with_policies(bytes, &owner)? {
                 Ok((accepted, token_policies)) => {
+                    let accepted = accepted.with_owner_statement(statement);
                     if let Some(operation) = owner.verified_operation() {
                         self.reads.keep_genesis(
                             vault_id,
@@ -2308,6 +2347,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                                     device_id: *owner.peer_devid(),
                                     position: owner.validated_root().economic_position(),
                                     operation: operation.clone(),
+                                    statement,
                                 },
                                 token_policies,
                             },
@@ -2805,9 +2845,8 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                 Err(why) => return Ok(Err(why)),
             };
         let legs = read.legs(recognized.precommit(), chains);
-        Ok(self
-            .complete_facts(recognized, &read, &legs)?
-            .map(|facts| Established::Facts(Box::new(facts))))
+        let facts = self.complete_facts(recognized, &read, &legs)?;
+        Ok(facts.map(|facts| Established::Facts(Box::new(facts))))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3376,7 +3415,12 @@ fn trader_at_parent(
         Err(PeerLineageFailure::Invalid(..) | PeerLineageFailure::Quarantined(..)) => {
             Some(TraderAtParent::LineageInvalid)
         }
-        Err(PeerLineageFailure::Incomplete(..) | PeerLineageFailure::Unresolved(..)) => None,
+        Err(
+            PeerLineageFailure::Incomplete(..)
+            | PeerLineageFailure::NotFinal(..)
+            | PeerLineageFailure::Unresolved(..)
+            | PeerLineageFailure::CarryRefused(..),
+        ) => None,
     }
 }
 
@@ -3431,16 +3475,6 @@ impl<R: SofiReads + ?Sized> crate::economic::peer_lineage::ConditionalPositionRe
             .after(previous, parent)
             .peer_position(previous, parent, held)?;
         Ok((advanced.root, advanced.claim))
-    }
-
-    fn replay(
-        &self,
-        previous: &crate::economic::lineage::ValidatedEconomicRoot,
-        parent: &ParentClaimRef,
-        held: &SofiResolutionClaim,
-    ) -> Result<ResolvedAdvance, PeerLineageFailure> {
-        self.after(previous, parent)
-            .own_position_replayed(previous, parent, held)
     }
 }
 
@@ -3498,27 +3532,6 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
     ) -> Result<PeerResolvedAdvance, PeerLineageFailure> {
         let facts = self.position_facts(previous, held)?;
         advance_peer_resolved(
-            previous,
-            &facts.precommit,
-            &facts.fulfillment,
-            parent_claim,
-            &facts.established,
-        )
-        .map_err(|e| advance_failure(held.position, e))
-    }
-
-    /// The trader's OWN position `q`, replayed by a wallet restored from its
-    /// phrase (DSM Amendment A40): the same stages and the same facts as
-    /// [`Self::peer_position`], and what the realization installed, derived as
-    /// the trader's device derived it ([`advance_own_replayed`]).
-    pub fn own_position_replayed(
-        &self,
-        previous: &crate::economic::lineage::ValidatedEconomicRoot,
-        parent_claim: &ParentClaimRef,
-        held: &SofiResolutionClaim,
-    ) -> Result<ResolvedAdvance, PeerLineageFailure> {
-        let facts = self.position_facts(previous, held)?;
-        advance_own_replayed(
             previous,
             &facts.precommit,
             &facts.fulfillment,
@@ -3608,9 +3621,8 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             .map_err(read)?
             .map_err(|missing| {
                 Incomplete(format!("position {q}: the first leg's cell: {missing:?}"))
-            })?
-            .into_exercise();
-        let exercise = match in_cell {
+            })?;
+        let exercise = match in_cell.into_exercise() {
             Some(exercise)
                 if derive::fulfillment_id(&exercise.fulfillment().body) == held.fulfillment_id =>
             {
@@ -3660,7 +3672,8 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                 NotEstablished::ParentUnresolved { .. }
                 | NotEstablished::AttemptLiveness { .. }
                 | NotEstablished::OutcomeProgramNotRegistered { .. }
-                | NotEstablished::NotThisExercise(..) => {
+                | NotEstablished::NotThisExercise(..)
+                | NotEstablished::NotAHeldClaim(..) => {
                     Unresolved(format!("position {q}: the facts: {why:?}"))
                 }
             })?;
@@ -3757,6 +3770,7 @@ mod tests {
                     economic_position: position,
                     economic_root: [0x77; 32],
                     claim_ref: [0xC7; 32],
+                    claim_entry: crate::economic::lineage::activation_parent(),
                 },
             )
             .expect("an ordinary admitted position")
@@ -3782,6 +3796,7 @@ mod tests {
         for named in [
             ParentClaimRef::Conditional {
                 fulfillment_id: [0xF7; 32],
+                claim_entry: [0xE7; 32],
             },
             ParentClaimRef::SingleRoot {
                 claim_ref: [0xC7; 32],

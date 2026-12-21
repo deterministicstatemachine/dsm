@@ -11,7 +11,7 @@ Regression and negative tests for `LeanVM.Protocol.Compile.Cost` and
   the cost the accounting gives, and the conditions doing the work are load-bearing: a
   commitment taller than the height bound, an opening charged per position and level, and a
   budget one short are refuted.
-* The leanVM constants: the bound is `13708`; the height bound is attained by an admissible
+* The leanVM constants: the bound is `13983`; the height bound is attained by an admissible
   ladder (`μ = 30` at rate `4`), and the WHIR bound by the ladder at `μ = 28`, rate `1`.
 * The seed: the leanVM seeding has three hash steps.
 * An executed run: the compiled leanVM verifier, its hash and permutation counting their calls,
@@ -63,7 +63,7 @@ example : ¬ (VerifierProgram.queryOpenings 0 [0, 1]).CostLE 3 31 := fun h ↦ a
 
 /-! ## The leanVM constants -/
 
-example : leanVmQueryBound = 13708 := leanVmQueryBound_eq
+example : leanVmQueryBound = 13983 := leanVmQueryBound_eq
 
 /-- The WHIR bound is attained, by the ladder at `μ = 28`, rate `1`. -/
 example : whirCost costHeight 28 ((Whir.ladder 28 1).getD []) = whirBound := by
@@ -74,8 +74,8 @@ example : whirCost costHeight 28 ((Whir.ladder 28 1).getD []) = whirBound := by
 example : stackHeightLE (costHeight - 1) 30 ((Whir.ladder 30 4).getD []) = false := by
   decide +kernel
 
-/-- The bus depth bound: `54` blocks of `2^30` rows. -/
-example : gkrCost 36 0 = gkrBound := by decide
+/-- The bus depth bound: depth `37` (seven tables, `71` blocks with the framework's). -/
+example : gkrCost 37 0 = gkrBound := by decide
 
 /-- The seed has `1` hash, the IV's. -/
 example (bytecode : List K) (publicInput : Digest) :
@@ -98,7 +98,7 @@ def samplePublicInput : Digest := Vector.ofFn fun j : Fin 4 ↦ (fw j 10).toUInt
 
 /-- The sizes (memory `2^16`, small tables, rate `4`), two root halves, then `n` scalars. -/
 def stream (n : ℕ) : List E :=
-  [eOfNat 16] ++ [2, 1, 1, 2, 2, 3].map eOfNat ++ [eOfNat 4] ++
+  [eOfNat 16] ++ [2, 1, 1, 2, 2, 3, 5].map eOfNat ++ [eOfNat 4] ++
     [e (fw 8 0) (fw 8 1), e (fw 9 0) (fw 9 1)] ++
     (List.range n).map fun k ↦ e (fw (10 + k) 0) (fw (10 + k) 1)
 

@@ -1495,6 +1495,9 @@ pub(crate) async fn finish_admission(
     // admission the head still carries. A duplicate returns the admitted
     // outcome; a superseded one refuses before anything is signed or written.
     let finishing = admission_finish_lock().lock().await;
+    // Carries are proven of successor steps only: no other admission reaches the prover.
+    #[cfg(feature = "econ-proof")]
+    let successor_step = matches!(substrate, AdmittedSubstrate::Dsm);
     let outcome = finish_locked(
         core,
         network_id,
@@ -1508,6 +1511,14 @@ pub(crate) async fn finish_admission(
     )
     .await;
     drop(finishing);
+    // The position is admitted: its carry, proving since validation on the prover thread, may be kept and published.
+    // The outcome is returned unchanged.
+    #[cfg(feature = "econ-proof")]
+    if successor_step {
+        if let Ok(admitted) = &outcome {
+            crate::sdk::econ_proof::admitted(core, admitted.economic_position);
+        }
+    }
     outcome
 }
 
@@ -1544,6 +1555,9 @@ async fn finish_locked(
     let coords = *pending
         .accepted_coords()
         .map_err(|e| DsmError::invalid_operation(e.to_string()))?;
+    // Carries are proven of successor steps only.
+    #[cfg(feature = "econ-proof")]
+    let successor_step = matches!(&substrate, AdmittedSubstrate::Dsm);
     // The evidence the claim names, put to the set and read back `Stored`
     // (storage spec §5 rule 6) before the claim is registered: a root whose
     // evidence nobody holds would be registered but unwalkable. The sweep
@@ -1604,6 +1618,16 @@ async fn finish_locked(
                      local identity incoherent; refusing to sign a claim for its cell",
                 ));
             }
+            // The rolling commitment: the claim names the exact claim holding
+            // the predecessor's root cell, the one this admission is built on.
+            if validated.economic_position().checked_add(1) != Some(pending.economic_position) {
+                return Err(DsmError::invalid_operation(format!(
+                    "root claim: the admission at position {} is not the successor of the \
+                     validated position {}",
+                    pending.economic_position,
+                    validated.economic_position()
+                )));
+            }
             let body = dsm::economic::claim::EconomicRootClaimBody::new(
                 genesis,
                 devid,
@@ -1614,6 +1638,7 @@ async fn finish_locked(
                 dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
                 &public_key,
                 att_a,
+                validated.claim_entry(),
             )
             .map_err(|e| storage_err("root claim body", e))?;
             let bytes = sign_economic_root_claim(&body, &secret_key)
@@ -1745,6 +1770,34 @@ async fn finish_locked(
         );
         pending.state = EconomicAdmissionState::Validated;
         core.update_pending_admission_state(&pending)?;
+    }
+    // The carry's inputs exist now (the claim this admission registers, the root it installs and the root before
+    // it): its proving starts here, beside the register write and the finality read below. Nothing of it is kept or
+    // published until the position is admitted with this claim and root (`finish_admission`).
+    #[cfg(feature = "econ-proof")]
+    if successor_step {
+        crate::sdk::econ_proof::validated(
+            core,
+            network_id,
+            set,
+            pending.economic_position,
+            &frozen_root,
+            coords.post_economic_root,
+            validated.economic_root(),
+        );
+        // No claim at `q` is submitted before the carry, the history witness and the head rows at `q - 1` are
+        // published and read back (`econ_proof::gate`): a restore of a head lost before its own went out stands on
+        // them. A claim registered already was submitted already.
+        if pending.state < EconomicAdmissionState::Registered {
+            crate::sdk::econ_proof::gate::parent_published(core, set, pending.economic_position)
+                .await
+                .map_err(|why| {
+                    storage_err(
+                        "the parent's carry",
+                        format!("{why} — the admission stays held for resume"),
+                    )
+                })?;
+        }
     }
     // The claim goes along the root cell's route, leader first. The route's
     // seed takes the root this device validated at `q - 1`, so nothing about
@@ -2231,6 +2284,37 @@ pub(crate) struct RecipientAdmissionPrereqs {
     pub pinned_canonical_bytes: Vec<u8>,
 }
 
+/// How a refusal of the sender's lineage refuses the transfer.
+fn sender_lineage_refusal(
+    e: dsm::economic::provenance::PeerLineageFailure,
+) -> PrevalidationRefusal {
+    use dsm::economic::provenance::PeerLineageFailure;
+    match e {
+        PeerLineageFailure::Invalid(m) => {
+            PrevalidationRefusal::Terminal(format!("sender lineage INVALID: {m}"))
+        }
+        PeerLineageFailure::Quarantined(m) => PrevalidationRefusal::Quarantined(m),
+        PeerLineageFailure::Incomplete(m) | PeerLineageFailure::NotFinal(m) => {
+            PrevalidationRefusal::Incomplete(format!("sender lineage: {m}"))
+        }
+        // The sender's position is conditional and its route has not
+        // resolved. NOT terminal: the sender is honest and mid-route, and
+        // `terminal` would refuse this transfer forever over a state that
+        // resolves on its own. It is also not a defect in what we hold, so
+        // the message says which it is rather than blaming a fetch.
+        PeerLineageFailure::Unresolved(m) => {
+            PrevalidationRefusal::Incomplete(format!("sender lineage is undecided: {m}"))
+        }
+        // No carry that binds the sender's step (DSM Amendment A47): the
+        // transfer is not accepted. Read again, never terminal: the sender
+        // publishes its carry once it is proven, and anyone may append junk
+        // under its locator, which must not refuse an honest payment forever.
+        PeerLineageFailure::CarryRefused(r) => {
+            PrevalidationRefusal::Incomplete(format!("sender step not accepted: {r}"))
+        }
+    }
+}
+
 /// Prevalidate an inbound online transfer BEFORE any durable local state
 /// (owner corrections 3+8): resolve and validate the sender's debit via the
 /// PR2 walker (a copy's locators as untrusted hints), bind the signed bytes to
@@ -2296,39 +2380,27 @@ pub(crate) async fn prevalidate_incoming_transfer_admission(
         checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
     };
     let recorder = crate::sdk::economic_registers::RecordingResolver::new(&live);
-    // DSM Amendment A36: the sender's step is validated from the state this
-    // device kept of the sender, every step since, and each credit's source
-    // the same way from the state kept of the source, so the recorder
-    // observes exactly the closure this acceptance depends on.
     let peer = {
         let sofi = crate::sdk::sofi_reads::VerifierContext::new(&set, None, None)
             .map_err(|e| incomplete(format!("SoFi reads: {e}")))?;
-        recorder.validated_peer_step(
-            peer_genesis,
-            peer_devid,
-            sender_economic_position,
-            &sofi.peer_position_resolver(),
-        )
+        // The sender's carry is the one object of the sender's read before
+        // anything else of it: without a carry that binds, nothing of the
+        // sender is read and the transfer waits (never terminal). With one,
+        // the step it binds is validated and the coordinates are held to it
+        // below, a fabricated debit index refused for good.
+        // DSM Amendment A47: the sender's step is accepted only through its
+        // carry, bound to the step and held to the head this device kept of
+        // the sender, and each credit's source the same way, so the recorder
+        // observes exactly the closure this acceptance depends on.
+        recorder
+            .validated_peer_step(
+                peer_genesis,
+                peer_devid,
+                sender_economic_position,
+                &sofi.peer_position_resolver(),
+            )
+            .map_err(sender_lineage_refusal)?
     };
-    let peer = peer.map_err(|e| match e {
-        dsm::economic::provenance::PeerLineageFailure::Invalid(m) => {
-            terminal(format!("sender lineage INVALID: {m}"))
-        }
-        dsm::economic::provenance::PeerLineageFailure::Quarantined(m) => {
-            PrevalidationRefusal::Quarantined(m)
-        }
-        dsm::economic::provenance::PeerLineageFailure::Incomplete(m) => {
-            incomplete(format!("sender lineage: {m}"))
-        }
-        // The sender's position is conditional and its route has not
-        // resolved. NOT terminal: the sender is honest and mid-route, and
-        // `terminal` would refuse this transfer forever over a state that
-        // resolves on its own. It is also not a defect in what we hold, so
-        // the message says which it is rather than blaming a fetch.
-        dsm::economic::provenance::PeerLineageFailure::Unresolved(m) => {
-            incomplete(format!("sender lineage is undecided: {m}"))
-        }
-    })?;
 
     // ── The sender-side conjuncts — the SAME implementation the verifier's
     // credit arm runs post-accept, so the two can never drift ──────────────
@@ -2857,11 +2929,14 @@ pub(crate) enum ReleaseRegisterCheck {
     Mismatch(String),
 }
 
-/// The sender's INDEPENDENT half of release verification (3.5b PR4): walk
-/// the recipient's lineage to the released position and require the
-/// registered claim there to carry exactly the released post-root and
-/// manifest address. A hostile recipient's private "admitted" flag is never
-/// trusted — the root its network-registered lineage reaches is the fact.
+/// The sender's INDEPENDENT half of release verification (3.5b PR4): the
+/// recipient's credit at the released position, accepted through the
+/// recipient's own carry (DSM Amendment A47: the carry bound to the credit,
+/// its source bound to this sender's debit), and the registered claim there
+/// required to carry exactly the released post-root and manifest address. A
+/// hostile recipient's private "admitted" flag is never trusted. A release
+/// whose credit no published carry binds yet stays unverified: the gate stays
+/// closed and the check runs again on the next poll, never a fallback.
 pub(crate) async fn verify_release_against_register(
     release: &dsm::economic::release::ReleaseFacts,
 ) -> Result<(), ReleaseRegisterCheck> {
@@ -2876,11 +2951,11 @@ pub(crate) async fn verify_release_against_register(
         expected_network_id: network,
         checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
     };
-    // The recipient's lineage is walked to the released position. Every cell
-    // on the way is read at a leader computed from a root THIS verifier
-    // validated (Part II §7.2) — never from anything the release carries — so
-    // the registered root at `q` is the one the recipient's own lineage
-    // reaches, not a value a recipient could point the verifier at.
+    // The recipient's credit at the released position, through its carry: the
+    // claim there is read at the cell routed from the root before it the carry
+    // proves (Part II §7.2), never from anything the release carries, so the
+    // registered root at `q` is the one the recipient's own lineage reaches,
+    // not a value a recipient could point the verifier at.
     let peer = tokio::task::block_in_place(|| {
         resolver.validated_peer_transition(
             &release.recipient_genesis,
@@ -2891,6 +2966,13 @@ pub(crate) async fn verify_release_against_register(
     .map_err(|e| match e {
         PeerLineageFailure::Incomplete(detail) => Unavailable(format!(
             "recipient lineage at the released position: {detail}"
+        )),
+        // No carry under the recipient's locator binds the credit yet: its
+        // prover publishes it once proven, and anyone may append there, so
+        // this is never an attack by the recipient. Unverified, and read
+        // again on the next poll.
+        PeerLineageFailure::CarryRefused(refusal) => Unavailable(format!(
+            "the recipient's credit is not accepted through its carry yet: {refusal}"
         )),
         other => Mismatch(format!("recipient lineage: {other}")),
     })?;

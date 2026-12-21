@@ -7,9 +7,6 @@
 //! Nothing here is faucet-specific; everything serves every admission kind.
 //! The native reserve's own state lives in `native_reserve.rs`.
 //!
-//! The kept states are what this receiver proved of each peer (DSM Amendment
-//! A36): a check of a peer's step starts from the highest state kept below
-//! it, and a row is only ever added.
 
 use anyhow::{anyhow, Result};
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -58,6 +55,11 @@ pub fn discard_frozen_root_claim_with_conn(
 
 /// The frozen root-claim envelope for one position, exact bytes.
 pub fn get_frozen_root_claim(economic_position: u64) -> Result<Option<([u8; 32], Vec<u8>)>> {
+    #[cfg(feature = "econ-proof")]
+    crate::sdk::econ_proof::meter::own_read(
+        economic_position,
+        "economic_lineage::get_frozen_root_claim",
+    );
     let binding = get_connection()?;
     let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
     let row = conn
@@ -82,13 +84,15 @@ type AdmittedRow = (
     Option<Vec<u8>>,
     Option<Vec<u8>>,
     Option<Vec<u8>>,
+    Option<Vec<u8>>,
 );
 
 const SELECT_ADMITTED: &str = "SELECT economic_position, claim_kind, economic_root, \
-     fulfillment_id, realize_root, void_root, claim_ref FROM economic_admitted_v2 WHERE id = 1";
+     fulfillment_id, realize_root, void_root, claim_ref, claim_entry FROM economic_admitted_v2 \
+     WHERE id = 1";
 
 const SELECT_ADMITTED_AT: &str = "SELECT economic_position, claim_kind, economic_root, \
-     fulfillment_id, realize_root, void_root, claim_ref FROM economic_admitted_history \
+     fulfillment_id, realize_root, void_root, claim_ref, claim_entry FROM economic_admitted_history \
      WHERE economic_position = ?1";
 
 fn read_admitted_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AdmittedRow> {
@@ -100,6 +104,7 @@ fn read_admitted_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AdmittedRow> {
         r.get::<_, Option<Vec<u8>>>(4)?,
         r.get::<_, Option<Vec<u8>>>(5)?,
         r.get::<_, Option<Vec<u8>>>(6)?,
+        r.get::<_, Option<Vec<u8>>>(7)?,
     ))
 }
 
@@ -110,7 +115,7 @@ fn read_admitted_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AdmittedRow> {
 /// builds its whole lineage on, and a guess here is a guess about which root
 /// the lineage selected.
 fn admitted_from_row(row: AdmittedRow) -> Result<AdmittedEconomicPosition> {
-    let (position, kind, root, fulfillment, realize, void, claim_ref) = row;
+    let (position, kind, root, fulfillment, realize, void, claim_ref, claim_entry) = row;
     let economic_position =
         u64::try_from(position).map_err(|e| anyhow!("position negative: {e}"))?;
     // EXACT SHAPES, both ways. A missing field for the kind was already
@@ -143,6 +148,11 @@ fn admitted_from_row(row: AdmittedRow) -> Result<AdmittedEconomicPosition> {
                     claim_ref.ok_or_else(|| anyhow!("single-root admission has no claim"))?,
                     "claim_ref",
                 )?,
+                claim_entry: digest32(
+                    claim_entry
+                        .ok_or_else(|| anyhow!("single-root admission has no claim entry"))?,
+                    "claim_entry",
+                )?,
             })
         }
         1 => {
@@ -163,6 +173,11 @@ fn admitted_from_row(row: AdmittedRow) -> Result<AdmittedEconomicPosition> {
                     claim_ref.ok_or_else(|| anyhow!("resolved SoFi admission has no claim"))?,
                     "claim_ref",
                 )?,
+                claim_entry: digest32(
+                    claim_entry
+                        .ok_or_else(|| anyhow!("resolved SoFi admission has no claim entry"))?,
+                    "claim_entry",
+                )?,
             })
         }
         2 => {
@@ -170,6 +185,7 @@ fn admitted_from_row(row: AdmittedRow) -> Result<AdmittedEconomicPosition> {
             // precisely what an unresolved position has not done.
             forbid("selected root", root.is_some())?;
             forbid("accepted claim", claim_ref.is_some())?;
+            forbid("claim entry", claim_entry.is_some())?;
             Ok(AdmittedEconomicPosition::UnresolvedSofi {
                 economic_position,
                 fulfillment_id: digest32(
@@ -221,38 +237,12 @@ fn record_offline_account_in_tx(
 pub fn record_validated(
     offline_accounts: &[dsm::economic::peer_lineage::PeerOfflineAccount],
     ek_steps: &[dsm::economic::peer_acceptance::VerifiedEkStep],
-    kept_states: &[dsm::economic::peer_lineage::KeptPeerState],
 ) -> Result<()> {
     let binding = get_connection()?;
     let mut conn = binding
         .lock()
         .map_err(|e| anyhow!("the client database lock: {e}"))?;
     let tx = conn.transaction()?;
-    // Each state of a peer the check proved: the next check of that peer
-    // starts from the highest of them (the owner's ruling of 2026-11-15).
-    for state in kept_states {
-        let (kind, reference) = match state.accepted() {
-            dsm::sofi::wire::ParentClaimRef::SingleRoot { claim_ref } => (1i64, *claim_ref),
-            dsm::sofi::wire::ParentClaimRef::Conditional { fulfillment_id } => {
-                (2i64, *fulfillment_id)
-            }
-        };
-        tx.execute(
-            "INSERT OR IGNORE INTO peer_kept_state(
-                 peer_genesis, peer_devid, economic_position, economic_root, accepted_kind,
-                 accepted_ref)
-             VALUES(?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                state.genesis().as_slice(),
-                state.device_id().as_slice(),
-                i64::try_from(state.economic_position())
-                    .map_err(|e| anyhow!("position overflow: {e}"))?,
-                state.economic_root().as_slice(),
-                kind,
-                reference.as_slice(),
-            ],
-        )?;
-    }
     for account in offline_accounts {
         record_offline_account_in_tx(&tx, account)?;
     }
@@ -271,60 +261,6 @@ pub fn record_validated(
 
 /// The peer's offline account under `bundle` as the latest boundary this
 /// receiver recorded strictly below `position` left it.
-/// The state of `(peer_genesis, peer_devid)` this receiver kept at the highest
-/// position strictly below `position`, or `None` when it kept none there.
-pub fn kept_state_below(
-    peer_genesis: &[u8; 32],
-    peer_devid: &[u8; 32],
-    position: u64,
-) -> Result<Option<dsm::economic::peer_lineage::KeptPeerState>> {
-    let binding = get_connection()?;
-    let conn = binding
-        .lock()
-        .map_err(|e| anyhow!("the client database lock: {e}"))?;
-    // Every stored position fits an i64, so a bound above that range is the
-    // whole store: a walk to a peer's head asks below the largest position.
-    let below = i64::try_from(position.min(i64::MAX.unsigned_abs()))
-        .map_err(|e| anyhow!("position overflow: {e}"))?;
-    let row = conn
-        .query_row(
-            "SELECT economic_position, economic_root, accepted_kind, accepted_ref
-             FROM peer_kept_state
-             WHERE peer_genesis = ?1 AND peer_devid = ?2 AND economic_position < ?3
-             ORDER BY economic_position DESC LIMIT 1",
-            params![peer_genesis.as_slice(), peer_devid.as_slice(), below],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, Vec<u8>>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, Vec<u8>>(3)?,
-                ))
-            },
-        )
-        .optional()?;
-    row.map(|(at, root, kind, reference)| {
-        let reference = digest32(reference, "kept state's accepted claim")?;
-        let accepted = match kind {
-            1 => dsm::sofi::wire::ParentClaimRef::SingleRoot {
-                claim_ref: reference,
-            },
-            2 => dsm::sofi::wire::ParentClaimRef::Conditional {
-                fulfillment_id: reference,
-            },
-            other => return Err(anyhow!("a kept state names claim kind {other}")),
-        };
-        Ok(dsm::economic::peer_lineage::KeptPeerState::rehydrate_kept(
-            *peer_genesis,
-            *peer_devid,
-            u64::try_from(at).map_err(|e| anyhow!("kept state position {at}: {e}"))?,
-            digest32(root, "kept state root")?,
-            accepted,
-        ))
-    })
-    .transpose()
-}
-
 pub fn offline_account_below(
     peer_genesis: &[u8; 32],
     peer_devid: &[u8; 32],
@@ -433,6 +369,8 @@ pub fn get_admitted() -> Result<Option<AdmittedEconomicPosition>> {
 /// The position this device's lineage admitted at `economic_position`, if
 /// it admitted one there — WITH its claim kind.
 pub fn get_admitted_at(economic_position: u64) -> Result<Option<AdmittedEconomicPosition>> {
+    #[cfg(feature = "econ-proof")]
+    crate::sdk::econ_proof::meter::own_read(economic_position, "economic_lineage::get_admitted_at");
     let position =
         i64::try_from(economic_position).map_err(|e| anyhow!("position overflow: {e}"))?;
     let binding = get_connection()?;
@@ -496,11 +434,12 @@ pub fn record_admitted_with_conn(
     admitted: &AdmittedEconomicPosition,
     leaves: &[([u8; 32], [u8; 32], Vec<u8>)],
 ) -> Result<()> {
-    let (position, kind, root, fulfillment, realize, void, claim_ref) = admitted_row(admitted)?;
+    let (position, kind, root, fulfillment, realize, void, claim_ref, claim_entry) =
+        admitted_row(admitted)?;
     tx.execute(
         "INSERT INTO economic_admitted_v2 (id, economic_position, claim_kind, economic_root, \
-             fulfillment_id, realize_root, void_root, claim_ref)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             fulfillment_id, realize_root, void_root, claim_ref, claim_entry)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(id) DO UPDATE SET
              economic_position = excluded.economic_position,
              claim_kind = excluded.claim_kind,
@@ -508,8 +447,18 @@ pub fn record_admitted_with_conn(
              fulfillment_id = excluded.fulfillment_id,
              realize_root = excluded.realize_root,
              void_root = excluded.void_root,
-             claim_ref = excluded.claim_ref",
-        params![position, kind, root, fulfillment, realize, void, claim_ref],
+             claim_ref = excluded.claim_ref,
+             claim_entry = excluded.claim_entry",
+        params![
+            position,
+            kind,
+            root,
+            fulfillment,
+            realize,
+            void,
+            claim_ref,
+            claim_entry
+        ],
     )?;
     record_admitted_history_with_conn(tx, admitted)?;
     tx.execute("DELETE FROM economic_leaf_cache", [])?;
@@ -524,36 +473,79 @@ pub fn record_admitted_with_conn(
 }
 
 /// Record `admitted` in this device's admitted history alone, INSIDE the
-/// caller's transaction: what [`get_admitted_at`] reads. A wallet restored from
-/// its phrase writes every position its register's replay proved before its
-/// head this way (DSM Amendment A40), as its device recorded each when it
-/// admitted it.
-pub fn record_admitted_history_with_conn(
+/// caller's transaction: what [`get_admitted_at`] reads. A restored wallet's
+/// history starts at its head (DSM Amendment A49): a position before it is read
+/// one hop when it is asked for, never written at restore.
+/// A resolved SoFi position's claim `C_q` (`held`, the exact bytes `K_root(q)` holds), recorded in the transaction
+/// that admits the position at `economic_position`.
+pub fn record_resolved_claim_with_conn(
+    tx: &Transaction<'_>,
+    economic_position: u64,
+    held: &[u8],
+) -> Result<()> {
+    let position =
+        i64::try_from(economic_position).map_err(|e| anyhow!("position overflow: {e}"))?;
+    tx.execute(
+        "INSERT INTO economic_resolved_claim (economic_position, held) VALUES (?1, ?2)
+         ON CONFLICT(economic_position) DO UPDATE SET held = excluded.held",
+        params![position, held],
+    )?;
+    Ok(())
+}
+
+/// The claim `C_q` recorded when the resolved SoFi position at `economic_position` was admitted, if one was.
+pub fn get_resolved_claim(economic_position: u64) -> Result<Option<Vec<u8>>> {
+    let position =
+        i64::try_from(economic_position).map_err(|e| anyhow!("position overflow: {e}"))?;
+    let binding = get_connection()?;
+    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
+    Ok(conn
+        .query_row(
+            "SELECT held FROM economic_resolved_claim WHERE economic_position = ?1",
+            params![position],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+fn record_admitted_history_with_conn(
     tx: &Transaction<'_>,
     admitted: &AdmittedEconomicPosition,
 ) -> Result<()> {
-    let (position, kind, root, fulfillment, realize, void, claim_ref) = admitted_row(admitted)?;
+    let (position, kind, root, fulfillment, realize, void, claim_ref, claim_entry) =
+        admitted_row(admitted)?;
     tx.execute(
         "INSERT INTO economic_admitted_history (economic_position, claim_kind, economic_root, \
-             fulfillment_id, realize_root, void_root, claim_ref)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             fulfillment_id, realize_root, void_root, claim_ref, claim_entry)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(economic_position) DO UPDATE SET
              claim_kind = excluded.claim_kind,
              economic_root = excluded.economic_root,
              fulfillment_id = excluded.fulfillment_id,
              realize_root = excluded.realize_root,
              void_root = excluded.void_root,
-             claim_ref = excluded.claim_ref",
-        params![position, kind, root, fulfillment, realize, void, claim_ref],
+             claim_ref = excluded.claim_ref,
+             claim_entry = excluded.claim_entry",
+        params![
+            position,
+            kind,
+            root,
+            fulfillment,
+            realize,
+            void,
+            claim_ref,
+            claim_entry
+        ],
     )?;
     Ok(())
 }
 
 /// The columns an admitted row holds: position, kind, root, fulfillment,
-/// realize root, void root, claim reference.
+/// realize root, void root, claim reference, claim entry.
 type AdmittedColumns<'a> = (
     i64,
     i64,
+    Option<&'a [u8]>,
     Option<&'a [u8]>,
     Option<&'a [u8]>,
     Option<&'a [u8]>,
@@ -566,8 +558,9 @@ type AdmittedColumns<'a> = (
 fn admitted_row(admitted: &AdmittedEconomicPosition) -> Result<AdmittedColumns<'_>> {
     let position = i64::try_from(admitted.economic_position())
         .map_err(|e| anyhow!("position overflow: {e}"))?;
-    let (kind, root, fulfillment, realize, void, claim_ref): (
+    let (kind, root, fulfillment, realize, void, claim_ref, claim_entry): (
         i64,
+        Option<&[u8]>,
         Option<&[u8]>,
         Option<&[u8]>,
         Option<&[u8]>,
@@ -577,6 +570,7 @@ fn admitted_row(admitted: &AdmittedEconomicPosition) -> Result<AdmittedColumns<'
         AdmittedEconomicPosition::SingleRoot {
             economic_root,
             claim_ref,
+            claim_entry,
             ..
         } => (
             0,
@@ -585,11 +579,13 @@ fn admitted_row(admitted: &AdmittedEconomicPosition) -> Result<AdmittedColumns<'
             None,
             None,
             Some(claim_ref.as_slice()),
+            Some(claim_entry.as_slice()),
         ),
         AdmittedEconomicPosition::ResolvedSofi {
             selected_root,
             fulfillment_id,
             claim_ref,
+            claim_entry,
             ..
         } => (
             1,
@@ -598,6 +594,7 @@ fn admitted_row(admitted: &AdmittedEconomicPosition) -> Result<AdmittedColumns<'
             None,
             None,
             Some(claim_ref.as_slice()),
+            Some(claim_entry.as_slice()),
         ),
         AdmittedEconomicPosition::UnresolvedSofi {
             fulfillment_id,
@@ -611,9 +608,19 @@ fn admitted_row(admitted: &AdmittedEconomicPosition) -> Result<AdmittedColumns<'
             Some(realize_root.as_slice()),
             Some(void_root.as_slice()),
             None,
+            None,
         ),
     };
-    Ok((position, kind, root, fulfillment, realize, void, claim_ref))
+    Ok((
+        position,
+        kind,
+        root,
+        fulfillment,
+        realize,
+        void,
+        claim_ref,
+        claim_entry,
+    ))
 }
 
 /// Load the cached leaves: `(leaf_key, leaf_value, state CCB bytes)`.
@@ -842,6 +849,7 @@ mod admitted_row_tests {
     const REALIZE: [u8; 32] = [0xA1; 32];
     const VOID: [u8; 32] = [0xB1; 32];
     const CLAIM: [u8; 32] = [0xD1; 32];
+    const ENTRY: [u8; 32] = [0xE1; 32];
 
     /// The columns of one admitted row, by name.
     #[derive(Clone, Copy, Default)]
@@ -851,6 +859,7 @@ mod admitted_row_tests {
         realize: Option<[u8; 32]>,
         void: Option<[u8; 32]>,
         claim: Option<[u8; 32]>,
+        entry: Option<[u8; 32]>,
     }
 
     fn row(kind: i64, c: Columns) -> AdmittedRow {
@@ -862,6 +871,7 @@ mod admitted_row_tests {
             c.realize.map(|r| r.to_vec()),
             c.void.map(|r| r.to_vec()),
             c.claim.map(|r| r.to_vec()),
+            c.entry.map(|r| r.to_vec()),
         )
     }
 
@@ -871,6 +881,7 @@ mod admitted_row_tests {
         realize: None,
         void: None,
         claim: Some(CLAIM),
+        entry: Some(ENTRY),
     };
     const RESOLVED: Columns = Columns {
         root: Some(ROOT),
@@ -878,6 +889,7 @@ mod admitted_row_tests {
         realize: None,
         void: None,
         claim: Some(CLAIM),
+        entry: Some(ENTRY),
     };
     const UNRESOLVED: Columns = Columns {
         root: None,
@@ -885,6 +897,7 @@ mod admitted_row_tests {
         realize: Some(REALIZE),
         void: Some(VOID),
         claim: None,
+        entry: None,
     };
 
     /// Each kind has ONE exact shape, and a row is refused both for a missing
@@ -905,6 +918,7 @@ mod admitted_row_tests {
                 economic_position: 7,
                 economic_root: ROOT,
                 claim_ref: CLAIM,
+                claim_entry: ENTRY,
             }
         );
         assert_eq!(
@@ -914,6 +928,7 @@ mod admitted_row_tests {
                 selected_root: ROOT,
                 fulfillment_id: FID,
                 claim_ref: CLAIM,
+                claim_entry: ENTRY,
             }
         );
         assert_eq!(
@@ -1147,7 +1162,6 @@ mod admitted_row_tests {
                 addr,
                 ek_pk: b"walked key".to_vec(),
             }],
-            &[],
         )
         .expect("record the walk");
         assert_eq!(

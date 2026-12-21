@@ -51,11 +51,6 @@ impl TokenSupply {
             TokenSupply::Fixed(amount) => Some(*amount),
         }
     }
-
-    /// Check if this is a fixed supply
-    pub fn is_fixed(&self) -> bool {
-        matches!(self, TokenSupply::Fixed(_))
-    }
 }
 
 /// Token identity and metadata
@@ -532,14 +527,7 @@ mod tests {
     #[test]
     fn token_supply_fixed() {
         let s = TokenSupply::fixed(1000);
-        assert!(s.is_fixed());
         assert_eq!(s.max_supply(), Some(1000));
-    }
-
-    #[test]
-    fn token_supply_new_is_fixed() {
-        let s = TokenSupply::new(500);
-        assert!(s.is_fixed());
     }
 
     // --- Balance ---

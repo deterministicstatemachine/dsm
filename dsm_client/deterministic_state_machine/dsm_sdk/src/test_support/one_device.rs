@@ -45,6 +45,9 @@ impl Device {
             1,
             "the funding claim is economic position 1"
         );
+        // The claim's carry is proven before the test goes on, as the device's
+        // own prover makes it.
+        crate::test_support::two_device::carries_settled().await;
         device
     }
 

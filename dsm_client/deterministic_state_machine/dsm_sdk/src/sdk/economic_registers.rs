@@ -174,8 +174,8 @@ pub async fn root_claim_settlement(
 
 /// The LIVE provenance resolver: raw reads of the register cells Core names,
 /// the native reserve walked from its genesis state, immutable objects
-/// re-hash-verified, and peers' steps validated by Core from the state this
-/// device kept of each peer (DSM Amendment A36).
+/// re-hash-verified, payers' carries read under their locators, and peers'
+/// steps accepted by Core only through their carries (DSM Amendment A47).
 pub struct LiveRegisterResolver<'a> {
     pub set: &'a StorageSet,
     pub runtime: tokio::runtime::Handle,
@@ -395,6 +395,21 @@ impl dsm::economic::peer_lineage::PeerEvidenceFetcher for LiveRegisterResolver<'
     ) -> Result<Option<Vec<u8>>, PeerLineageFailure> {
         held_ek_step(signer, addr)
     }
+
+    /// The carry records published for the payer's step (DSM Amendment A47),
+    /// unjudged: Core decides which, if any, binds it.
+    fn payer_carries(
+        &self,
+        genesis: &[u8; 32],
+        device_id: &[u8; 32],
+        position: u64,
+    ) -> Result<Vec<Vec<u8>>, PeerLineageFailure> {
+        crate::runtime::wait_on(
+            &self.runtime,
+            crate::sdk::payer_carries::payer_carries(self.set, genesis, device_id, position),
+        )
+        .map_err(|e| incomplete("the payer's carries", e))
+    }
 }
 
 /// Every value any member of `set` holds under `K_root(position)` of
@@ -458,30 +473,20 @@ impl OfflineRecords for StoredOfflineRecords {
     }
 }
 
-/// The states of its peers this receiver proved and kept, as its store holds
-/// them (the owner's ruling of 2026-11-15, specs/README.md).
-impl dsm::economic::peer_lineage::KeptPeerStates for StoredOfflineRecords {
-    fn kept_below(
-        &self,
-        genesis: &[u8; 32],
-        device_id: &[u8; 32],
-        position: u64,
-    ) -> Result<Option<dsm::economic::peer_lineage::KeptPeerState>, PeerLineageFailure> {
-        crate::storage::client_db::economic_lineage::kept_state_below(genesis, device_id, position)
-            .map_err(|e| {
-                PeerLineageFailure::Incomplete(format!("the kept state store is unreadable: {e}"))
-            })
-    }
-}
-
-/// What one check of a peer cost, logged where it ran: one routed read for
-/// each position since the state kept of the peer (DSM Amendment A36), one
-/// step for each credit's source, one hop back for a conditional claim.
+/// What one check of a peer cost, logged where it ran: the carries checked,
+/// one routed read for the step a carry covers (DSM Amendment A47), one step
+/// for each credit's source, one hop back for a conditional claim.
 fn log_cost(what: &str, devid: &[u8; 32], position: u64, cost: &StepCost) {
+    #[cfg(feature = "econ-proof")]
+    crate::sdk::econ_proof::meter::peer_check(
+        u64::from(cost.register_probes),
+        u64::from(cost.routed_reads),
+    );
     log::info!(
-        "[A14] {what} of {} at position {position}: register_probes={} routed_reads={} \
-         source_steps={} conditional_hops={}",
+        "[A47] {what} of {} at position {position}: carries_checked={} register_probes={} \
+         routed_reads={} source_steps={} conditional_hops={}",
         text_id::encode_base32_crockford(devid),
+        cost.carries_checked,
         cost.register_probes,
         cost.routed_reads,
         cost.source_steps,
@@ -505,22 +510,22 @@ fn record_established<T>(
     crate::storage::client_db::economic_lineage::record_validated(
         checked.offline_accounts(),
         checked.ek_steps(),
-        checked.kept_states(),
     )
     .map_err(|e| {
         PeerLineageFailure::Incomplete(format!("recording what this check validated: {e}"))
     })?;
+    crate::sdk::payer_carries::keep_accepted(checked.accepted_carries());
     Ok(checked.into_answer())
 }
 
-/// A peer's step at `peer_economic_position`, validated from the state this
-/// device kept of that peer (DSM Amendment A36), over WHATEVER fetcher the
-/// caller supplies: every step after the kept state, each read at the cell
-/// routed from the root proved before it and validated with the predicate any
-/// device runs (A14's step); with nothing kept, from the activation root.
+/// A peer's step at `peer_economic_position`, accepted only through the
+/// peer's carry (DSM Amendment A47), over WHATEVER fetcher the caller
+/// supplies: the carry verified by the economic engine and bound to the step,
+/// and the step itself validated from the root before it the carry proves,
+/// with the predicate any device runs (A14's step). No carry that binds, no
+/// step: nothing before the step is read.
 ///
-/// The states the check proves are recorded with what else it validated, and
-/// what a validation read is kept as evidence (`final_reads`: final cells and
+/// What a validation read is kept as evidence (`final_reads`: final cells and
 /// immutable objects). One SoFi operation's contexts keep the
 /// answers they were given for that operation alone (`sofi_reads`).
 pub(crate) fn resolve_peer<F: PeerEvidenceFetcher>(
@@ -543,157 +548,84 @@ pub(crate) fn resolve_peer<F: PeerEvidenceFetcher>(
     record_established("step", peer_devid, peer_economic_position, checked)
 }
 
-/// Walk a contact from the state this device kept of it toward its head (the
-/// owner's ruling of 2026-11-15, specs/README.md), and keep every state it
-/// proves, so the contact's first payment reads only what is new. A walk that
-/// stops short keeps what it proved; a step that is not valid is the answer.
-pub(crate) async fn walk_contact(genesis: [u8; 32], device_id: [u8; 32]) -> Result<(), String> {
-    let network_id = crate::sdk::economic_admission_flow::committed_network_id()
-        .map_err(|e| format!("the committed network: {e}"))?;
-    let set = crate::sdk::storage_set::canonical_set(&network_id)
-        .map_err(|e| format!("the register set: {e}"))?;
-    let runtime = tokio::runtime::Handle::current();
-    let walk = tokio::task::spawn_blocking(move || {
-        let live = LiveRegisterResolver {
-            set: &set,
-            runtime,
-            expected_network_id: network_id.clone(),
-            checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
-        };
-        let sofi = crate::sdk::sofi_reads::VerifierContext::new(&set, None, None)
-            .map_err(|e| format!("SoFi reads: {e}"))?;
-        let checked = dsm::economic::peer_lineage::walk_peer_to_head(
-            &live,
-            &network_id,
-            &genesis,
-            &device_id,
-            dsm::economic::peer_lineage::KEPT_WALK_POSITIONS,
-            &StoredOfflineRecords,
-            &sofi.peer_position_resolver(),
-        )
-        .map_err(|e| e.to_string())?;
-        let reached = checked.answer().reached();
-        record_established("walk", &device_id, reached, checked).map_err(|e| e.to_string())
-    })
-    .await
-    .map_err(|e| format!("the contact's walk did not finish: {e}"))??;
-    log::info!(
-        "[kept state] contact {} proved to position {}: {:?}",
-        text_id::encode_base32_crockford(&device_id),
-        walk.reached(),
-        walk.stop()
-    );
-    Ok(())
-}
-
-/// How long a background pass over the contacts holds off the next one once
-/// it has walked them. A contact with nothing new costs one read of its next
-/// cell.
-const CONTACT_PASS_SPACING: std::time::Duration = std::time::Duration::from_secs(30);
-
-/// One background pass over the contacts at a time, its spacing included.
-static CONTACT_PASS: once_cell::sync::Lazy<std::sync::Arc<tokio::sync::Mutex<()>>> =
-    once_cell::sync::Lazy::new(|| std::sync::Arc::new(tokio::sync::Mutex::new(())));
-
-/// Start a pass that walks every contact from the state kept of it toward its
-/// head ([`walk_contacts`]), unless one is running or still spacing itself
-/// out ([`CONTACT_PASS_SPACING`]). The background poller starts it after each
-/// of its cycles, so that a contact's payment finds the contact's steps since
-/// the last one already checked and reads only its own (rig run 2026-11-22:
-/// a payment after idle waited 63–95 s on its payer's steps since).
-pub(crate) fn start_contact_walks() {
-    let Ok(held) = CONTACT_PASS.clone().try_lock_owned() else {
-        return;
+/// The root this wallet's register selected at `position` and the reference a
+/// later step names it by, validated one hop from its own parent by Core (DSM
+/// Amendment A14), over `set` and the live register: what a restored wallet
+/// (DSM Amendment A49) reads of a position before its head when it is asked
+/// for one, and what its restore reads of the head itself. Nothing before the
+/// position is read. To be called off the async runtime.
+pub(crate) fn own_root_at(
+    set: &StorageSet,
+    runtime: &tokio::runtime::Handle,
+    network_id: &[u8],
+    genesis: &[u8; 32],
+    device_id: &[u8; 32],
+    position: u64,
+) -> Result<(ValidatedEconomicRoot, ParentClaimRef), PeerLineageFailure> {
+    let live = LiveRegisterResolver {
+        set,
+        runtime: runtime.clone(),
+        expected_network_id: network_id.to_vec(),
+        checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
     };
-    tokio::spawn(async move {
-        walk_contacts().await;
-        tokio::time::sleep(CONTACT_PASS_SPACING).await;
-        drop(held);
-    });
+    let sofi = crate::sdk::sofi_reads::VerifierContext::new(set, None, None)
+        .map_err(|e| PeerLineageFailure::Incomplete(format!("SoFi reads: {e}")))?;
+    resolve_peer_root(
+        &live,
+        network_id,
+        genesis,
+        device_id,
+        position,
+        &sofi.peer_position_resolver(),
+    )
 }
 
-/// Walk each contact from the state this device kept of it toward its head,
-/// one at a time ([`walk_contact`]). The check each step gets is the one a
-/// payment from the contact gives it (the owner's ruling of 2026-11-15,
-/// specs/README.md); this only runs it before the payment arrives. A contact
-/// that cannot be walked now is walked by the next pass, or by its payment.
-pub(crate) async fn walk_contacts() {
-    let contacts = match crate::storage::client_db::get_all_contacts() {
-        Ok(contacts) => contacts,
-        Err(e) => {
-            log::warn!("[kept state] the contacts could not be read: {e}");
-            return;
-        }
+/// Whether a claim of this device is final one position past `previous`, read at its root cell routed from
+/// `previous`, the root accepted there (`dsm::economic::peer_lineage::peer_cell_after`): `Ok` with the claim when one is,
+/// `NotFinal` when the reads establish none is, `Incomplete` when they do not decide it.
+pub(crate) fn own_cell_after(
+    set: &StorageSet,
+    runtime: &tokio::runtime::Handle,
+    network_id: &[u8],
+    genesis: &[u8; 32],
+    device_id: &[u8; 32],
+    previous: &ValidatedEconomicRoot,
+) -> Result<RegisteredEconomicClaim, PeerLineageFailure> {
+    let live = LiveRegisterResolver {
+        set,
+        runtime: runtime.clone(),
+        expected_network_id: network_id.to_vec(),
+        checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
     };
-    log::info!(
-        "[kept state] a pass over {} contacts starts",
-        contacts.len()
-    );
-    let mut walked = 0usize;
-    for contact in contacts {
-        let (Ok(genesis), Ok(device_id)) = (
-            <[u8; 32]>::try_from(contact.genesis_hash.as_slice()),
-            <[u8; 32]>::try_from(contact.device_id.as_slice()),
-        ) else {
-            log::warn!(
-                "[kept state] contact {} holds no 32-byte genesis and device id",
-                contact.alias
-            );
-            continue;
-        };
-        if let Err(e) = walk_contact(genesis, device_id).await {
-            log::info!(
-                "[kept state] contact {} not walked this pass: {e}",
-                text_id::encode_base32_crockford(&device_id)
-            );
-            continue;
-        }
-        walked += 1;
-    }
-    log::info!("[kept state] the pass walked {walked} contacts");
+    let sofi = crate::sdk::sofi_reads::VerifierContext::new(set, None, None)
+        .map_err(|e| PeerLineageFailure::Incomplete(format!("SoFi reads: {e}")))?;
+    dsm::economic::peer_lineage::peer_cell_after(
+        &live,
+        network_id,
+        genesis,
+        device_id,
+        previous,
+        &StoredOfflineRecords,
+        &sofi.peer_position_resolver(),
+    )
 }
 
-/// This wallet's own lineage as the register on `network_id` holds it,
-/// re-verified from its activation root and its leaves folded from every
-/// step's witness (`replay_own_lineage`): what a wallet restored from its
-/// phrase admits as its own head, once its identity is installed. Nothing local
-/// is read but what this device recorded of other peers.
-pub(crate) async fn replay_own_register(
-    network_id: Vec<u8>,
+/// [`own_root_at`] on the committed network's register set, from async code.
+pub(crate) async fn own_root_one_hop(
     genesis: [u8; 32],
     device_id: [u8; 32],
-) -> Result<dsm::economic::peer_lineage::OwnLineage, String> {
+    position: u64,
+) -> Result<(ValidatedEconomicRoot, ParentClaimRef), PeerLineageFailure> {
+    let network_id = crate::sdk::economic_admission_flow::committed_network_id()
+        .map_err(|e| PeerLineageFailure::Incomplete(format!("the committed network: {e}")))?;
     let set = crate::sdk::storage_set::canonical_set(&network_id)
-        .map_err(|e| format!("the register set: {e}"))?;
+        .map_err(|e| PeerLineageFailure::Incomplete(format!("the register set: {e}")))?;
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        let live = LiveRegisterResolver {
-            set: &set,
-            runtime,
-            expected_network_id: network_id.clone(),
-            checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
-        };
-        let sofi = crate::sdk::sofi_reads::VerifierContext::new(&set, None, None)
-            .map_err(|e| format!("SoFi reads: {e}"))?;
-        let checked = dsm::economic::peer_lineage::replay_own_lineage(
-            &live,
-            &network_id,
-            &genesis,
-            &device_id,
-            &StoredOfflineRecords,
-            &sofi.peer_position_resolver(),
-        )
-        .map_err(|e| e.to_string())?;
-        log_cost(
-            "own lineage",
-            &device_id,
-            checked.answer().reached(),
-            &checked.cost(),
-        );
-        Ok(checked.into_answer())
+        own_root_at(&set, &runtime, &network_id, &genesis, &device_id, position)
     })
     .await
-    .map_err(|e| format!("the replay of this wallet's register did not finish: {e}"))?
+    .map_err(|e| PeerLineageFailure::Incomplete(format!("the one-hop read did not finish: {e}")))?
 }
 
 /// The root a trader selected at a position and the reference a later `P`
@@ -823,8 +755,8 @@ impl<'a> RecordingResolver<'a> {
         }
     }
 
-    /// The peer's step validated from the state kept of the peer (DSM
-    /// Amendment A36), its evidence recorded at the fetch boundary.
+    /// The peer's step accepted through its carry (DSM Amendment A47), its
+    /// evidence recorded at the fetch boundary.
     pub fn validated_peer_step(
         &self,
         peer_genesis: &[u8; 32],
@@ -912,6 +844,17 @@ impl dsm::economic::peer_lineage::PeerEvidenceFetcher for RecordingResolver<'_> 
         // Not recorded: a held step is the verifier's own relationship
         // record, not part of the peer's evidence closure.
         held_ek_step(signer, addr)
+    }
+
+    fn payer_carries(
+        &self,
+        genesis: &[u8; 32],
+        device_id: &[u8; 32],
+        position: u64,
+    ) -> Result<Vec<Vec<u8>>, PeerLineageFailure> {
+        dsm::economic::peer_lineage::PeerEvidenceFetcher::payer_carries(
+            self.inner, genesis, device_id, position,
+        )
     }
 }
 

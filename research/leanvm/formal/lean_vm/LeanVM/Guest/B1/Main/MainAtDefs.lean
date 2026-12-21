@@ -106,7 +106,7 @@ def mKids (m : MainIn) (Lin : B1.Main.Layout) : List Kid :=
     m.a394, m.et, m.a400], Lin, Returns []⟩] ++
   (if m.nc = 0 then [] else
     [⟨"aggregate_claims", true, [gen ^ m.nc, m.a394, m.a400, m.a406, m.a417,
-      m.et * word 133823759239872512 0], Lin, Returns []⟩]) ++
+      m.et * word 1070590073918980096 0], Lin, Returns []⟩]) ++
   [⟨"statement_digest", true, [(digestHalves m.seed).1, (digestHalves m.seed).2,
     (digestHalves m.xd).1, (digestHalves m.xd).2, (digestHalves m.sd).1, (digestHalves m.sd).2,
     (digestHalves m.dap).1, (digestHalves m.dap).2, m.a417], Lin, Returns (digestCells m.sdg)⟩]

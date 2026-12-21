@@ -165,6 +165,11 @@ theorem offF_cases {Fn : FFun} {i : ℕ} {hs : List Hint} {A : FSt} {ins : Offse
     obtain ⟨A3, h3, he⟩ := Option.map_eq_some_iff.mp h
     cases he
     exact ⟨A3, h3, rfl⟩
+  | blake3 m0 m1 m2 m3 cv out md x y w =>
+    refine Or.inl ⟨fun _ _ _ ↦ nofun, ?_⟩
+    obtain ⟨A3, h3, he⟩ := Option.map_eq_some_iff.mp h
+    cases he
+    exact ⟨A3, h3, rfl⟩
 
 /-! ## The hints -/
 

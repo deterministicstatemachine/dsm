@@ -30,7 +30,7 @@ instance for this program, by hand (`walk_t1_instance`). The witness is parametr
 `SET_CONSTANT` row's read count, the product row's read count of `x`, and the memory block's
 finalize counts, so that the rejections below are the honest witness with one thing changed.
 
-**What the proofs exercise.** The eight tables are the witness's `tables` in the ensemble's
+**What the proofs exercise.** The nine tables (the `BLAKE3` table empty) are the witness's `tables` in the ensemble's
 order, the memory block's `2^16` rows built by `List.ofFn` and never enumerated: its constraints
 hold row-generically (the block has none), its interactions on a foreign channel are `[]` by a
 lemma (`memT_filter`), and its share of the memory pair is split (`List.ofFn_add`) into the
@@ -311,6 +311,9 @@ def jumpT : Air.Flat.Table K :=
 /-- The `KECCAK` table: the one row, its output lanes `L`. -/
 def kT (L : Vector K 25) : Air.Flat.Table K :=
   opT keccakTable ([kRow L].map rawRow) (rawRows_size [kRow L])
+/-- The `BLAKE3` table (research build): no row. -/
+def blT : Air.Flat.Table K := opT blake3Table [] (by simp)
+
 /-- The memory block, with finalize counts `cnt`. -/
 def memT (L : Vector K 25) (cnt : ℕ → K) : Air.Flat.Table K :=
   ownTable (memComponent 16) (List.ofFn (memRowArr L cnt))
@@ -330,7 +333,7 @@ def bcT : Air.Flat.Table K :=
       exact rawRow_size _)
     (by rw [bcRows, List.length_ofFn]; decide) bcRows_fixed
 
-/-- A witness whose tables are `ts`, eight tables of the ensemble's components in order, with the
+/-- A witness whose tables are `ts`, nine tables of the ensemble's components in order, with the
 prover data Clean derives from them (`withDerivedData`) and the public input `mulInput`. -/
 theorem mkW_names (ts : List (Air.Flat.Table K))
     (hc : ts.map (·.component) = (leanIsaEnsemble walkProg 16).tables) :
@@ -361,7 +364,7 @@ first `SET_CONSTANT` row's read count `c`, the product row's read count of `x` `
 memory block's finalize counts `cnt`; the honest one is `walkW kLout 1 g memCnt`. -/
 def walkW (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
     EnsembleWitness (leanIsaEnsemble walkProg 16) :=
-  mkW [xorT, mulT rA, setT c, derefT, jumpT, kT L, memT L cnt, bcT]
+  mkW [xorT, mulT rA, setT c, derefT, jumpT, kT L, blT, memT L cnt, bcT]
 
 /-! ## The tables of the witness, read back -/
 
@@ -390,11 +393,11 @@ theorem mem_mkW {ts : List (Air.Flat.Table K)} {hc} {t : Air.Flat.Table K}
   obtain ⟨t₀, ht₀, he⟩ := hm
   exact ⟨t₀, ht₀, (congrArg Prod.fst he).symm, (congrArg Prod.snd he).symm⟩
 
-/-- The same among the first six tables. -/
+/-- The same among the first seven tables, the opcode tables. -/
 theorem mem_mkW_take {ts : List (Air.Flat.Table K)} {hc} {t : Air.Flat.Table K}
-    (ht : t ∈ (mkW ts hc).tables.take 6) :
-    ∃ t₀ ∈ ts.take 6, t.component = t₀.component ∧ t.table = t₀.table := by
-  have hm : (t.component, t.table) ∈ ((mkW ts hc).tables.take 6).map
+    (ht : t ∈ (mkW ts hc).tables.take 7) :
+    ∃ t₀ ∈ ts.take 7, t.component = t₀.component ∧ t.table = t₀.table := by
+  have hm : (t.component, t.table) ∈ ((mkW ts hc).tables.take 7).map
       fun t ↦ (t.component, t.table) :=
     List.mem_map_of_mem (f := fun t : Air.Flat.Table K ↦ (t.component, t.table)) ht
   rw [List.map_take, mkW_map, ← List.map_take, List.mem_map] at hm
@@ -402,7 +405,7 @@ theorem mem_mkW_take {ts : List (Air.Flat.Table K)} {hc} {t : Air.Flat.Table K}
   exact ⟨t₀, ht₀, (congrArg Prod.fst he).symm, (congrArg Prod.snd he).symm⟩
 
 /-- The rows of the witness's table `j` are those of `ts[j]`. -/
-theorem mkW_tableAt (ts : List (Air.Flat.Table K)) (hc) (j : Fin 8) (hj : (j : ℕ) < ts.length) :
+theorem mkW_tableAt (ts : List (Air.Flat.Table K)) (hc) (j : Fin 9) (hj : (j : ℕ) < ts.length) :
     (tableAt (mkW ts hc) j).table = ts[(j : ℕ)].table := by
   have hj' : (j : ℕ) < ((mkW ts hc).tables.map fun t ↦ (t.component, t.table)).length := by
     rw [List.length_map, ← (mkW ts hc).same_length]; exact j.isLt
@@ -414,17 +417,17 @@ theorem mkW_tableAt (ts : List (Air.Flat.Table K)) (hc) (j : Fin 8) (hj : (j : �
 definitional comparison of a stuck projection against a `List.ofFn` unrolls the `2^16` rows. -/
 theorem walk_table5 (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
     (tableAt (walkW L c rA cnt) 5).table = [kRow L].map rawRow :=
-  (mkW_tableAt [xorT, mulT rA, setT c, derefT, jumpT, kT L, memT L cnt, bcT] rfl 5 (by simp)).trans
+  (mkW_tableAt [xorT, mulT rA, setT c, derefT, jumpT, kT L, blT, memT L cnt, bcT] rfl 5 (by simp)).trans
     (by simp only [Fin.isValue, Fin.coe_ofNat_eq_mod, Nat.reduceMod, List.getElem_cons_succ,
       List.getElem_cons_zero, kT, opT, ownTable])
-theorem walk_table6 (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
+theorem walk_table7 (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
     memBlockRows (walkW L c rA cnt) = List.ofFn (memRowArr L cnt) :=
-  (mkW_tableAt [xorT, mulT rA, setT c, derefT, jumpT, kT L, memT L cnt, bcT] rfl 6 (by simp)).trans
+  (mkW_tableAt [xorT, mulT rA, setT c, derefT, jumpT, kT L, blT, memT L cnt, bcT] rfl 7 (by simp)).trans
     (by simp only [Fin.isValue, Fin.coe_ofNat_eq_mod, Nat.reduceMod, List.getElem_cons_succ,
       List.getElem_cons_zero, memT, ownTable])
-theorem walk_table7 (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
+theorem walk_table8 (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
     bytecodeBlockRows (walkW L c rA cnt) = bcRows :=
-  (mkW_tableAt [xorT, mulT rA, setT c, derefT, jumpT, kT L, memT L cnt, bcT] rfl 7 (by simp)).trans
+  (mkW_tableAt [xorT, mulT rA, setT c, derefT, jumpT, kT L, blT, memT L cnt, bcT] rfl 8 (by simp)).trans
     (by simp only [Fin.isValue, Fin.coe_ofNat_eq_mod, Nat.reduceMod, List.getElem_cons_succ,
       List.getElem_cons_zero, bcT, ownTable])
 
@@ -436,7 +439,7 @@ cells, the limbs. -/
 /-- The `"mem"` table of the witness's data is the image's. -/
 theorem walk_memRows (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
     memRows (walkW L c rA cnt).data = imageRows (walkImage L) := by
-  rw [memRows_data, walk_table6, List.map_ofFn, imageRows, List.toArray_ofFn]
+  rw [memRows_data, walk_table7, List.map_ofFn, imageRows, List.toArray_ofFn]
   congr 1
   funext i
   exact rowPrefix_two_rawRow (walkW L c rA cnt) _
@@ -546,6 +549,9 @@ sends, never the data. -/
 def sendsOver (t : Air.Flat.Table K) (d : ProverData K) : List (String × Array K) :=
   t.table.flatMap fun row ↦ rowSends t.component (Environment.fromArray row d)
 
+/-- The `BLAKE3` table (research build), with no row, sends nothing. -/
+theorem blT_sends (d : ProverData K) : sendsOver blT d = [] := rfl
+
 /-- The `KECCAK` table's sends, over any data, are its circuit's on the row. -/
 theorem kT_sendsOver (L : Vector K 25) (d : ProverData K) :
     sendsOver (kT L) d =
@@ -600,7 +606,7 @@ the ensemble's has the type of `rfl`. -/
 theorem messagesOn_walkW (L : Vector K 25) (c rA : K) (cnt : ℕ → K) (ch : RawChannel K) :
     messagesOn (walkW L c rA cnt) ch =
       ((([(StatePush.name, #[1, 1]), (StatePull.name, #[walkProg.pcFinal, 1])] ++
-        [xorT, mulT rA, setT c, derefT, jumpT, kT L, memT L cnt, bcT].flatMap fun t ↦
+        [xorT, mulT rA, setT c, derefT, jumpT, kT L, blT, memT L cnt, bcT].flatMap fun t ↦
           sendsOver t (walkW L c rA cnt).data).filter (·.1 = ch.name)).map (·.2)) :=
   messagesOn_mkW _ _ ch
 
@@ -735,7 +741,7 @@ theorem walk_constraints (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
     (walkW L c rA cnt).Constraints := by
   refine mkW_constraints _ _ fun t ht ↦ ?_
   simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
-  rcases ht with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases ht with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact fun _ _ _ ↦ xor_constraints _
   · exact fun _ _ _ ↦ mul_constraints _
   · exact fun _ _ _ ↦ set_constraints _
@@ -746,6 +752,8 @@ theorem walk_constraints (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
     rcases hr with rfl | rfl | rfl | rfl <;>
       exact jumpRaw_constraints _ 1 1 (by decide +kernel) (by decide +kernel) _
   · exact fun _ _ _ ↦ keccak_constraints _
+  · intro r hr
+    simp only [blT, opT, ownTable, List.not_mem_nil] at hr
   · exact fun _ _ _ ↦ mem_constraints _ _
   · exact fun _ _ _ ↦ bytecode_constraints _ _
 
@@ -755,7 +763,7 @@ theorem walk_state_balanced :
     BalancedPair (walkW kLout 1 g memCnt) StatePull.toRaw StatePush.toRaw := by
   unfold BalancedPair
   simp only [messagesOn_walkW, List.flatMap_cons, List.flatMap_nil, List.append_nil,
-    List.filter_append, List.map_append,
+    List.filter_append, List.map_append, blT_sends, List.filter_nil,
     memT_filter _ _ _ StatePush.toRaw.name (by decide) (by decide),
     memT_filter _ _ _ StatePull.toRaw.name (by decide) (by decide),
     bcT_filter _ StatePush.toRaw.name (by decide) (by decide),
@@ -769,7 +777,7 @@ theorem walk_bytecode_balanced :
     BalancedPair (walkW kLout 1 g memCnt) BytecodePull.toRaw BytecodePush.toRaw := by
   unfold BalancedPair
   simp only [messagesOn_walkW, List.flatMap_cons, List.flatMap_nil, List.append_nil,
-    List.filter_append, List.map_append,
+    List.filter_append, List.map_append, blT_sends, List.filter_nil, List.map_nil,
     memT_filter _ _ _ BytecodePush.toRaw.name (by decide) (by decide),
     memT_filter _ _ _ BytecodePull.toRaw.name (by decide) (by decide)]
   keccak_sends_closed
@@ -798,7 +806,7 @@ theorem mem_balanced_iff (L : Vector K 25) (c rA : K) (cnt : ℕ → K)
         List.ofFn fun i : Fin touched ↦ finMsg L cnt (Fin.castAdd untouched i)) := by
   unfold BalancedPair
   simp only [messagesOn_walkW, List.flatMap_cons, List.flatMap_nil, List.append_nil,
-    List.filter_append, List.map_append,
+    List.filter_append, List.map_append, blT_sends,
     bcT_filter _ MemPush.toRaw.name (by decide) (by decide),
     bcT_filter _ MemPull.toRaw.name (by decide) (by decide), memT_pushes, memT_pulls,
     seeds_split, fins_split L cnt h, ← List.append_assoc]
@@ -810,9 +818,9 @@ theorem walk_mem_balanced : BalancedPair (walkW kLout 1 g memCnt) MemPull.toRaw 
   keccak_sends_closed
   decide +kernel
 
-/-- The count product over the first six tables, read off their rows' sends. -/
+/-- The count product over the first seven tables, read off their rows' sends. -/
 theorem mkW_countsNonzero (ts : List (Air.Flat.Table K)) (hc)
-    (h : ∀ t ∈ ts.take 6, ∀ p ∈ sendsOver t (mkW ts hc).data,
+    (h : ∀ t ∈ ts.take 7, ∀ p ∈ sendsOver t (mkW ts hc).data,
       (p.1 = MemPull.name ∨ p.1 = BytecodePull.name) → ∀ h : 1 < p.2.size, p.2[1] ≠ 0) :
     CountsNonzero (mkW ts hc) := by
   intro t ht i hi hname hsz
@@ -831,7 +839,7 @@ theorem mkW_countsNonzero (ts : List (Air.Flat.Table K)) (hc)
 /-- Every read count is nonzero. -/
 theorem walk_countsNonzero : CountsNonzero (walkW kLout 1 g memCnt) :=
   mkW_countsNonzero _ _ (by
-    simp only [List.take_succ_cons, List.take_zero, List.forall_mem_cons, List.not_mem_nil,
+    simp only [List.take_succ_cons, List.take_zero, List.forall_mem_cons, List.not_mem_nil, blT_sends,
       IsEmpty.forall_iff, implies_true, and_true]
     keccak_sends_closed
     decide +kernel)
@@ -846,17 +854,18 @@ theorem mkW_caps (ts : List (Air.Flat.Table K)) (hc)
     rw [htab]
     exact h t₀ ht₀
 
-/-- The caps: `κ = 16`, heights `1, 1, 2, 1, 4, 1, 2^16, 2^5`; for every count and lane. -/
+/-- The caps: `κ = 16`, heights `1, 1, 2, 1, 4, 1, 0, 2^16, 2^5`; for every count and lane. -/
 theorem walk_caps (L : Vector K 25) (c rA : K) (cnt : ℕ → K) : Caps (walkW L c rA cnt) := by
   refine mkW_caps _ _ fun t ht ↦ ?_
   simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
-  rcases ht with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases ht with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
   · exact (show xorT.table.length = 1 from rfl).trans_le (by decide)
   · exact (show (mulT rA).table.length = 1 from rfl).trans_le (by decide)
   · exact (show (setT c).table.length = 2 from rfl).trans_le (by decide)
   · exact (show derefT.table.length = 1 from rfl).trans_le (by decide)
   · exact (show jumpT.table.length = 4 from rfl).trans_le (by decide)
   · exact (show (kT L).table.length = 1 from rfl).trans_le (by decide)
+  · exact (show blT.table.length = 0 from rfl).trans_le (by decide)
   · rw [memT_table, List.length_ofFn]; decide
   · rw [show bcT.table = bcRows by dsimp only [bcT, ownTable], bcRows, List.length_ofFn]; decide
 
@@ -876,7 +885,7 @@ theorem walk_indexColumns (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
 example (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
     IndexColumnsAreRowIndices (walkW L c rA cnt) := by
   intro i hi
-  simp only [walk_table6]
+  simp only [walk_table7]
   rw [List.getElem_ofFn, memRowArr, rawRow, memRowAt_toElements]
   rfl
 
@@ -913,6 +922,20 @@ theorem walk_keccakValid (c rA : K) (cnt : ℕ → K) : KeccakRowsValid (walkW k
   rw [rawRow, keccakRowAt_toElements]
   exact kRow_relation
 
+/-- The `BLAKE3` table (research build) has no row. -/
+theorem walk_table6 (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
+    (tableAt (walkW L c rA cnt) 6).table = [] :=
+  (mkW_tableAt [xorT, mulT rA, setT c, derefT, jumpT, kT L, blT, memT L cnt, bcT] rfl 6 (by simp)).trans
+    (by simp only [Fin.isValue, Fin.coe_ofNat_eq_mod, Nat.reduceMod, List.getElem_cons_succ,
+      List.getElem_cons_zero, blT, opT, ownTable])
+
+/-- The `BLAKE3` table is valid: it has no row. -/
+theorem walk_blake3Valid (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
+    Blake3RowsValid (walkW L c rA cnt) := by
+  intro r hr
+  rw [blake3Rows, walk_table6] at hr
+  exact absurd hr List.not_mem_nil
+
 /-- The two public words sit at `g^0` and `g^1` of the image the data names, whatever the output
 lanes. -/
 theorem walk_word0 (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
@@ -935,6 +958,7 @@ theorem walk_satisfiedBy : SatisfiedBy walkProg mulInput (walkW kLout 1 g memCnt
   counts_nonzero := walk_countsNonzero
   caps := walk_caps kLout 1 g memCnt
   keccak_valid := walk_keccakValid 1 g memCnt
+  blake3_valid := walk_blake3Valid kLout 1 g memCnt
   word0_eq := walk_word0 kLout 1 g memCnt
   word1_eq := walk_word1 kLout 1 g memCnt
 
@@ -948,18 +972,18 @@ example : IndexColumnsAreRowIndices (walkW kLout 1 g memCnt) ∧
 
 theorem walk_table2 (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
     (tableAt (walkW L c rA cnt) 2).table = [setRow0 c, setRow1].map rawRow :=
-  (mkW_tableAt [xorT, mulT rA, setT c, derefT, jumpT, kT L, memT L cnt, bcT] rfl 2 (by simp)).trans
+  (mkW_tableAt [xorT, mulT rA, setT c, derefT, jumpT, kT L, blT, memT L cnt, bcT] rfl 2 (by simp)).trans
     (by simp only [Fin.isValue, Fin.coe_ofNat_eq_mod, Nat.reduceMod, List.getElem_cons_succ,
       List.getElem_cons_zero, setT, opT, ownTable])
 theorem walk_table1 (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
     (tableAt (walkW L c rA cnt) 1).table = [mulRow rA].map rawRow :=
-  (mkW_tableAt [xorT, mulT rA, setT c, derefT, jumpT, kT L, memT L cnt, bcT] rfl 1 (by simp)).trans
+  (mkW_tableAt [xorT, mulT rA, setT c, derefT, jumpT, kT L, blT, memT L cnt, bcT] rfl 1 (by simp)).trans
     (by simp only [Fin.isValue, Fin.coe_ofNat_eq_mod, Nat.reduceMod, List.getElem_cons_succ,
       List.getElem_cons_zero, mulT, opT, ownTable])
 theorem walk_table4 (L : Vector K 25) (c rA : K) (cnt : ℕ → K) :
     (tableAt (walkW L c rA cnt) 4).table =
       [jumpRow3, jumpRow5, jumpRow7, jumpRow9].map (jumpRaw · 1 1) :=
-  (mkW_tableAt [xorT, mulT rA, setT c, derefT, jumpT, kT L, memT L cnt, bcT] rfl 4 (by simp)).trans
+  (mkW_tableAt [xorT, mulT rA, setT c, derefT, jumpT, kT L, blT, memT L cnt, bcT] rfl 4 (by simp)).trans
     (by simp only [Fin.isValue, Fin.coe_ofNat_eq_mod, Nat.reduceMod, List.getElem_cons_succ,
       List.getElem_cons_zero, jumpT, opT, ownTable])
 

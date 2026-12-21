@@ -60,7 +60,7 @@ def vsSPpush : List Atom :=
 def vsSPfpw : List Atom :=
   (List.range 16).map fun i ↦ .load (.n (if i = 0 then 312 else 322 + 13 * i)) (.n (val% «verify_sub» "fp_w")) i
 def vsSPmaps : List Atom :=
-  .load (.n (val% «verify_sub» "s63.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")) (.n (val% «verify_sub» "cursor@4")) 0 :: (List.range 16).map fun i ↦ .load (.n (vsCh i)) (.n (val% «verify_sub» "map_challenges")) i
+  .load (.n (val% «verify_sub» "s72.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")) (.n (val% «verify_sub» "cursor@4")) 0 :: (List.range 16).map fun i ↦ .load (.n (vsCh i)) (.n (val% «verify_sub» "map_challenges")) i
 def vsSPctab : List Atom :=
   (List.range 8).flatMap fun b ↦ (List.range 8).map fun p ↦
     .load (.n (vsCtabD b p)) (.n (val% «verify_sub» "c_table")) (8 * p + b)

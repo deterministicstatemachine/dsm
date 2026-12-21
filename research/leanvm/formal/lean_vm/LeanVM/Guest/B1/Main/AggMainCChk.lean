@@ -31,7 +31,7 @@ def aggStores : List Atom :=
 /-- `aggregate_claims`' loads: the last absorbing row, the nonce, the last record's claim, the
 sumcheck's point (for `bc_point1`), the last weight, the sumcheck's point (for `defer_stmt`). -/
 def aggLoads : List Atom :=
-  (List.range 13).map (fun k => .load (.n ((val% «aggregate_claims» "sp[0]") + k)) (.n (val% «aggregate_claims» "absorbed")) k) ++ [.load (.n (val% «aggregate_claims» "s16.e.s1#0")) (.n (val% «aggregate_claims» "bc_msgs")) 0] ++
+  (List.range 13).map (fun k => .load (.n ((val% «aggregate_claims» "fs_load.sp[0]") + k)) (.n (val% «aggregate_claims» "absorbed")) k) ++ [.load (.n (val% «aggregate_claims» "s16.e.s1#0")) (.n (val% «aggregate_claims» "bc_msgs")) 0] ++
     [.load (.n (val% «aggregate_claims» "bc_running@1")) (.n (val% «aggregate_claims» "bc_end")) 1] ++
     (List.range 23).map (fun k => .load (.n (115 + 3 * k)) (.n (val% «aggregate_claims» "bc_point")) k) ++
     [.load (.n (val% «aggregate_claims» "s32#1")) (.n (val% «aggregate_claims» "s32#0")) 0] ++ (List.range 23).map (fun k => .load (.n ((val% «aggregate_claims» "s33.u0.s0#0") + k)) (.n (val% «aggregate_claims» "bc_point")) k)
@@ -50,12 +50,12 @@ def aggPacks : List (V × ℕ) := [(.n (val% «aggregate_claims» "n_children_g"
 def aggCalls : List Stmt :=
   [.callIf (.n (val% «aggregate_claims» "s12#1")) name% «aggregate_claims_loop0» [.n (val% «aggregate_claims» "s12#2"), .n (val% «aggregate_claims» "n_children_g"), .n (val% «aggregate_claims» "absorb"), .n (val% «aggregate_claims» "child_fresh"), .n (val% «aggregate_claims» "fresh_row"), .n (val% «aggregate_claims» "child_carried"), .n (val% «aggregate_claims» "carried_row"),
       .n (val% «aggregate_claims» "child_pi")],
-    .call "grind_check__L2" [.n (val% «aggregate_claims» "fs_perm.nxt[1]"), .n (val% «aggregate_claims» "tabs")] [],
-    .callIf (.n (val% «aggregate_claims» "s22#1")) name% «aggregate_claims_loop1» [.n (val% «aggregate_claims» "s22#2"), .n (val% «aggregate_claims» "n_children_g"), .n (val% «aggregate_claims» "bc_chain"), .n (val% «aggregate_claims» "fresh_row"), .n (val% «aggregate_claims» "carried_row"), .n (val% «aggregate_claims» "lam_sq"), .n (val% «aggregate_claims» "fs_perm.nxt[0]")],
-    .call "batch_sumcheck__L23" [.n (val% «aggregate_claims» "fs_perm.nxt[8]"), .n (val% «aggregate_claims» "fs_perm.nxt[9]"), .n (val% «aggregate_claims» "fs_perm.nxt[10]"), .n (val% «aggregate_claims» "fs_perm.nxt[11]"), .n (val% «aggregate_claims» "fs_perm.nxt[12]"), .n (val% «aggregate_claims» "fs0~7"), .n (val% «aggregate_claims» "bc_running@1"), .n (val% «aggregate_claims» "bc_point"), .n (val% «aggregate_claims» "tabs")]
-      [.n (val% «aggregate_claims» "fs0"), .n (val% «aggregate_claims» "fs1"), .n (val% «aggregate_claims» "fs2"), .n (val% «aggregate_claims» "fs3"), .n (val% «aggregate_claims» "fs4"), .n (val% «aggregate_claims» "bc_running@2")],
+    .call "grind_check__L2" [.n (val% «aggregate_claims» "nxt[1]@2"), .n (val% «aggregate_claims» "tabs")] [],
+    .callIf (.n (val% «aggregate_claims» "s22#1")) name% «aggregate_claims_loop1» [.n (val% «aggregate_claims» "s22#2"), .n (val% «aggregate_claims» "n_children_g"), .n (val% «aggregate_claims» "bc_chain"), .n (val% «aggregate_claims» "fresh_row"), .n (val% «aggregate_claims» "carried_row"), .n (val% «aggregate_claims» "lam_sq"), .n (val% «aggregate_claims» "nxt[0]@2")],
+    .call "batch_sumcheck__L23" [.n (val% «aggregate_claims» "nxt[8]@2"), .n (val% «aggregate_claims» "nxt[9]@2"), .n (val% «aggregate_claims» "nxt[10]@2"), .n (val% «aggregate_claims» "nxt[11]@2"), .n (val% «aggregate_claims» "nxt[12]@2"), .n (val% «aggregate_claims» "fs0@1~7"), .n (val% «aggregate_claims» "bc_running@1"), .n (val% «aggregate_claims» "bc_point"), .n (val% «aggregate_claims» "tabs")]
+      [.n (val% «aggregate_claims» "fs0@1"), .n (val% «aggregate_claims» "fs1@1"), .n (val% «aggregate_claims» "fs2@1"), .n (val% «aggregate_claims» "fs3@1"), .n (val% «aggregate_claims» "fs4@1"), .n (val% «aggregate_claims» "bc_running@2")],
     .callIf (.n (val% «aggregate_claims» "s31#1")) name% «aggregate_claims_loop2» [.n (val% «aggregate_claims» "s31#2"), .n (val% «aggregate_claims» "n_children_g"), .n (val% «aggregate_claims» "fresh_row"), .n (val% «aggregate_claims» "carried_row"), .n (val% «aggregate_claims» "bc_point1"), .n (val% «aggregate_claims» "bc_chain"),
-        .n (val% «aggregate_claims» "bc_wsum"), .n (val% «aggregate_claims» "fs_perm.nxt[0]")]]
+        .n (val% «aggregate_claims» "bc_wsum"), .n (val% «aggregate_claims» "nxt[0]@2")]]
 
 /-- `aggregate_claims`' atoms but its stores. -/
 noncomputable def aggA : List Atom := (atomsIn aggP).filter fun a => decide (a ∉ aggStores)
@@ -79,8 +79,8 @@ noncomputable def aggCOk : Bool :=
   aggP.all (fun s => match s with | .atom _ => true | _ => aggCalls.any (stmtEqb s)) &&
   aggCalls.all (fun c => aggP.any (stmtEqb · c)) &&
   monoIs P (.n (val% «aggregate_claims» "absorbed")) (.n (val% «aggregate_claims» "absorb")) (.n (val% «aggregate_claims» "n_children_g")) 13 && monoIs P (.n (val% «aggregate_claims» "bc_end")) (.n (val% «aggregate_claims» "bc_chain")) (.n (val% «aggregate_claims» "n_children_g")) 2 &&
-  isMul P (.n (val% «aggregate_claims» "s32#0")) (.n (val% «aggregate_claims» "bc_wsum")) (.n (val% «aggregate_claims» "n_children_g")) && isMul P (.n (val% «aggregate_claims» "s32#2")) (.n (val% «aggregate_claims» "bytecode_star")) (.n (val% «aggregate_claims» "s32#1")) && genMulOk P (.n (val% «aggregate_claims» "fs0~7")) (.n (val% «aggregate_claims» "bc_msgs")) &&
-  isMul P (.n (val% «aggregate_claims» "lam_sq")) (.n (val% «aggregate_claims» "fs_perm.nxt[0]")) (.n (val% «aggregate_claims» "fs_perm.nxt[0]")) &&
+  isMul P (.n (val% «aggregate_claims» "s32#0")) (.n (val% «aggregate_claims» "bc_wsum")) (.n (val% «aggregate_claims» "n_children_g")) && isMul P (.n (val% «aggregate_claims» "s32#2")) (.n (val% «aggregate_claims» "bytecode_star")) (.n (val% «aggregate_claims» "s32#1")) && genMulOk P (.n (val% «aggregate_claims» "fs0@1~7")) (.n (val% «aggregate_claims» "bc_msgs")) &&
+  isMul P (.n (val% «aggregate_claims» "lam_sq")) (.n (val% «aggregate_claims» "nxt[0]@2")) (.n (val% «aggregate_claims» "nxt[0]@2")) &&
   (List.range 23).all (fun k => P.any (isAddAt (.n (116 + 3 * k)) (.n (114 + 3 * k)) (.n (115 + 3 * k))))
 
 set_option maxRecDepth 100000 in

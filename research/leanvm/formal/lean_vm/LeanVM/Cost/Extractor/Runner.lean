@@ -26,16 +26,16 @@ public section
 
 cost_enc LeanVM.Extraction.Fast.LayoutLite
 
-/-- A column's stack index, the default placement's `0` where none is placed. -/
+/-- A column's stack index, its first piece's (the default placement's `0` where it has none). -/
 def placementIndexLite (layout : LayoutLite) (column : ℕ) : ℕ :=
-  match layout.placements.getD column none with
-  | some p => p.index
-  | none => 0
+  match layout.pieces.getD column [] with
+  | p :: _ => p.placement.index
+  | [] => 0
 
 theorem placement_index_eq (layout : LayoutLite) (column : ℕ) :
     (layout.placement column).index = placementIndexLite layout column := by
   unfold LayoutLite.placement placementIndexLite
-  cases layout.placements.getD column none <;> rfl
+  cases layout.pieces.getD column [] <;> rfl
 
 cost_rewrite placement_index_eq
 

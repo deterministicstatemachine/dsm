@@ -133,6 +133,7 @@ async fn publish_and_register(
     device: &TestDevice,
     position: u64,
     parent_root: &[u8; 32],
+    parent_claim: &[u8; 32],
     parts: &DsmAdmissionParts,
 ) {
     use crate::sdk::economic_registers::{
@@ -165,6 +166,7 @@ async fn publish_and_register(
         dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
         &crate::sdk::signing_authority::current_public_key().expect("the AK"),
         crate::sdk::signing_authority::current_att_a().expect("the AttA"),
+        *parent_claim,
     )
     .expect("a claim body");
     let claim = dsm::economic::claim_envelope::sign_economic_root_claim(
@@ -250,7 +252,14 @@ async fn counterfeit_credit(
         artifacts,
     )
     .expect("the producer's builders build what they are given");
-    publish_and_register(payer, 1, &validated.economic_root(), &parts).await;
+    publish_and_register(
+        payer,
+        1,
+        &validated.economic_root(),
+        &validated.claim_entry(),
+        &parts,
+    )
+    .await;
 }
 
 /// A source, a counterfeiting payer and a receiver new to both, all on one
@@ -383,7 +392,14 @@ async fn next_step(
         debit_mutation_index: None,
     };
     let position = pre_state.economic_position;
-    publish_and_register(payer, position, &validated.economic_root(), &parts).await;
+    publish_and_register(
+        payer,
+        position,
+        &validated.economic_root(),
+        &validated.claim_entry(),
+        &parts,
+    )
+    .await;
     Registered {
         position,
         debit_mutation_index,

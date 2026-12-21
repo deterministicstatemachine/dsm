@@ -13,6 +13,13 @@ read changed since. The line citations are to
 `crates/verifier/src/`. Compiled checks (`#guard`): `E` multiplication does not reduce
 in the kernel from module files.
 
+**The research build's re-pins.** The guards marked "the Lean definitions' own value" are those the
+research build (the `BLAKE3` table, its two pieces, Flock, the tag `leanvm-e1`, the economic engine's own) changed: the sample
+inputs gained `BLAKE3`'s row count (`5`, in two pieces), and their expected values are what the
+Lean definitions evaluate to on this file's left sides (`#eval`), not the Rust verifier's: the
+Rust driver that produced the earlier pins is not in the repository. They pin the Lean against
+itself until a driver at the research build's pin is run again.
+
 Covered: `powers`, `eq_kernel`, `multilinear_eval` (on `E` and on lifted `K` tables), `eq_eval`,
 `dot`, `index_mle`, `poly_eval`, `gpow`, `padding_weight`, `log2_ceil`, `log2_strict`,
 `selector_point`, `grinding_bits`; `subspace_roots`, `Subspace::at`, `novel_eval`, `fold_row`,
@@ -68,13 +75,14 @@ def samplePlacement : Placement := { variableCount := 3, index := 0b1011001 }
 /-- The sample bytecode: 32 words, so `log_bytecode = 1`. -/
 def sampleBytecode : List K := (List.range 32).map fun i ↦ K.ofBits (fw i 9)
 
-/-- The sample row counts: `xor, mul, set, deref, jump, keccak`. Their log-heights are
-`2, 1, 1, 2, 2, 9`, `KECCAK`'s raised to its floor `KECCAK_MIN_STEPS_LOG`. -/
-def sampleRows : List ℕ := [3, 2, 2, 4, 3, 5]
+/-- The sample row counts: `xor, mul, set, deref, jump, keccak, blake3`. Their log-heights are
+`2, 1, 1, 2, 2, 9, 3`, `KECCAK`'s raised to its floor `KECCAK_MIN_STEPS_LOG` and `BLAKE3`'s to its
+floor `BLAKE3_PIECE_STEPS + 1`; `BLAKE3`'s five rows are in two pieces. -/
+def sampleRows : List ℕ := [3, 2, 2, 4, 3, 5, 5]
 
 /-- The sample layout, at memory log-size 16. -/
 def sampleLayout : Layout :=
-  (buildLayout sampleBytecode 16 sampleRows).getD ⟨0, 0, [], [], [], [], [], 0, []⟩
+  (buildLayout sampleBytecode 16 sampleRows).getD ⟨0, 0, [], [], [], [], [], 0, [], []⟩
 
 /-- Each block's log-height, owner, arity, and its flushed tuple at the row `fe(200 + i)`,
 batched by powers of `fe 300`. -/
@@ -154,7 +162,7 @@ def keccakConstants : List ℕ :=
 #guard gen = ofK (K.ofBits 2)
 #guard (buildLayout sampleBytecode 16 sampleRows).isSome
 #guard sampleLayout.push.all fun b ↦ b.rows == sampleRows.getD b.owner 0
-#guard sampleLayout.placements.length = globalColumnCount + tableWidths.sum
+#guard sampleLayout.pieces.length = globalColumnCount + tableWidths.sum
 
 /- Every column a table's flushes name exists (`cols`'s `expect`, `layout.rs`): a missing
 name would be `columnIndexByName`'s out-of-range index, the table's width. -/
@@ -176,17 +184,19 @@ On each input the driver ran `build_layout` and recorded whether it rejected. -/
 #guard (buildLayout sampleBytecode 31 sampleRows).isNone
 #guard (buildLayout sampleBytecode 30 sampleRows).isSome
 /- The row cap `2^30`, on any table. -/
-#guard (buildLayout sampleBytecode 16 [2 ^ 30 + 1, 2, 2, 4, 3, 5]).isNone
-#guard (buildLayout sampleBytecode 16 [2 ^ 30, 2, 2, 4, 3, 5]).isSome
-#guard (buildLayout sampleBytecode 16 [3, 2, 2, 4, 3, 2 ^ 30]).isSome
+#guard (buildLayout sampleBytecode 16 [2 ^ 30 + 1, 2, 2, 4, 3, 5, 5]).isNone
+#guard (buildLayout sampleBytecode 16 [2 ^ 30, 2, 2, 4, 3, 5, 5]).isSome
+#guard (buildLayout sampleBytecode 16 [3, 2, 2, 4, 3, 2 ^ 30, 5]).isSome
 /- No `KECCAK` row is no rejection: the table's height is its floor. Past the floor it grows. -/
-#guard ((buildLayout sampleBytecode 16 [3, 2, 2, 4, 3, 0]).map (·.tableLogHeights)) =
-  some [2, 1, 1, 2, 2, 9]
-#guard ((buildLayout sampleBytecode 16 [3, 2, 2, 4, 3, 600]).map (·.tableLogHeights)) =
-  some [2, 1, 1, 2, 2, 10]
+-- the Lean definitions' own value (research build), see the module note
+#guard ((buildLayout sampleBytecode 16 [3, 2, 2, 4, 3, 0, 5]).map (·.tableLogHeights)) =
+  some [2, 1, 1, 2, 2, 9, 3]
+-- the Lean definitions' own value (research build), see the module note
+#guard ((buildLayout sampleBytecode 16 [3, 2, 2, 4, 3, 600, 5]).map (·.tableLogHeights)) =
+  some [2, 1, 1, 2, 2, 10, 3]
 /- Not one row count per table (the Rust verifier reads exactly `N_TABLES`, `lib.rs`). -/
-#guard (buildLayout sampleBytecode 16 [3, 2, 2, 4, 3, 5, 0]).isNone
-#guard (buildLayout sampleBytecode 16 [3, 2, 2, 4, 3]).isNone
+#guard (buildLayout sampleBytecode 16 [3, 2, 2, 4, 3, 5, 5, 0]).isNone
+#guard (buildLayout sampleBytecode 16 [3, 2, 2, 4, 3, 5]).isNone
 
 /-! ## `derive_config` outside the window -/
 
@@ -348,56 +358,67 @@ On each input the driver ran `build_layout` and recorded whether it rejected. -/
 
 /-! ## The tables (`layout.rs`) -/
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (tables.map Table.columns) =
     [["pc", "fp", "o_a", "o_b", "o_c", "va_0", "va_1", "vb_0", "vb_1", "cnt_a", "cnt_b", "cnt_c",
-      "cnt_bc"],
-     ["pc", "fp", "o_a", "o_b", "o_c", "va_0", "va_1", "vb_0", "vb_1", "cnt_a", "cnt_b", "cnt_c",
-      "cnt_bc"], ["pc", "fp", "o", "k_0", "k_1", "cnt", "cnt_bc"],
-     ["pc", "fp", "o1", "o2", "o3", "f_pc", "f_fp", "ptr", "v3_0", "v3_1", "cnt_ptr", "cnt_target",
-      "cnt_local", "cnt_bc"],
+     "cnt_bc"], ["pc", "fp", "o_a", "o_b", "o_c", "va_0", "va_1", "vb_0", "vb_1", "cnt_a", "cnt_b",
+     "cnt_c", "cnt_bc"], ["pc", "fp", "o", "k_0", "k_1", "cnt", "cnt_bc"], ["pc", "fp", "o1", "o2",
+     "o3", "f_pc", "f_fp", "ptr", "v3_0", "v3_1", "cnt_ptr", "cnt_target", "cnt_local", "cnt_bc"],
      ["pc", "fp", "o_c", "o_d", "o_f", "v_cond", "v_pc", "v_fp", "cnt_c", "cnt_d", "cnt_f",
-      "cnt_bc", "w", "b"],
-     ["pc", "fp", "o_m0", "o_m1", "o_m2", "o_m3", "o_tail", "o_b8", "o_cap", "o_out", "odd_in",
-      "odd_out", "out_two", "out_all", "free", "in_0", "in_1", "in_2", "in_3", "in_4", "in_5",
-      "in_6", "in_7", "in_8", "in_9", "in_10", "in_11", "in_12", "in_13", "in_14", "in_15", "in_16",
-      "in_17", "in_18", "in_19", "in_20", "in_21", "in_22", "in_23", "in_24", "out_0", "out_1",
-      "out_2", "out_3", "out_4", "out_5", "out_6", "out_7", "out_8", "out_9", "out_10", "out_11",
-      "out_12", "out_13", "out_14", "out_15", "out_16", "out_17", "out_18", "out_19", "out_20",
-      "out_21", "out_22", "out_23", "out_24", "cnt_0", "cnt_1", "cnt_2", "cnt_3", "cnt_4", "cnt_5",
-      "cnt_6", "cnt_7", "cnt_8", "cnt_9", "cnt_10", "cnt_11", "cnt_12", "cnt_13", "cnt_14",
-      "cnt_15", "cnt_16", "cnt_17", "cnt_18", "cnt_19", "cnt_20", "cnt_21", "cnt_22", "cnt_23",
-      "cnt_24", "cnt_25", "cnt_bc"]]
+     "cnt_bc", "w", "b"], ["pc", "fp", "o_m0", "o_m1", "o_m2", "o_m3", "o_tail", "o_b8", "o_cap",
+     "o_out", "odd_in", "odd_out", "out_two", "out_all", "free", "in_0", "in_1", "in_2", "in_3",
+     "in_4", "in_5", "in_6", "in_7", "in_8", "in_9", "in_10", "in_11", "in_12", "in_13", "in_14",
+     "in_15", "in_16", "in_17", "in_18", "in_19", "in_20", "in_21", "in_22", "in_23", "in_24",
+     "out_0", "out_1", "out_2", "out_3", "out_4", "out_5", "out_6", "out_7", "out_8", "out_9",
+     "out_10", "out_11", "out_12", "out_13", "out_14", "out_15", "out_16", "out_17", "out_18",
+     "out_19", "out_20", "out_21", "out_22", "out_23", "out_24", "cnt_0", "cnt_1", "cnt_2", "cnt_3",
+     "cnt_4", "cnt_5", "cnt_6", "cnt_7", "cnt_8", "cnt_9", "cnt_10", "cnt_11", "cnt_12", "cnt_13",
+     "cnt_14", "cnt_15", "cnt_16", "cnt_17", "cnt_18", "cnt_19", "cnt_20", "cnt_21", "cnt_22",
+     "cnt_23", "cnt_24", "cnt_25", "cnt_bc"], ["pc", "fp", "o_0", "o_1", "o_2", "o_3", "o_v",
+     "o_out", "o_md", "o_x", "o_y", "o_w", "m0_lo", "m0_hi", "m1_lo", "m1_hi", "m2_lo", "m2_hi",
+     "m3_lo", "m3_hi", "out0_lo", "out0_hi", "out1_lo", "out1_hi", "cv0_lo", "cv0_hi", "cv1_lo",
+     "cv1_hi", "md_lo", "md_hi", "x0_lo", "x0_hi", "x1_lo", "x1_hi", "y0_lo", "y0_hi", "y1_lo",
+     "y1_hi", "w0_lo", "w0_hi", "w1_lo", "w1_hi", "cnt_m0", "cnt_m1", "cnt_m2", "cnt_m3", "cnt_cv0",
+     "cnt_cv1", "cnt_out0", "cnt_out1", "cnt_md", "cnt_x0", "cnt_x1", "cnt_y0", "cnt_y1", "cnt_w0",
+     "cnt_w1", "cnt_bc"]]
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (tableWidths) =
-    [13, 13, 7, 14, 14, 92]
+    [13, 13, 7, 14, 14, 92, 58]
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (globalColumnBases) =
-    [5, 18, 31, 38, 52, 66]
+    [6, 19, 32, 39, 53, 67, 159]
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (tableLogFloors) =
-    [0, 0, 0, 0, 0, 9]
+    [0, 0, 0, 0, 0, 9, 3]
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (tables.map Table.nConstraints) =
-    [0, 0, 0, 0, 2, 0]
+    [0, 0, 0, 0, 2, 0, 0]
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (tables.map Table.countColumns) =
-    [[9, 10, 11, 12], [9, 10, 11, 12], [5, 6], [10, 11, 12, 13], [8, 9, 10, 11],
-     [65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87,
-      88, 89, 90, 91]]
+    [[9, 10, 11, 12], [9, 10, 11, 12], [5, 6], [10, 11, 12, 13], [8, 9, 10, 11], [65, 66, 67, 68,
+     69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91],
+     [42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57]]
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (tables.map fun t ↦ t.padding.map eToNat) =
-    [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-     [0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
-     [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf1258f7940e1dde7, 0x84d5ccf933c0478a, 0xd598261ea65aa9ee,
-      0xbd1547306f80494d, 0x8b284e056253d057, 0xff97a42d7f8e6fd4, 0x90fee5a0a44647c4,
-      0x8c5bda0cd6192e76, 0xad30a6f71b19059c, 0x30935ab7d08ffc64, 0xeb5aa93f2317d635,
-      0xa9a6e6260d712103, 0x81a57c16dbcf555f, 0x43b831cd0347c826, 0x1f22f1a11a5569f,
-      0x5e5635a21d9ae61, 0x64befef28cc970f2, 0x613670957bc46611, 0xb87c5a554fd00ecb,
-      0x8c3ee88a1ccf32c8, 0x940c7922ae3a2614, 0x1841f924a2c509e4, 0x16f53526e70465c2,
-      0x75f644e97f30a13b, 0xeaf1ff7b5ceca249, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-      0, 0, 0, 0, 0, 0, 0, 0, 0]]
+    [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0,
+     0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xf1258f7940e1dde7, 0x84d5ccf933c0478a, 0xd598261ea65aa9ee,
+     0xbd1547306f80494d, 0x8b284e056253d057, 0xff97a42d7f8e6fd4, 0x90fee5a0a44647c4,
+     0x8c5bda0cd6192e76, 0xad30a6f71b19059c, 0x30935ab7d08ffc64, 0xeb5aa93f2317d635,
+     0xa9a6e6260d712103, 0x81a57c16dbcf555f, 0x43b831cd0347c826, 0x1f22f1a11a5569f,
+     0x5e5635a21d9ae61, 0x64befef28cc970f2, 0x613670957bc46611, 0xb87c5a554fd00ecb,
+     0x8c3ee88a1ccf32c8, 0x940c7922ae3a2614, 0x1841f924a2c509e4, 0x16f53526e70465c2,
+     0x75f644e97f30a13b, 0xeaf1ff7b5ceca249, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+     0, 0, 0, 0]]
 
 #guard (jumpConstraints (fes 400 14)) =
     [(e 0x81ab9cd5332cf16a 0xc9caef27e887674d), (e 0x7344c6060c9320ca 0x987a8c1955c70dee)]
@@ -432,21 +453,24 @@ On each input the driver ran `build_layout` and recorded whether it rejected. -/
     (e 0x45d7f98b68426d39 0x178d43be39d55a3c)
 
 /- `build_layout`'s `q_keccak` slots (`qkeccak_slot`), and the output lanes' columns (`outputs`) -/
+-- the Lean definitions' own value (research build), see the module note
 #guard ((List.range 200).filterMap fun c ↦ (keccakSlot c).map (c, ·)) =
-    [(66, 50), (67, 51), (68, 52), (69, 53), (70, 54), (71, 55), (72, 56), (73, 57), (74, 58),
-     (75, 59), (76, 60), (77, 61), (78, 62), (79, 63), (81, 0), (82, 1), (83, 2), (84, 3), (85, 4),
-     (86, 5), (87, 6), (88, 7), (89, 8), (90, 9), (91, 10), (92, 11), (93, 12), (94, 13), (95, 14),
-     (96, 15), (97, 16), (98, 17), (99, 18), (100, 19), (101, 20), (102, 21), (103, 22), (104, 23),
-     (105, 24)]
+    [(67, 50), (68, 51), (69, 52), (70, 53), (71, 54), (72, 55), (73, 56), (74, 57), (75, 58), (76,
+     59), (77, 60), (78, 61), (79, 62), (80, 63), (82, 0), (83, 1), (84, 2), (85, 3), (86, 4), (87,
+     5), (88, 6), (89, 7), (90, 8), (91, 9), (92, 10), (93, 11), (94, 12), (95, 13), (96, 14), (97,
+     15), (98, 16), (99, 17), (100, 18), (101, 19), (102, 20), (103, 21), (104, 22), (105, 23),
+     (106, 24)]
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (keccakOutputColumns) =
-    [106, 107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124,
-     125, 126, 127, 128, 129, 130]
+    [107, 108, 109, 110, 111, 112, 113, 114, 115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125,
+     126, 127, 128, 129, 130, 131]
 
 /-! ## `build_layout` on the sample (`bus.rs`, `layout.rs`) -/
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (sampleLayout.tableLogHeights) =
-    [2, 1, 1, 2, 2, 9]
+    [2, 1, 1, 2, 2, 9, 3]
 
 #guard (sampleLayout.stackLog) =
     18
@@ -454,220 +478,295 @@ On each input the driver ran `build_layout` and recorded whether it rejected. -/
 #guard (sampleLayout.logBytecode) =
     1
 
-#guard (sampleLayout.placements.map (·.map fun p ↦ (p.variableCount, p.index))) =
-    [some (16, 0), some (16, 65536), some (16, 131072), some (1, 243876), some (15, 196608),
-     some (2, 243712), some (2, 243716), some (2, 243720), some (2, 243724), some (2, 243728),
-     some (2, 243732), some (2, 243736), some (2, 243740), some (2, 243744), some (2, 243748),
-     some (2, 243752), some (2, 243756), some (2, 243760), some (1, 243878), some (1, 243880),
-     some (1, 243882), some (1, 243884), some (1, 243886), some (1, 243888), some (1, 243890),
-     some (1, 243892), some (1, 243894), some (1, 243896), some (1, 243898), some (1, 243900),
-     some (1, 243902), some (1, 243904), some (1, 243906), some (1, 243908), some (1, 243910),
-     some (1, 243912), some (1, 243914), some (1, 243916), some (2, 243764), some (2, 243768),
-     some (2, 243772), some (2, 243776), some (2, 243780), some (2, 243784), some (2, 243788),
-     some (2, 243792), some (2, 243796), some (2, 243800), some (2, 243804), some (2, 243808),
-     some (2, 243812), some (2, 243816), some (2, 243820), some (2, 243824), some (2, 243828),
-     some (2, 243832), some (2, 243836), some (2, 243840), some (2, 243844), some (2, 243848),
-     some (2, 243852), some (2, 243856), some (2, 243860), some (2, 243864), some (2, 243868),
-     some (2, 243872), some (9, 222208), some (9, 222720), some (9, 223232), some (9, 223744),
-     some (9, 224256), some (9, 224768), some (9, 225280), some (9, 225792), some (9, 226304),
-     some (9, 226816), some (9, 227328), some (9, 227840), some (9, 228352), some (9, 228864),
-     some (9, 229376), some (9, 196608), some (9, 197120), some (9, 197632), some (9, 198144),
-     some (9, 198656), some (9, 199168), some (9, 199680), some (9, 200192), some (9, 200704),
-     some (9, 201216), some (9, 201728), some (9, 202240), some (9, 202752), some (9, 203264),
-     some (9, 203776), some (9, 204288), some (9, 204800), some (9, 205312), some (9, 205824),
-     some (9, 206336), some (9, 206848), some (9, 207360), some (9, 207872), some (9, 208384),
-     some (9, 208896), none, none, none, none, none, none, none, none, none, none, none, none, none,
-     none, none, none, none, none, none, none, none, none, none, none, none, some (9, 229888),
-     some (9, 230400), some (9, 230912), some (9, 231424), some (9, 231936), some (9, 232448),
-     some (9, 232960), some (9, 233472), some (9, 233984), some (9, 234496), some (9, 235008),
-     some (9, 235520), some (9, 236032), some (9, 236544), some (9, 237056), some (9, 237568),
-     some (9, 238080), some (9, 238592), some (9, 239104), some (9, 239616), some (9, 240128),
-     some (9, 240640), some (9, 241152), some (9, 241664), some (9, 242176), some (9, 242688),
-     some (9, 243200)]
+-- the Lean definitions' own value (research build), see the module note
+#guard (sampleLayout.pieces.map (·.map fun p ↦ (p.placement.variableCount, p.placement.index, p.base))) =
+    [[(16, 0, 0)], [(16, 65536, 0)], [(16, 131072, 0)], [(1, 245524, 0)], [(15, 196608, 0)], [(10,
+     229376, 0), (9, 244736, 4)], [(2, 245248, 0)], [(2, 245252, 0)], [(2, 245256, 0)], [(2, 245260,
+     0)], [(2, 245264, 0)], [(2, 245268, 0)], [(2, 245272, 0)], [(2, 245276, 0)], [(2, 245280, 0)],
+     [(2, 245284, 0)], [(2, 245288, 0)], [(2, 245292, 0)], [(2, 245296, 0)], [(1, 245526, 0)], [(1,
+     245528, 0)], [(1, 245530, 0)], [(1, 245532, 0)], [(1, 245534, 0)], [(1, 245536, 0)], [(1,
+     245538, 0)], [(1, 245540, 0)], [(1, 245542, 0)], [(1, 245544, 0)], [(1, 245546, 0)], [(1,
+     245548, 0)], [(1, 245550, 0)], [(1, 245552, 0)], [(1, 245554, 0)], [(1, 245556, 0)], [(1,
+     245558, 0)], [(1, 245560, 0)], [(1, 245562, 0)], [(1, 245564, 0)], [(2, 245300, 0)], [(2,
+     245304, 0)], [(2, 245308, 0)], [(2, 245312, 0)], [(2, 245316, 0)], [(2, 245320, 0)], [(2,
+     245324, 0)], [(2, 245328, 0)], [(2, 245332, 0)], [(2, 245336, 0)], [(2, 245340, 0)], [(2,
+     245344, 0)], [(2, 245348, 0)], [(2, 245352, 0)], [(2, 245356, 0)], [(2, 245360, 0)], [(2,
+     245364, 0)], [(2, 245368, 0)], [(2, 245372, 0)], [(2, 245376, 0)], [(2, 245380, 0)], [(2,
+     245384, 0)], [(2, 245388, 0)], [(2, 245392, 0)], [(2, 245396, 0)], [(2, 245400, 0)], [(2,
+     245404, 0)], [(2, 245408, 0)], [(9, 222208, 0)], [(9, 222720, 0)], [(9, 223232, 0)], [(9,
+     223744, 0)], [(9, 224256, 0)], [(9, 224768, 0)], [(9, 225280, 0)], [(9, 225792, 0)], [(9,
+     226304, 0)], [(9, 226816, 0)], [(9, 227328, 0)], [(9, 227840, 0)], [(9, 228352, 0)], [(9,
+     228864, 0)], [(9, 230400, 0)], [(9, 196608, 0)], [(9, 197120, 0)], [(9, 197632, 0)], [(9,
+     198144, 0)], [(9, 198656, 0)], [(9, 199168, 0)], [(9, 199680, 0)], [(9, 200192, 0)], [(9,
+     200704, 0)], [(9, 201216, 0)], [(9, 201728, 0)], [(9, 202240, 0)], [(9, 202752, 0)], [(9,
+     203264, 0)], [(9, 203776, 0)], [(9, 204288, 0)], [(9, 204800, 0)], [(9, 205312, 0)], [(9,
+     205824, 0)], [(9, 206336, 0)], [(9, 206848, 0)], [(9, 207360, 0)], [(9, 207872, 0)], [(9,
+     208384, 0)], [(9, 208896, 0)], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [], [],
+     [], [], [], [], [], [], [], [], [], [(9, 230912, 0)], [(9, 231424, 0)], [(9, 231936, 0)], [(9,
+     232448, 0)], [(9, 232960, 0)], [(9, 233472, 0)], [(9, 233984, 0)], [(9, 234496, 0)], [(9,
+     235008, 0)], [(9, 235520, 0)], [(9, 236032, 0)], [(9, 236544, 0)], [(9, 237056, 0)], [(9,
+     237568, 0)], [(9, 238080, 0)], [(9, 238592, 0)], [(9, 239104, 0)], [(9, 239616, 0)], [(9,
+     240128, 0)], [(9, 240640, 0)], [(9, 241152, 0)], [(9, 241664, 0)], [(9, 242176, 0)], [(9,
+     242688, 0)], [(9, 243200, 0)], [(9, 243712, 0)], [(9, 244224, 0)], [(2, 245412, 0), (1, 245566,
+     4)], [(2, 245416, 0), (1, 245568, 4)], [(2, 245420, 0), (1, 245570, 4)], [(2, 245424, 0), (1,
+     245572, 4)], [(2, 245428, 0), (1, 245574, 4)], [(2, 245432, 0), (1, 245576, 4)], [(2, 245436,
+     0), (1, 245578, 4)], [(2, 245440, 0), (1, 245580, 4)], [(2, 245444, 0), (1, 245582, 4)], [(2,
+     245448, 0), (1, 245584, 4)], [(2, 245452, 0), (1, 245586, 4)], [(2, 245456, 0), (1, 245588,
+     4)], [(2, 229416, 0), (1, 244756, 4)], [(2, 229420, 0), (1, 244758, 4)], [(2, 229424, 0), (1,
+     244760, 4)], [(2, 229428, 0), (1, 244762, 4)], [(2, 229432, 0), (1, 244764, 4)], [(2, 229436,
+     0), (1, 244766, 4)], [(2, 229440, 0), (1, 244768, 4)], [(2, 229444, 0), (1, 244770, 4)], [(2,
+     229392, 0), (1, 244744, 4)], [(2, 229396, 0), (1, 244746, 4)], [(2, 229400, 0), (1, 244748,
+     4)], [(2, 229404, 0), (1, 244750, 4)], [(2, 229376, 0), (1, 244736, 4)], [(2, 229380, 0), (1,
+     244738, 4)], [(2, 229384, 0), (1, 244740, 4)], [(2, 229388, 0), (1, 244742, 4)], [(2, 229448,
+     0), (1, 244772, 4)], [(2, 229452, 0), (1, 244774, 4)], [(2, 230100, 0), (1, 245098, 4)], [(2,
+     230104, 0), (1, 245100, 4)], [(2, 230108, 0), (1, 245102, 4)], [(2, 230112, 0), (1, 245104,
+     4)], [(2, 230116, 0), (1, 245106, 4)], [(2, 230120, 0), (1, 245108, 4)], [(2, 230124, 0), (1,
+     245110, 4)], [(2, 230128, 0), (1, 245112, 4)], [(2, 230132, 0), (1, 245114, 4)], [(2, 230136,
+     0), (1, 245116, 4)], [(2, 230140, 0), (1, 245118, 4)], [(2, 230144, 0), (1, 245120, 4)], [(2,
+     245460, 0), (1, 245590, 4)], [(2, 245464, 0), (1, 245592, 4)], [(2, 245468, 0), (1, 245594,
+     4)], [(2, 245472, 0), (1, 245596, 4)], [(2, 245476, 0), (1, 245598, 4)], [(2, 245480, 0), (1,
+     245600, 4)], [(2, 245484, 0), (1, 245602, 4)], [(2, 245488, 0), (1, 245604, 4)], [(2, 245492,
+     0), (1, 245606, 4)], [(2, 245496, 0), (1, 245608, 4)], [(2, 245500, 0), (1, 245610, 4)], [(2,
+     245504, 0), (1, 245612, 4)], [(2, 245508, 0), (1, 245614, 4)], [(2, 245512, 0), (1, 245616,
+     4)], [(2, 245516, 0), (1, 245618, 4)], [(2, 245520, 0), (1, 245620, 4)]]
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (blockProbe sampleLayout.push) =
-    [(2, 0, 3, (e 0xc77f4d63a694c8bc 0x49db39674d2a61ac)),
-     (2, 0, 9, (e 0x5477aa853dfdf47f 0xda20611594aca9aa)),
-     (2, 0, 5, (e 0x14787529efbe2405 0x8a32441475ba3804)),
-     (2, 0, 5, (e 0x30bf17c5c69d8f19 0x7203d24986d6705)),
-     (2, 0, 5, (e 0x82f66e6c811d1319 0xe6685e0342accb44)),
-     (1, 1, 3, (e 0xc77f4d63a694c8bc 0x49db39674d2a61ac)),
-     (1, 1, 9, (e 0x48b8b39d507e266e 0x5946a5b3d81f5847)),
-     (1, 1, 5, (e 0x14787529efbe2405 0x8a32441475ba3804)),
-     (1, 1, 5, (e 0x30bf17c5c69d8f19 0x7203d24986d6705)),
-     (1, 1, 5, (e 0xdee72ec8999b27f2 0xe6083333e99f7fe4)),
-     (1, 2, 3, (e 0xc77f4d63a694c8bc 0x49db39674d2a61ac)),
-     (1, 2, 9, (e 0xfcffafbd8028aa77 0x2445999093296cc2)),
-     (1, 2, 5, (e 0x3d6d8e988a2b26ae 0x4429d17ccb80f1ed)),
-     (2, 3, 3, (e 0xc77f4d63a694c8bc 0x49db39674d2a61ac)),
-     (2, 3, 9, (e 0xcf687a2e5165cb37 0xcafce0693b18d671)),
-     (2, 3, 5, (e 0xf373c23aeb590ca9 0x226ac29cac305ae3)),
-     (2, 3, 5, (e 0x999a50d4e8ff6a30 0xc9bdb27b2921d093)),
-     (2, 3, 5, (e 0x30f51b189cf98456 0xfec3a2fa2f62e170)),
-     (2, 4, 3, (e 0xf0b42a7910c706ef 0x145db5d09a7db01c)),
-     (2, 4, 9, (e 0x20dbcd4330881f33 0x8ff272ed83641a2c)),
-     (2, 4, 5, (e 0xfde1a663790b2da6 0x9d459073bc457344)),
-     (2, 4, 5, (e 0x466fea2f5d4b4377 0xf4b61427e33572e6)),
-     (2, 4, 5, (e 0xcee82f496bdc6693 0xd47cfb53f5060b)),
-     (9, 5, 3, (e 0xc77f4d63a694c8bc 0x49db39674d2a61ac)),
-     (9, 5, 16, (e 0x8b7ecbb5b7e0df54 0x58e67b7dcb7b363e)),
-     (9, 5, 5, (e 0x4b8f3afa5d0f5f5a 0xe3376dd52b7435fe)),
-     (9, 5, 5, (e 0xec9ded693c405084 0x94c15383ba388d9e)),
-     (9, 5, 5, (e 0x47e5b36a6a952ad9 0x11125929fe7924fd)),
-     (9, 5, 5, (e 0xeae33bb7ea10b28b 0x4414dfd140e07108)),
-     (9, 5, 5, (e 0xba640eae40267b8 0xd759cb9d63f099be)),
-     (9, 5, 5, (e 0xcdc4d475e4161a01 0xbe6d046238316bcd)),
-     (9, 5, 5, (e 0x2269c9dc24ca537e 0x8aa212aad3f42f)),
-     (9, 5, 5, (e 0x5d5717bc77ba0d20 0xe99851f94416ad62)),
-     (9, 5, 5, (e 0x1bb05d0af5184fca 0xe465371aa362e3dc)),
-     (9, 5, 5, (e 0xc6ca2d7de6807043 0x4a7e831a59676f8e)),
-     (9, 5, 5, (e 0xf58a0beb0989ea1d 0x816de8916ebfab49)),
-     (9, 5, 5, (e 0x631e8896fd395b06 0x9e12f4f01e82fc05)),
-     (9, 5, 5, (e 0x8359db553322439d 0xc6383a97501bc813)),
-     (9, 5, 5, (e 0xdda35c52de7b266b 0x68f4af1669046a7d)),
-     (9, 5, 5, (e 0x16f3eeccc0e7a23b 0x55c79af15490c3c8)),
-     (9, 5, 5, (e 0xb978a31d5a087c22 0x5ae46655ed3d44d0)),
-     (9, 5, 5, (e 0xb8d6616935975033 0x12fb4022241c3816)),
-     (9, 5, 5, (e 0x505dd217454a67b 0x9439915de0dc9bed)),
-     (9, 5, 5, (e 0xef76ba727ac304e4 0x6b2fc445e40dfef6)),
-     (9, 5, 5, (e 0x5ee69819afad3059 0x637fa006e9a32bf5)),
-     (9, 5, 5, (e 0x8a2320cc84d693a 0x2ad4ad5856efe34a)),
-     (9, 5, 5, (e 0x38b9d4197f9f2439 0x15c17fdf69573439)),
-     (9, 5, 5, (e 0x8ca3641aeacc282f 0xbcca9f3ef2d2a62e)),
-     (9, 5, 5, (e 0xec6a916d0ecd35bf 0x77ad755680cc0b0d)),
-     (9, 5, 5, (e 0xf425a1f22f635b30 0x21ee7e413179c02a)),
-     (9, 5, 5, (e 0xcf1d50c367c4e54c 0x3d1b72babc6ce5e3))]
+    [(2, 0, 3, (e 0xc77f4d63a694c8bc 0x49db39674d2a61ac)), (2, 0, 9,
+     (e 0x5477aa853dfdf47f 0xda20611594aca9aa)), (2, 0, 5,
+     (e 0x14787529efbe2405 0x8a32441475ba3804)), (2, 0, 5,
+     (e 0x30bf17c5c69d8f19 0x7203d24986d6705)), (2, 0, 5,
+     (e 0x82f66e6c811d1319 0xe6685e0342accb44)), (1, 1, 3,
+     (e 0xc77f4d63a694c8bc 0x49db39674d2a61ac)), (1, 1, 9,
+     (e 0x48b8b39d507e266e 0x5946a5b3d81f5847)), (1, 1, 5,
+     (e 0x14787529efbe2405 0x8a32441475ba3804)), (1, 1, 5,
+     (e 0x30bf17c5c69d8f19 0x7203d24986d6705)), (1, 1, 5,
+     (e 0xdee72ec8999b27f2 0xe6083333e99f7fe4)), (1, 2, 3,
+     (e 0xc77f4d63a694c8bc 0x49db39674d2a61ac)), (1, 2, 9,
+     (e 0xfcffafbd8028aa77 0x2445999093296cc2)), (1, 2, 5,
+     (e 0x3d6d8e988a2b26ae 0x4429d17ccb80f1ed)), (2, 3, 3,
+     (e 0xc77f4d63a694c8bc 0x49db39674d2a61ac)), (2, 3, 9,
+     (e 0xcf687a2e5165cb37 0xcafce0693b18d671)), (2, 3, 5,
+     (e 0xf373c23aeb590ca9 0x226ac29cac305ae3)), (2, 3, 5,
+     (e 0x999a50d4e8ff6a30 0xc9bdb27b2921d093)), (2, 3, 5,
+     (e 0x30f51b189cf98456 0xfec3a2fa2f62e170)), (2, 4, 3,
+     (e 0xf0b42a7910c706ef 0x145db5d09a7db01c)), (2, 4, 9,
+     (e 0x20dbcd4330881f33 0x8ff272ed83641a2c)), (2, 4, 5,
+     (e 0xfde1a663790b2da6 0x9d459073bc457344)), (2, 4, 5,
+     (e 0x466fea2f5d4b4377 0xf4b61427e33572e6)), (2, 4, 5, (e 0xcee82f496bdc6693 0xd47cfb53f5060b)),
+     (9, 5, 3, (e 0xc77f4d63a694c8bc 0x49db39674d2a61ac)), (9, 5, 16,
+     (e 0x8b7ecbb5b7e0df54 0x58e67b7dcb7b363e)), (9, 5, 5,
+     (e 0x4b8f3afa5d0f5f5a 0xe3376dd52b7435fe)), (9, 5, 5,
+     (e 0xec9ded693c405084 0x94c15383ba388d9e)), (9, 5, 5,
+     (e 0x47e5b36a6a952ad9 0x11125929fe7924fd)), (9, 5, 5,
+     (e 0xeae33bb7ea10b28b 0x4414dfd140e07108)), (9, 5, 5,
+     (e 0xba640eae40267b8 0xd759cb9d63f099be)), (9, 5, 5,
+     (e 0xcdc4d475e4161a01 0xbe6d046238316bcd)), (9, 5, 5, (e 0x2269c9dc24ca537e 0x8aa212aad3f42f)),
+     (9, 5, 5, (e 0x5d5717bc77ba0d20 0xe99851f94416ad62)), (9, 5, 5,
+     (e 0x1bb05d0af5184fca 0xe465371aa362e3dc)), (9, 5, 5,
+     (e 0xc6ca2d7de6807043 0x4a7e831a59676f8e)), (9, 5, 5,
+     (e 0xf58a0beb0989ea1d 0x816de8916ebfab49)), (9, 5, 5,
+     (e 0x631e8896fd395b06 0x9e12f4f01e82fc05)), (9, 5, 5,
+     (e 0x8359db553322439d 0xc6383a97501bc813)), (9, 5, 5,
+     (e 0xdda35c52de7b266b 0x68f4af1669046a7d)), (9, 5, 5,
+     (e 0x16f3eeccc0e7a23b 0x55c79af15490c3c8)), (9, 5, 5,
+     (e 0xb978a31d5a087c22 0x5ae46655ed3d44d0)), (9, 5, 5,
+     (e 0xb8d6616935975033 0x12fb4022241c3816)), (9, 5, 5,
+     (e 0x505dd217454a67b 0x9439915de0dc9bed)), (9, 5, 5,
+     (e 0xef76ba727ac304e4 0x6b2fc445e40dfef6)), (9, 5, 5,
+     (e 0x5ee69819afad3059 0x637fa006e9a32bf5)), (9, 5, 5,
+     (e 0x8a2320cc84d693a 0x2ad4ad5856efe34a)), (9, 5, 5,
+     (e 0x38b9d4197f9f2439 0x15c17fdf69573439)), (9, 5, 5,
+     (e 0x8ca3641aeacc282f 0xbcca9f3ef2d2a62e)), (9, 5, 5,
+     (e 0xec6a916d0ecd35bf 0x77ad755680cc0b0d)), (9, 5, 5,
+     (e 0xf425a1f22f635b30 0x21ee7e413179c02a)), (9, 5, 5,
+     (e 0xcf1d50c367c4e54c 0x3d1b72babc6ce5e3)), (3, 6, 3,
+     (e 0xc77f4d63a694c8bc 0x49db39674d2a61ac)), (3, 6, 14,
+     (e 0x17191fccfbaee202 0x54bf84775e956adf)), (3, 6, 5,
+     (e 0x167f0d559df0f359 0x3bdb603627c3f08a)), (3, 6, 5,
+     (e 0x6a4b3d7580b6ee6a 0x14dbb99b7754e697)), (3, 6, 5,
+     (e 0x3042bfda7b0a30eb 0xb8e9a706387c32e5)), (3, 6, 5,
+     (e 0x789ba33b5c00f3bd 0x43b9ab38c4866363)), (3, 6, 5,
+     (e 0x5dccdd5a95a4184e 0x7d7a91d5f619fb59)), (3, 6, 5,
+     (e 0x43621aa57b0441f 0x107509b15d7e94fa)), (3, 6, 5,
+     (e 0x69284f9c118cac4d 0xec1d68a8fe5aab9d)), (3, 6, 5,
+     (e 0xdb5b51fa7968287a 0x8fadc88c77c90b05)), (3, 6, 5,
+     (e 0xc2d8c2f0e993c6b2 0x767c134e5b296837)), (3, 6, 5,
+     (e 0x84e34cae92f47e46 0x32c4c24062c7bd85)), (3, 6, 5,
+     (e 0xe79ec02dda66fa11 0x41778725ec09c0e1)), (3, 6, 5,
+     (e 0xed3f20361785ad88 0x4d56e5eacd9e2555)), (3, 6, 5,
+     (e 0x1653eab574e60d89 0x3b31ce58d76c98c8)), (3, 6, 5,
+     (e 0x79f9908b92e8fb52 0xe5a1fcd8f7539b13)), (3, 6, 5,
+     (e 0xe5837b596f173a77 0xbdef9d180efd2d22))]
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (blockProbe sampleLayout.pull) =
-    [(2, 0, 3, (e 0x480baa0adf35c21e 0x2b89c30f85e10827)),
-     (2, 0, 9, (e 0x8b4db1992bd45ffb 0x93b6b34d9809e2b)),
-     (2, 0, 5, (e 0x7446233a1ce2fd65 0xe4b76e41aa5f1ae8)),
-     (2, 0, 5, (e 0x34e116e043806f3d 0x55c576ca9492b3e6)),
-     (2, 0, 5, (e 0x7b29651ac624dffa 0x90cd0947506a617f)),
-     (1, 1, 3, (e 0x480baa0adf35c21e 0x2b89c30f85e10827)),
-     (1, 1, 9, (e 0x9782a88146578dea 0x8a5daf9295336fc6)),
-     (1, 1, 5, (e 0x7446233a1ce2fd65 0xe4b76e41aa5f1ae8)),
-     (1, 1, 5, (e 0x34e116e043806f3d 0x55c576ca9492b3e6)),
-     (1, 1, 5, (e 0x273825bedea2eb11 0x90ad6477fb59d5df)),
-     (1, 2, 3, (e 0x480baa0adf35c21e 0x2b89c30f85e10827)),
-     (1, 2, 9, (e 0x68f00db998f8bdd8 0xb1777c69e57c67a5)),
-     (1, 2, 5, (e 0xb2fcad3840a4ebc1 0x686f8833c6ea25d6)),
-     (2, 3, 3, (e 0x480baa0adf35c21e 0x2b89c30f85e10827)),
-     (2, 3, 9, (e 0x164e7aa31a4f6484 0x80e63fd47251d312)),
-     (2, 3, 5, (e 0xf72dc31f6e44ec8d 0x708f8972a0cf8e00)),
-     (2, 3, 5, (e 0x60455ba2afc6a6d3 0xbf18e53f3be77aa8)),
-     (2, 3, 5, (e 0xefcf00048ad02fd2 0x2dd8a8db624ed6f1)),
-     (2, 4, 3, (e 0x480baa0adf35c21e 0x2b89c30f85e10827)),
-     (2, 4, 9, (e 0xd904c63577b1d3d0 0xf95725a991a2b017)),
-     (2, 4, 5, (e 0x8bf0a9d5ec04167 0xa1776b229380be6e)),
-     (2, 4, 5, (e 0x2651bc3cae179a17 0x9a333e723cd0500a)),
-     (2, 4, 5, (e 0xcab62e6ceec186b7 0x523137155f0ad2e8)),
-     (9, 5, 3, (e 0x480baa0adf35c21e 0x2b89c30f85e10827)),
-     (9, 5, 16, (e 0x95603ba76a57962b 0xaefb703326110973)),
-     (9, 5, 5, (e 0x84f42ad3e3701b77 0xe34e785742d3b20b)),
-     (9, 5, 5, (e 0x70432dba32f88bac 0x1c0775bc7117bbd6)),
-     (9, 5, 5, (e 0x9028c56cae10fe75 0x1625760f76a71e91)),
-     (9, 5, 5, (e 0xc0ca243858b41815 0x965e06d1558b28d8)),
-     (9, 5, 5, (e 0x5a58d56ee3bbe07c 0x752b89239df60784)),
-     (9, 5, 5, (e 0xfded56235bea7461 0xc925b264ec79cb26)),
-     (9, 5, 5, (e 0x5eb343e0b7d0e683 0x37aeb3c520818161)),
-     (9, 5, 5, (e 0x52a604101484a04c 0x7214332bbc537eb8)),
-     (9, 5, 5, (e 0x1c5d3ce7a2521666 0x8fba7127482ab9fd)),
-     (9, 5, 5, (e 0x6220362bd2ea9e6c 0x29011d1690b5162f)),
-     (9, 5, 5, (e 0x60a34c5b7d3ebb73 0x2982048bbed83fca)),
-     (9, 5, 5, (e 0x8f0ebe28795380ca 0x8249a6e42d296019)),
-     (9, 5, 5, (e 0x9af7cd7681baf4e7 0x2945c5797ebf5932)),
-     (9, 5, 5, (e 0x5a984f5b0026acac 0xf67365ad5d0c506)),
-     (9, 5, 5, (e 0x871d1c6959402272 0x6cf245307f514ed8)),
-     (9, 5, 5, (e 0xcad157ac9b62617 0x2d184d30e65a4f77)),
-     (9, 5, 5, (e 0xe3c9ed6a88f8616a 0x79db456300aa0dc8)),
-     (9, 5, 5, (e 0x7b7451ceac3780d6 0x9bef6f164bd9fec4)),
-     (9, 5, 5, (e 0x54b25295922f2516 0x1a09fa51da772613)),
-     (9, 5, 5, (e 0x1897fc5a7cadbada 0x13575886e90d2743)),
-     (9, 5, 5, (e 0x86379b9e3b2da2e5 0xa98381c7bbddd474)),
-     (9, 5, 5, (e 0x4eb467f13ad61547 0x71470ffa9fa259d3)),
-     (9, 5, 5, (e 0xeaf1687882da352c 0x6a48a6289df21f82)),
-     (9, 5, 5, (e 0x3d3f094a710445da 0x96154d6190f8a62f)),
-     (9, 5, 5, (e 0x2d53279831b846af 0xbca652d799d3df79)),
-     (9, 5, 5, (e 0x41c4bb77a7df8d4b 0x7b1b671fefe4f6ed))]
+    [(2, 0, 3, (e 0x480baa0adf35c21e 0x2b89c30f85e10827)), (2, 0, 9,
+     (e 0x8b4db1992bd45ffb 0x93b6b34d9809e2b)), (2, 0, 5,
+     (e 0x7446233a1ce2fd65 0xe4b76e41aa5f1ae8)), (2, 0, 5,
+     (e 0x34e116e043806f3d 0x55c576ca9492b3e6)), (2, 0, 5,
+     (e 0x7b29651ac624dffa 0x90cd0947506a617f)), (1, 1, 3,
+     (e 0x480baa0adf35c21e 0x2b89c30f85e10827)), (1, 1, 9,
+     (e 0x9782a88146578dea 0x8a5daf9295336fc6)), (1, 1, 5,
+     (e 0x7446233a1ce2fd65 0xe4b76e41aa5f1ae8)), (1, 1, 5,
+     (e 0x34e116e043806f3d 0x55c576ca9492b3e6)), (1, 1, 5,
+     (e 0x273825bedea2eb11 0x90ad6477fb59d5df)), (1, 2, 3,
+     (e 0x480baa0adf35c21e 0x2b89c30f85e10827)), (1, 2, 9,
+     (e 0x68f00db998f8bdd8 0xb1777c69e57c67a5)), (1, 2, 5,
+     (e 0xb2fcad3840a4ebc1 0x686f8833c6ea25d6)), (2, 3, 3,
+     (e 0x480baa0adf35c21e 0x2b89c30f85e10827)), (2, 3, 9,
+     (e 0x164e7aa31a4f6484 0x80e63fd47251d312)), (2, 3, 5,
+     (e 0xf72dc31f6e44ec8d 0x708f8972a0cf8e00)), (2, 3, 5,
+     (e 0x60455ba2afc6a6d3 0xbf18e53f3be77aa8)), (2, 3, 5,
+     (e 0xefcf00048ad02fd2 0x2dd8a8db624ed6f1)), (2, 4, 3,
+     (e 0x480baa0adf35c21e 0x2b89c30f85e10827)), (2, 4, 9,
+     (e 0xd904c63577b1d3d0 0xf95725a991a2b017)), (2, 4, 5,
+     (e 0x8bf0a9d5ec04167 0xa1776b229380be6e)), (2, 4, 5,
+     (e 0x2651bc3cae179a17 0x9a333e723cd0500a)), (2, 4, 5,
+     (e 0xcab62e6ceec186b7 0x523137155f0ad2e8)), (9, 5, 3,
+     (e 0x480baa0adf35c21e 0x2b89c30f85e10827)), (9, 5, 16,
+     (e 0x95603ba76a57962b 0xaefb703326110973)), (9, 5, 5,
+     (e 0x84f42ad3e3701b77 0xe34e785742d3b20b)), (9, 5, 5,
+     (e 0x70432dba32f88bac 0x1c0775bc7117bbd6)), (9, 5, 5,
+     (e 0x9028c56cae10fe75 0x1625760f76a71e91)), (9, 5, 5,
+     (e 0xc0ca243858b41815 0x965e06d1558b28d8)), (9, 5, 5,
+     (e 0x5a58d56ee3bbe07c 0x752b89239df60784)), (9, 5, 5,
+     (e 0xfded56235bea7461 0xc925b264ec79cb26)), (9, 5, 5,
+     (e 0x5eb343e0b7d0e683 0x37aeb3c520818161)), (9, 5, 5,
+     (e 0x52a604101484a04c 0x7214332bbc537eb8)), (9, 5, 5,
+     (e 0x1c5d3ce7a2521666 0x8fba7127482ab9fd)), (9, 5, 5,
+     (e 0x6220362bd2ea9e6c 0x29011d1690b5162f)), (9, 5, 5,
+     (e 0x60a34c5b7d3ebb73 0x2982048bbed83fca)), (9, 5, 5,
+     (e 0x8f0ebe28795380ca 0x8249a6e42d296019)), (9, 5, 5,
+     (e 0x9af7cd7681baf4e7 0x2945c5797ebf5932)), (9, 5, 5,
+     (e 0x5a984f5b0026acac 0xf67365ad5d0c506)), (9, 5, 5,
+     (e 0x871d1c6959402272 0x6cf245307f514ed8)), (9, 5, 5,
+     (e 0xcad157ac9b62617 0x2d184d30e65a4f77)), (9, 5, 5,
+     (e 0xe3c9ed6a88f8616a 0x79db456300aa0dc8)), (9, 5, 5,
+     (e 0x7b7451ceac3780d6 0x9bef6f164bd9fec4)), (9, 5, 5,
+     (e 0x54b25295922f2516 0x1a09fa51da772613)), (9, 5, 5,
+     (e 0x1897fc5a7cadbada 0x13575886e90d2743)), (9, 5, 5,
+     (e 0x86379b9e3b2da2e5 0xa98381c7bbddd474)), (9, 5, 5,
+     (e 0x4eb467f13ad61547 0x71470ffa9fa259d3)), (9, 5, 5,
+     (e 0xeaf1687882da352c 0x6a48a6289df21f82)), (9, 5, 5,
+     (e 0x3d3f094a710445da 0x96154d6190f8a62f)), (9, 5, 5,
+     (e 0x2d53279831b846af 0xbca652d799d3df79)), (9, 5, 5,
+     (e 0x41c4bb77a7df8d4b 0x7b1b671fefe4f6ed)), (3, 6, 3,
+     (e 0x480baa0adf35c21e 0x2b89c30f85e10827)), (3, 6, 14,
+     (e 0x12c189c14df973e4 0xe5af146fe5a52c7)), (3, 6, 5, (e 0xcde2a43503d1e28 0xdd4c9c96d3d72870)),
+     (3, 6, 5, (e 0x63f0711919f6424e 0xcc62c947c51c4925)), (3, 6, 5,
+     (e 0x2eca0ad7dd14b507 0x7ba2208db4b1af0)), (3, 6, 5,
+     (e 0xf6c33fb7bda0a437 0xcc441238a2ead0c3)), (3, 6, 5,
+     (e 0xa5dd54e3bdca009e 0xd3c4a1f8cc877e00)), (3, 6, 5,
+     (e 0xa19b135902b11d6d 0xa050620015dc02b5)), (3, 6, 5,
+     (e 0xd088f72d1a03c4f1 0xaa808061e1a23a60)), (3, 6, 5,
+     (e 0x50230b3f07539b20 0xd961f98efd84e2a7)), (3, 6, 5,
+     (e 0xe300252bb4ed8640 0x55fc53ea3c378673)), (3, 6, 5,
+     (e 0x8aed7a3177907ecb 0x8eb3f8846177b378)), (3, 6, 5,
+     (e 0xd103b3f6b215c63b 0x9fa5d604d4a2a81f)), (3, 6, 5,
+     (e 0xdd13048e29ab2f39 0xf1c29735de4e8521)), (3, 6, 5,
+     (e 0x567db54e0a9b449a 0x2c6211b72bd2a9a3)), (3, 6, 5,
+     (e 0xc24a5adcf8d0d02c 0xa66ed9dd48164919)), (3, 6, 5,
+     (e 0x8fdba38fc5c3c1c4 0x29f834449d781468))]
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (blockProbe sampleLayout.count) =
-    [(2, 0, 1, (e 0x2cadbfc644cea953 0xfe6309f916619656)),
-     (2, 0, 1, (e 0xcae5397fc4192568 0x9c9a83b295ac126b)),
-     (2, 0, 1, (e 0x691cb3394363a17d 0x3ad1fd6c14f68e80)),
-     (2, 0, 1, (e 0x7542cf2c2ae1d92 0xd909772594410a95)),
-     (1, 1, 1, (e 0x2cadbfc644cea953 0xfe6309f916619656)),
-     (1, 1, 1, (e 0xcae5397fc4192568 0x9c9a83b295ac126b)),
-     (1, 1, 1, (e 0x691cb3394363a17d 0x3ad1fd6c14f68e80)),
-     (1, 1, 1, (e 0x7542cf2c2ae1d92 0xd909772594410a95)),
-     (1, 2, 1, (e 0xb3cfd8e047a4b8ff 0x858523131937a602)),
-     (1, 2, 1, (e 0x52075299c6ef3514 0x23bc9ccc98822217)),
-     (2, 3, 1, (e 0xcae5397fc4192568 0x9c9a83b295ac126b)),
-     (2, 3, 1, (e 0x691cb3394363a17d 0x3ad1fd6c14f68e80)),
-     (2, 3, 1, (e 0x7542cf2c2ae1d92 0xd909772594410a95)),
-     (2, 3, 1, (e 0xa58ba6ac41f899a7 0x7740f0df138b86aa)),
-     (2, 4, 1, (e 0x8e76460cc5842d3e 0x602b903f97171a41)),
-     (2, 4, 1, (e 0x2cadbfc644cea953 0xfe6309f916619656)),
-     (2, 4, 1, (e 0xcae5397fc4192568 0x9c9a83b295ac126b)),
-     (2, 4, 1, (e 0x691cb3394363a17d 0x3ad1fd6c14f68e80)),
-     (9, 5, 1, (e 0xc8d0605a1d19cdeb 0x9a85aa8ceeacbaee)),
-     (9, 5, 1, (e 0x6707da139c644a00 0x38bd24466df73703)),
-     (9, 5, 1, (e 0x53f53cd1baec615 0xd6f49dffed41b318)),
-     (9, 5, 1, (e 0xa376cd869af9422a 0x752c17b96c8c2f2d)),
-     (9, 5, 1, (e 0x41ae47401a43be3f 0x13639172ebd6ab42)),
-     (9, 5, 1, (e 0xdfe5c0f9998e3a54 0xb19b0b2c6b212757)),
-     (9, 5, 1, (e 0x7e1d3ab318d8b669 0x4fd284e5ea6ba36c)),
-     (9, 5, 1, (e 0x1c54b46c9823327e 0xee09fe9f69b61f81)),
-     (9, 5, 1, (e 0xba8c2e26176dae93 0x8c417858e9009b96)),
-     (9, 5, 1, (e 0x58c3a7df96b82aa8 0x2a78f212684b17ab)),
-     (9, 5, 1, (e 0xf6fb21991602a6bd 0xc8b06bcbe79593c0)),
-     (9, 5, 1, (e 0x95329b52954d22d2 0x66e7e58566e00fd5)),
-     (9, 5, 1, (e 0x336a150c14979ee7 0x51f5f3ee62a8bea)),
-     (9, 5, 1, (e 0xd1a18ec593e21afc 0xa356d8f8657507ff)),
-     (9, 5, 1, (e 0x6fd9087f132c9711 0x418e52b1e4bf8414)),
-     (9, 5, 1, (e 0xe10823892771326 0xdfc5cc6b640a0029)),
-     (9, 5, 1, (e 0xac47fbf211c18f3b 0x7dfd4624e3547c3e)),
-     (9, 5, 1, (e 0x4a7f75ab910c0b50 0x1c34bfde629ef853)),
-     (9, 5, 1, (e 0xe8b6ef6510568765 0xba6c3997e1e97468)),
-     (9, 5, 1, (e 0x86ee691e8fa1037a 0x58a3b3516133f07d)),
-     (9, 5, 1, (e 0x2525e2d80eeb7f8f 0xf6db2d0ae07e6c92)),
-     (9, 5, 1, (e 0xc35d5c918e35fba4 0x9512a6c45fc8e8a7)),
-     (9, 5, 1, (e 0x6194d64b0d8077b9 0x334a207ddf1364bc)),
-     (9, 5, 1, (e 0xffcc50048ccaf3ce 0xd1819a375e5de0d1)),
-     (9, 5, 1, (e 0x9e03c9be0c156fe3 0x6fb913f0dda85ce6)),
-     (9, 5, 1, (e 0x3c3b43778b5febf8 0xdf08daa5cf2d8fb)),
-     (9, 5, 1, (e 0xda72bd310aaa680d 0xac280763dc3d5510))]
+    [(2, 0, 1, (e 0x2cadbfc644cea953 0xfe6309f916619656)), (2, 0, 1,
+     (e 0xcae5397fc4192568 0x9c9a83b295ac126b)), (2, 0, 1,
+     (e 0x691cb3394363a17d 0x3ad1fd6c14f68e80)), (2, 0, 1,
+     (e 0x7542cf2c2ae1d92 0xd909772594410a95)), (1, 1, 1,
+     (e 0x2cadbfc644cea953 0xfe6309f916619656)), (1, 1, 1,
+     (e 0xcae5397fc4192568 0x9c9a83b295ac126b)), (1, 1, 1,
+     (e 0x691cb3394363a17d 0x3ad1fd6c14f68e80)), (1, 1, 1,
+     (e 0x7542cf2c2ae1d92 0xd909772594410a95)), (1, 2, 1,
+     (e 0xb3cfd8e047a4b8ff 0x858523131937a602)), (1, 2, 1,
+     (e 0x52075299c6ef3514 0x23bc9ccc98822217)), (2, 3, 1,
+     (e 0xcae5397fc4192568 0x9c9a83b295ac126b)), (2, 3, 1,
+     (e 0x691cb3394363a17d 0x3ad1fd6c14f68e80)), (2, 3, 1,
+     (e 0x7542cf2c2ae1d92 0xd909772594410a95)), (2, 3, 1,
+     (e 0xa58ba6ac41f899a7 0x7740f0df138b86aa)), (2, 4, 1,
+     (e 0x8e76460cc5842d3e 0x602b903f97171a41)), (2, 4, 1,
+     (e 0x2cadbfc644cea953 0xfe6309f916619656)), (2, 4, 1,
+     (e 0xcae5397fc4192568 0x9c9a83b295ac126b)), (2, 4, 1,
+     (e 0x691cb3394363a17d 0x3ad1fd6c14f68e80)), (9, 5, 1,
+     (e 0xc8d0605a1d19cdeb 0x9a85aa8ceeacbaee)), (9, 5, 1,
+     (e 0x6707da139c644a00 0x38bd24466df73703)), (9, 5, 1,
+     (e 0x53f53cd1baec615 0xd6f49dffed41b318)), (9, 5, 1,
+     (e 0xa376cd869af9422a 0x752c17b96c8c2f2d)), (9, 5, 1,
+     (e 0x41ae47401a43be3f 0x13639172ebd6ab42)), (9, 5, 1,
+     (e 0xdfe5c0f9998e3a54 0xb19b0b2c6b212757)), (9, 5, 1,
+     (e 0x7e1d3ab318d8b669 0x4fd284e5ea6ba36c)), (9, 5, 1,
+     (e 0x1c54b46c9823327e 0xee09fe9f69b61f81)), (9, 5, 1,
+     (e 0xba8c2e26176dae93 0x8c417858e9009b96)), (9, 5, 1,
+     (e 0x58c3a7df96b82aa8 0x2a78f212684b17ab)), (9, 5, 1,
+     (e 0xf6fb21991602a6bd 0xc8b06bcbe79593c0)), (9, 5, 1,
+     (e 0x95329b52954d22d2 0x66e7e58566e00fd5)), (9, 5, 1,
+     (e 0x336a150c14979ee7 0x51f5f3ee62a8bea)), (9, 5, 1,
+     (e 0xd1a18ec593e21afc 0xa356d8f8657507ff)), (9, 5, 1,
+     (e 0x6fd9087f132c9711 0x418e52b1e4bf8414)), (9, 5, 1,
+     (e 0xe10823892771326 0xdfc5cc6b640a0029)), (9, 5, 1,
+     (e 0xac47fbf211c18f3b 0x7dfd4624e3547c3e)), (9, 5, 1,
+     (e 0x4a7f75ab910c0b50 0x1c34bfde629ef853)), (9, 5, 1,
+     (e 0xe8b6ef6510568765 0xba6c3997e1e97468)), (9, 5, 1,
+     (e 0x86ee691e8fa1037a 0x58a3b3516133f07d)), (9, 5, 1,
+     (e 0x2525e2d80eeb7f8f 0xf6db2d0ae07e6c92)), (9, 5, 1,
+     (e 0xc35d5c918e35fba4 0x9512a6c45fc8e8a7)), (9, 5, 1,
+     (e 0x6194d64b0d8077b9 0x334a207ddf1364bc)), (9, 5, 1,
+     (e 0xffcc50048ccaf3ce 0xd1819a375e5de0d1)), (9, 5, 1,
+     (e 0x9e03c9be0c156fe3 0x6fb913f0dda85ce6)), (9, 5, 1,
+     (e 0x3c3b43778b5febf8 0xdf08daa5cf2d8fb)), (9, 5, 1,
+     (e 0xda72bd310aaa680d 0xac280763dc3d5510)), (3, 6, 1,
+     (e 0x91d470afad68a808 0x6389bae27efb950b)), (3, 6, 1,
+     (e 0x300bea692cb3241d 0x1c1349bfe461120)), (3, 6, 1,
+     (e 0xce436422abfda032 0x9ff8ae557d908d35)), (3, 6, 1,
+     (e 0x6c7adddc2b481c47 0x3e30280efcdb094a)), (3, 6, 1,
+     (e 0xab25795aa92985c 0xdc67a1c87c25855f)), (3, 6, 1,
+     (e 0xa8e9d14f29dd1471 0x7a9f1b81fb700174)), (3, 6, 1,
+     (e 0x47214b08a9279086 0x18d6953b7aba7d89)), (3, 6, 1,
+     (e 0xe558c4c228720c9b 0xb70e0ef4fa04f99e)), (3, 6, 1,
+     (e 0x83903e7ba7bc88b0 0x554588ae794f75b3)), (3, 6, 1,
+     (e 0x21c7b835270704c5 0xf37d0267f899f1c8)), (3, 6, 1,
+     (e 0xbfff31eea65180da 0x91b47c2177e46ddd)), (3, 6, 1,
+     (e 0x5e36aba8259bfcef 0x2febf5daf72ee9f2)), (3, 6, 1,
+     (e 0xfc6e2561a4e67904 0xce236f9476796607)), (3, 6, 1,
+     (e 0x9aa59f1b2430f519 0x6c5ae94df5c3e21c)), (3, 6, 1,
+     (e 0x38dd18d4a37b712e 0xa926307750e5e31)), (3, 6, 1,
+     (e 0xd714928e22c5ed43 0xa8c9dcc0f458da46))]
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (busProbe [0, 16, 1] sampleLayout.push) =
-    (17,
-     [(0, 79950), (16, 0), (1, 79932), (2, 79872), (2, 79876), (2, 79880), (2, 79884), (2, 79888),
-      (1, 79934), (1, 79936), (1, 79938), (1, 79940), (1, 79942), (1, 79944), (1, 79946),
-      (1, 79948), (2, 79892), (2, 79896), (2, 79900), (2, 79904), (2, 79908), (2, 79912),
-      (2, 79916), (2, 79920), (2, 79924), (2, 79928), (9, 65536), (9, 66048), (9, 66560),
-      (9, 67072), (9, 67584), (9, 68096), (9, 68608), (9, 69120), (9, 69632), (9, 70144),
-      (9, 70656), (9, 71168), (9, 71680), (9, 72192), (9, 72704), (9, 73216), (9, 73728),
-      (9, 74240), (9, 74752), (9, 75264), (9, 75776), (9, 76288), (9, 76800), (9, 77312),
-      (9, 77824), (9, 78336), (9, 78848), (9, 79360)])
+    (17, [(0, 80086), (16, 0), (1, 80068), (2, 80008), (2, 80012), (2, 80016), (2, 80020), (2,
+     80024), (1, 80070), (1, 80072), (1, 80074), (1, 80076), (1, 80078), (1, 80080), (1, 80082), (1,
+     80084), (2, 80028), (2, 80032), (2, 80036), (2, 80040), (2, 80044), (2, 80048), (2, 80052), (2,
+     80056), (2, 80060), (2, 80064), (9, 65536), (9, 66048), (9, 66560), (9, 67072), (9, 67584), (9,
+     68096), (9, 68608), (9, 69120), (9, 69632), (9, 70144), (9, 70656), (9, 71168), (9, 71680), (9,
+     72192), (9, 72704), (9, 73216), (9, 73728), (9, 74240), (9, 74752), (9, 75264), (9, 75776), (9,
+     76288), (9, 76800), (9, 77312), (9, 77824), (9, 78336), (9, 78848), (9, 79360), (3, 79872), (3,
+     79880), (3, 79888), (3, 79896), (3, 79904), (3, 79912), (3, 79920), (3, 79928), (3, 79936), (3,
+     79944), (3, 79952), (3, 79960), (3, 79968), (3, 79976), (3, 79984), (3, 79992), (3, 80000)])
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (busProbe [0, 16, 1] sampleLayout.pull) =
-    (17,
-     [(0, 79950), (16, 0), (1, 79932), (2, 79872), (2, 79876), (2, 79880), (2, 79884), (2, 79888),
-      (1, 79934), (1, 79936), (1, 79938), (1, 79940), (1, 79942), (1, 79944), (1, 79946),
-      (1, 79948), (2, 79892), (2, 79896), (2, 79900), (2, 79904), (2, 79908), (2, 79912),
-      (2, 79916), (2, 79920), (2, 79924), (2, 79928), (9, 65536), (9, 66048), (9, 66560),
-      (9, 67072), (9, 67584), (9, 68096), (9, 68608), (9, 69120), (9, 69632), (9, 70144),
-      (9, 70656), (9, 71168), (9, 71680), (9, 72192), (9, 72704), (9, 73216), (9, 73728),
-      (9, 74240), (9, 74752), (9, 75264), (9, 75776), (9, 76288), (9, 76800), (9, 77312),
-      (9, 77824), (9, 78336), (9, 78848), (9, 79360)])
+    (17, [(0, 80086), (16, 0), (1, 80068), (2, 80008), (2, 80012), (2, 80016), (2, 80020), (2,
+     80024), (1, 80070), (1, 80072), (1, 80074), (1, 80076), (1, 80078), (1, 80080), (1, 80082), (1,
+     80084), (2, 80028), (2, 80032), (2, 80036), (2, 80040), (2, 80044), (2, 80048), (2, 80052), (2,
+     80056), (2, 80060), (2, 80064), (9, 65536), (9, 66048), (9, 66560), (9, 67072), (9, 67584), (9,
+     68096), (9, 68608), (9, 69120), (9, 69632), (9, 70144), (9, 70656), (9, 71168), (9, 71680), (9,
+     72192), (9, 72704), (9, 73216), (9, 73728), (9, 74240), (9, 74752), (9, 75264), (9, 75776), (9,
+     76288), (9, 76800), (9, 77312), (9, 77824), (9, 78336), (9, 78848), (9, 79360), (3, 79872), (3,
+     79880), (3, 79888), (3, 79896), (3, 79904), (3, 79912), (3, 79920), (3, 79928), (3, 79936), (3,
+     79944), (3, 79952), (3, 79960), (3, 79968), (3, 79976), (3, 79984), (3, 79992), (3, 80000)])
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (busProbe [] sampleLayout.count) =
-    (14,
-     [(2, 13824), (2, 13828), (2, 13832), (2, 13836), (1, 13872), (1, 13874), (1, 13876),
-      (1, 13878), (1, 13880), (1, 13882), (2, 13840), (2, 13844), (2, 13848), (2, 13852),
-      (2, 13856), (2, 13860), (2, 13864), (2, 13868), (9, 0), (9, 512), (9, 1024), (9, 1536),
-      (9, 2048), (9, 2560), (9, 3072), (9, 3584), (9, 4096), (9, 4608), (9, 5120), (9, 5632),
-      (9, 6144), (9, 6656), (9, 7168), (9, 7680), (9, 8192), (9, 8704), (9, 9216), (9, 9728),
-      (9, 10240), (9, 10752), (9, 11264), (9, 11776), (9, 12288), (9, 12800), (9, 13312)])
+    (14, [(2, 13952), (2, 13956), (2, 13960), (2, 13964), (1, 14000), (1, 14002), (1, 14004), (1,
+     14006), (1, 14008), (1, 14010), (2, 13968), (2, 13972), (2, 13976), (2, 13980), (2, 13984), (2,
+     13988), (2, 13992), (2, 13996), (9, 0), (9, 512), (9, 1024), (9, 1536), (9, 2048), (9, 2560),
+     (9, 3072), (9, 3584), (9, 4096), (9, 4608), (9, 5120), (9, 5632), (9, 6144), (9, 6656), (9,
+     7168), (9, 7680), (9, 8192), (9, 8704), (9, 9216), (9, 9728), (9, 10240), (9, 10752), (9,
+     11264), (9, 11776), (9, 12288), (9, 12800), (9, 13312), (3, 13824), (3, 13832), (3, 13840), (3,
+     13848), (3, 13856), (3, 13864), (3, 13872), (3, 13880), (3, 13888), (3, 13896), (3, 13904), (3,
+     13912), (3, 13920), (3, 13928), (3, 13936), (3, 13944)])
 
 /-! ## `derive_config` (`whir.rs`) -/
 
@@ -783,8 +882,9 @@ def refConfigs : List (ℕ × ℕ × List ℕ × List ℕ × List ℕ) :=
     [(0x1b08c182, 0x5e5), (0x1d3534da, 0x1c8), (0x95fdc62, 0xbb), (0x3f3d41f, 0x1b9), (0x5, 0x1),
      (0x0, 0x5)]
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (keccakConstants) =
-    [12, 2, 1, 6, 9, 1600, 11, 5, 64, 16, 24, 47, 5, 4, 16, 30]
+    [12, 2, 1, 6, 9, 1600, 11, 5, 64, 16, 24, 47, 6, 4, 16, 30]
 
 #guard (ringMapWidth) = 8
 
@@ -890,14 +990,16 @@ them first) -/
 
 /-! ## The tag, the IV and the seed (`layout.rs`, `bytecode.rs`, `transcript.rs`) -/
 
+-- the Lean definitions' own value (research build), see the module note
 #guard (versionTag) =
-    [108, 101, 97, 110, 118, 109, 45, 118, 49]
+    [108, 101, 97, 110, 118, 109, 45, 101, 49]
 
 #guard ((keccak256 (sampleBytecode.flatMap K.toBytes)).toList) =
     [0x5ee1b7ed85bd7f40, 0xe30f235e90f241ba, 0x2c5175ed6d0af92b, 0x99aaaff5bf8937b8]
 
+-- the Lean definitions' own value (research build), see the module note
 #guard ((fiatShamirIv sampleBytecode).toList) =
-    [0x388a48ed64bdc88, 0xc56fdc9a5bbfc60b, 0x9177eb91e2b31ac9, 0x60b15bff515ffc9a]
+    [0xccb0c012df55a249, 0x158dbfb1663726e1, 0x27dae2ff8138807a, 0x1b40684031f39c3e]
 
 #guard (samplePublicInput.toList) =
     [0xdfcab5a08b76614c, 0x87725d48331e09f4, 0x2f1a05f0dbc6b19c, 0xd7c2ad98836e5944]
@@ -905,13 +1007,14 @@ them first) -/
 #guard ([(digestHalves samplePublicInput).1, (digestHalves samplePublicInput).2]) =
     [(e 0xdfcab5a08b76614c 0x87725d48331e09f4), (e 0x2f1a05f0dbc6b19c 0xd7c2ad98836e5944)]
 
+-- the Lean definitions' own value (research build), see the module note
 #guard ((seed sampleBytecode samplePublicInput).toList) =
-    [0x9d7d4eb7cc97e374, 0xb724b7ba8b1c3421, 0x14d14d64d9182a28, 0x1c1a4bc2a316a26c,
-     0xe410600d8d0706c8, 0x4dd78f280a2db761, 0x50dc9d77b0f34b74, 0x2d2743bc3e4da033,
-     0xf266f7f60648d489, 0xa55b889e0f5c5da7, 0x2f671d6a94b8c6aa, 0xcda35ca721ea79e1,
-     0xbbcb869a8f7e0386, 0xa00ae0785cf727df, 0xd9b984d1efc0d523, 0x354259a0706ebaeb,
-     0x7fa694082e9b86c0, 0xe22eb021ce923a65, 0x43dc097da59a77b9, 0xa5084af5f4153506,
-     0xb1ced25d740086b4, 0x26aaa2d4102a5604, 0x60ee864b6821e0aa, 0x8f239df976d3a9ef,
-     0x6d5f9ca9bf33253e]
+    [0x7a51bf69ce523cdf, 0x69a5bb28f108be4c, 0x7632c8946edc25f1, 0xb73eef4ff7476cb5,
+     0x639cf3465c907e96, 0x5b4d1dbbb5e5774f, 0x84bc111a355239b2, 0x54c1296ed7bf90a3,
+     0x9f5f17b8814adab6, 0x65622e0228e59f70, 0x79a246239a47acc, 0x3702c0fa2169fa94,
+     0x2367148c0541858f, 0x2a026c61dd1526b3, 0xa0f80723ff909bd9, 0xeb0b2d0ec8f7ac47,
+     0xdb10a049dc58551a, 0x65f3130b9c6dba25, 0x1c948d85fe046947, 0xe3554d6ce59b217e,
+     0xe2bdbdcaee42e7f1, 0xa54fc52e73842da8, 0x8b635f09d441b67c, 0x1f7c90edf110cf75,
+     0x90e3ecf246b7c2a6]
 
 end LeanVMTests.Protocol.Verifier.Helpers

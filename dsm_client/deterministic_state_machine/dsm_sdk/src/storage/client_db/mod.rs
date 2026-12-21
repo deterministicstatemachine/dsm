@@ -67,7 +67,6 @@ pub mod token_registry;
 mod tokens;
 mod transactions;
 pub mod types;
-mod upgrade;
 mod vault_records;
 mod vaults;
 mod withdrawals;
@@ -219,9 +218,6 @@ pub fn init_database() -> Result<()> {
         let journal: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
         conn.execute_batch("PRAGMA synchronous = FULL;")?;
         info!("[DSM_SDK] Database journal mode: {journal}");
-        // The one in-place upgrade beta makes (from 0.1.0-beta.4's database),
-        // before the version is judged: see `upgrade`.
-        upgrade::upgrade_in_place(&mut conn)?;
         create_schema(&conn)?;
         // A changed row tells the backup loop the wallet moved: it reads no
         // table on a timer (`wallet_backup_flow::row_changed`).
@@ -242,21 +238,11 @@ pub fn init_database() -> Result<()> {
         }
     }
 
-    // Recovery state + prefs tables
-    if let Err(e) = recovery::ensure_recovery_tables() {
-        warn!("Recovery table creation failed (non-fatal): {e:?}");
-    }
-
     if let Err(e) = cleanup_orphan_chunk_buffers() {
         warn!("BLE chunk buffer cleanup failed (non-fatal): {e:?}");
     }
 
     Ok(())
-}
-
-/// Check if database has been initialized.
-pub fn is_database_initialized() -> bool {
-    DB_CONNECTION.read().is_ok_and(|g| g.is_some())
 }
 
 /// Empty the device database and drop its connection, for tests: the SDK's
@@ -351,6 +337,14 @@ pub fn get_db_size() -> Result<u64> {
 /// sets before anything touches storage. Under the SDK's unit tests each
 /// database generation and each two-device slot is a file of its own there.
 fn get_database_path() -> Result<PathBuf> {
+    device_file_path(DB_FILE_NAME)
+}
+
+/// A file of this device's own named `name`, beside its database in the
+/// storage base directory. Under the SDK's unit tests it is of the database's
+/// generation and two-device slot, as the database file is, so each test
+/// device has its own and a new generation starts without any.
+pub(crate) fn device_file_path(name: &str) -> Result<PathBuf> {
     let base = crate::storage_utils::get_storage_base_dir().ok_or_else(|| {
         anyhow!("Storage base directory not set. Call initStorageBaseDir() at startup.")
     })?;
@@ -363,314 +357,19 @@ fn get_database_path() -> Result<PathBuf> {
             .unwrap_or_else(|e| e.into_inner())
             .map(|s| format!("_{s}"))
             .unwrap_or_default();
-        Ok(base.join(format!("{gen}{slot}_{DB_FILE_NAME}")))
+        Ok(base.join(format!("{gen}{slot}_{name}")))
     }
 
     #[cfg(not(test))]
     {
-        Ok(base.join(DB_FILE_NAME))
+        Ok(base.join(name))
     }
 }
 
-/// Current client-database schema generation.
-///
-/// DSM beta carries NO migrations: incompatible schemas are reset, never
-/// upgraded in place. Bump this whenever a change would make an older database
-/// structurally invalid (a new NOT NULL column, a renamed/removed table, an
-/// altered key). See [`enforce_schema_version`].
-///
-/// 3: bilateral finality barrier — B's canonical pair on
-/// `canonical_apply_identity` / `acceptance_fold_journal` /
-/// `accepted_transition_marker` (NOT NULL), plus the tables and columns the
-/// barrier's later commits add on the same generation.
-///
-/// 4: DLV consume-once claim — `vault_generation_consumption`
-/// (`UNIQUE(vault_id, parent_sequence)` + `source_commitment`). This is durable
-/// protocol state that decides settlement replay-vs-conflict identity, so v3 and
-/// v4 do NOT mean the same durable contract even though the DDL is additive — the
-/// version, not the happenstance that `CREATE TABLE IF NOT EXISTS` can run on a v3
-/// file, is the authority on what the schema means. Reset-and-reprovision, no
-/// migration, per the beta policy.
-///
-/// 5: publication durability + canonical storage set — `frozen_publication_artifact`
-/// (exact bytes a canonical advance froze, keyed `(object_key, content_digest)`,
-/// bound to the `storage_set_id` they were frozen for) and
-/// `frozen_publication_artifact_members` (one current acceptance observation per
-/// member); `amm_vault_records.storage_set_id BLOB NOT NULL` (the set a vault was
-/// born under — a local copy of the value the vault's signed anchor binds);
-/// `settlement_slot_claim_local` (this device's frozen settlement-slot claim
-/// envelopes, replayed byte-identically — the register compares exact bytes);
-/// `dlv_close_intent` (the exact bytes a close will publish/claim/advance,
-/// written before any external step so recovery resumes instead of re-signing).
-/// Also durable protocol state that decides what "published", "which set" and
-/// "which claim" mean; same rule as v4 — the version is the authority, no shim.
-/// 8: ERA faucet claim flow — `economic_root_claim_local` (the frozen economic-root claim envelope per
-/// position, signed ONCE and durably retained BEFORE the first
-/// register-member write); `economic_admitted_v2` (the device's admitted
-/// economic position + root — the durable coordinate 3.4 deferred, written in
-/// the same tx that clears the pending admission); `economic_leaf_cache`
-/// (producer-side R_econ leaves, strategy A: a CACHE whose recomputed root
-/// must equal the admitted root on load, with witness replay as recovery
-/// truth — never an authority). Durable protocol state; same rule, no shim.
-///
-/// v9 (3.5b PR1): `economic_pending_admissions` gains `c_dsm_plus` — the v2
-/// economic operation id binds the accepted successor's chain-state
-/// commitment, and recovery cannot re-derive it from the head, so it is
-/// durable admission state. A stored admission is post-acceptance by
-/// construction (`Prepared` is never durable).
-///
-/// v10 (3.5b PR2): `peer_economic_lineage` — the device-local memo of peer
-/// economic coordinates THIS verifier validated (its own conclusions, never
-/// authority over a live register read).
-///
-/// v11 (3.5b PR3): `sender_outbox` gains the HELD status
-/// `economic_admission_pending` — committed but non-deliverable until the
-/// terminal admission transaction promotes it (ECON_ADMITTED atomically
-/// releases the outbox to delivery).
-///
-/// v12 (3.5b PR4): recipient-side admission. `economic_pending_admissions`
-/// gains `embedded_parent` (with `c_dsm_plus` it is the accepted successor's
-/// `(parent, tip)` pair, which acceptance evidence binds its B-side pair to);
-/// new `ek_cert_step_chain` (the device's per-relationship per-SIGNER
-/// content-addressed EK step ancestry — what makes acceptance bundles
-/// foreign-walkable); new `immutable_stored_memo` (exact immutable
-/// addresses proven Stored on the canonical set — EK/evidence closure
-/// durability is per exact address, NEVER inferred from an economic-position
-/// watermark); `peer_economic_lineage` gains `closure_stored` (economic
-/// DAG only); `recipient_outbound_reply` gains `held` (the B→A release is
-/// frozen at accept and promoted to deliverable in the terminal admission
-/// transaction — ECON_ADMITTED releases it atomically).
-///
-/// v16: `economic_admitted_v2.claim_ref` — the digest of the claim this
-/// device's lineage accepted at its admitted position (SoFi Amendment S9),
-/// which a setup's ClaimRef must equal; `route_chain_write` and
-/// `route_chain_write_slot` — every route-chain write with the slot each
-/// position produced (storage spec §9), replacing the reserve carry queue;
-/// `completion_proof` and `completion_proof_slot` — the completion proofs
-/// this device relies on (storage spec §9 rule 11);
-/// `frozen_publication_artifact` keyed by content address alone, published
-/// once read back `Stored`, and its member-acceptance table removed;
-/// `immutable_stored_memo` replaces the quorum memo.
-///
-/// v17: `economic_admitted_history` — every position this device's lineage
-/// admitted, in the admitted row's shape, so the claim it accepted at a
-/// setup's position is still in hand once later positions are admitted
-/// (SoFi Amendment S9); `own_directory_entry`, the device directory entry
-/// this device last signed, replacing the per-node registry verification
-/// table; `token_registry` keeps `genesis_supply` and `creator_device_id`;
-/// `recipient_staging` has no rejection column; `storage_sync_runs` counts
-/// the storage syncs that completed.
-///
-/// v18: no time and no counters. Every created/updated/spent/attempted column
-/// is gone (they held a clock that never advanced); insertion order is the
-/// rowid. `transactions.chain_height`/`step_index`,
-/// `balance_projections.source_state_number` and `pending_transactions` are
-/// gone.
-///
-/// 19: `sofi_vault_leaf` is keyed by generation — every generation this
-/// device established keeps its whole tree, not the head only, because the
-/// device's own position resolves after its walk recorded the generation its
-/// exercise produced, and the resolution needs the leaves of the generation
-/// the exercise was built on.
-///
-/// 20: `genesis_records` holds what the mnemonic-rooted genesis produces and
-/// nothing else: no participant or contribution columns.
-///
-/// 21: `cert_chain_resync_audit` records the cosigned `agreed_tip` in place of
-/// an accepted parent/child pair the responder does not hold, and is keyed by
-/// epoch, one row per resync. `system_peers` and `system_peer_events` are gone:
-/// they held a chain tip the device computed for a protocol actor by itself.
-///
-/// 22: operations are stored in their canonical encoding (`Operation::to_bytes`)
-/// and the transfer carries no `verification` or `pre_commit`; the storage
-/// codec that wrote a second encoding (and every non-transfer as one byte)
-/// is gone.
-///
-/// 23: `contacts.chain_tip_commitment` records the step commitment that moved
-/// an offline relationship's tip, so a replayed step is recognised as already
-/// applied; `bilateral_sender_settlements` is gone (a step's settlement
-/// commits in its advance's transaction, so it cannot be applied twice), and
-/// so is `pending_confirm_delivery` (a confirm envelope kept "for re-delivery"
-/// that nothing ever read back or re-delivered); `bilateral_sessions` keeps
-/// the receiver's counter-signed receipt beside the sender's own, and each
-/// session's commit inputs (the step's parent tip, the receiver challenge, the
-/// sent root, a bearer step's anchor leaf and allocation spend) and the frame
-/// it owes its counterparty, so a restart continues a session instead of
-/// failing it and a returning link delivers what is owed.
-///
-/// 24: `sofi_vault_root` — the vault's root chain, one row per generation.
-///
-/// 25: `history_repair_queue` — a history row the process failed to write
-/// after its transaction committed, kept until the startup sweep writes it.
-///
-/// 26: the recipient stages recognized objects, not received bytes.
-/// `recipient_staging` is gone; `recipient_staged_transfer` (keyed by the
-/// signed operation), `recipient_staged_receipt` (keyed by the commitment),
-/// `recipient_pair` and the two observation tables replace it, and the
-/// sender of each object is the contact whose key verified it.
-///
-/// 27: `peer_frontier` replaces `peer_economic_lineage` (DSM Amendment A8).
-/// A row is this receiver's frontier for a peer: a coordinate it
-/// authenticated on the way to a step it accepted, with the claim it
-/// accepted there. It is written only in the transaction that accepts the
-/// step, and nothing behind it is read again, so there is no Invalid
-/// re-walk and no `closure_stored` watermark.
-///
-/// 28: a transfer's terms — its ticker, nonce, mode and memo, under a secret
-/// salt — are kept beside its signed operation, which carries only their
-/// commitment (pre-audit item 4): `recipient_staged_transfer.terms_bytes`
-/// and `bilateral_sessions.terms_bytes`.
-///
-/// 29: DSM Connect (DSM Amendment A11) — the wallet's connected applications
-/// (`connect_sessions`, `connect_spent`, `connect_pending`, `connect_log`,
-/// `connect_previews`) and an application account's side
-/// (`connect_app_offers`, `connect_app_sessions`, `connect_app_requests`,
-/// `connect_app_facts`).
-///
-/// 29: a peer's step is validated one hop, from its own parent (DSM
-/// Amendment A14), so no frontier is kept and `peer_frontier` is no longer
-/// created, read or written. A database made before keeps the table, unused.
-///
-/// 29: `sofi_vault_witness` and `sofi_vault_quarantine`, created on open; no
-/// existing table changes. The same for `sofi_vault_label`, an account's own
-/// names for its vaults, and `sofi_header_owed`, the header pointers a
-/// trader owes for operations it settled. The owner baseline tables 29 also made
-/// (`sofi_vault_baseline`, `sofi_vault_owner_baseline`,
-/// `sofi_vault_history_published`) are dropped on open: a vault's state is
-/// read from its proof records (owner ruling 2026-11-22).
-///
-/// 30: key schedule KS1 (Extract-then-Expand). Every identity secret, and so
-/// every key, DevID and genesis this store records, comes from a new
-/// derivation of the same mnemonic; a store written under the earlier
-/// schedule describes keys this build no longer derives.
-///
-/// 31: an application account's session carries the wallet's status
-/// (`connect_app_sessions.status` NOT NULL): the wallet's signed disconnect
-/// ends it on the application's side too (DSM Amendment A11, MR-DSM-0292).
-///
-/// 32, unchanged: a receiver keeps its frontier for each peer again (DSM
-/// Amendment A19), `peer_frontier`, created on open; no existing table
-/// changes. A row is a coordinate this receiver validated itself, written in
-/// the transaction that accepts a step or by a contact add's validation, and
-/// nothing behind it is read again. A database made at 27 or 28 keeps the
-/// rows A8 recorded: each is a coordinate the receiver validated itself, in
-/// the same shape and encoding. `peer_offline_account` is created on open
-/// the same way: a peer's offline account as a boundary the receiver
-/// validated left it (the owner's receive rule, 2026-10-22); and
-/// `own_offline_spend`, this device's spends no boundary exposed yet (SA-116).
-///
-/// v33: `completion_proof` and `completion_proof_slot` keyed by the cell's
-/// whole route — namespace, key, seed and committed set — and the value, and
-/// `completion_proof_refuted`: a kept proof fresh reads refuted, never relied
-/// on again (SoFi Amendment S10; owner ruling 2026-10-24). The same reset
-/// drops rows no current build writes, such as a contact under this device's
-/// own id (SA-141) or an own directory entry without an authority position
-/// (SA-143): beta keeps no legacy, so such a database is refused at open and
-/// the wallet is reprovisioned, never read with those rows in place.
-///
-/// v34: a receiver records a frontier at every position a passing walk
-/// validates, each with the digest of the claim it accepted there
-/// (`peer_frontier.claim_ref`), so a setup's claim behind the frontier is
-/// answered from the receiver's own record and never read again (DSM
-/// Amendment A19, MR-SOFI-0346); and `sofi_vault_step`, each recorded vault
-/// generation's bundle step (SoFi Amendment S23). A database made at 33
-/// holds frontiers without the digest and generations without their steps,
-/// and is refused at open.
-///
-/// v35: a frozen artifact may be `withheld`, kept and owed to no set until
-/// the check that withheld it releases it: a trader's fulfillment, frozen
-/// before its conformance is Valid (SoFi L1738). A database made at 34
-/// refuses that state, and is refused at open.
-///
-/// v36: every memoised reserve release keeps the reads of its cell that
-/// showed it final (`native_reserve_lineage_memo.cell_reads`), so Core
-/// proves it final again on load (`ReserveLineage::establish_final`). A
-/// database made at 35 holds releases without their reads, and is refused
-/// at open.
-///
-/// v38: DSM Connect's bounds. A wallet session keeps its read secret
-/// (`connect_sessions.read_secret`, SA-128); a log row says what it was to its
-/// grant (`connect_log.grant_use`) and keeps its answer's digest, the answer
-/// itself only while owed for a free request (SA-78); an application's offer
-/// records the one session it connected (`connect_app_offers.accepted_session`,
-/// SA-79) and its sessions their read commitment. A database made at 37 holds
-/// none of these and is refused at open.
-///
-/// v39: `peer_ek_step`, the EK steps a walk verified, recorded with its
-/// frontiers so a later walk of the signer fetches only the rotations since
-/// (SA-93). A database made at 38 has none, and is refused at open.
-///
-/// v40: an exposed offline payment keeps the spend's payload hash
-/// (`peer_offline_exposure.payload_hash`), and a payment received offline
-/// keeps the transfer it was (`pending_offline_receipt.operation`), so a
-/// settlement names the lineage it pays (SA-133). A database made at 39 has
-/// neither, and is refused at open.
-///
-/// v41: a kept duel match has no outcome-program progress until its Start is
-/// final (`duel_match.progress` may be NULL): the tiebreak seed exists only
-/// once the Start opened both sides' start entropy (SoFi Amendment S33,
-/// SA-140). A database made at 40 is refused at open.
-///
-/// v42: `anchor_enrollments.uncompromised` is gone. It was set on every pin and
-/// read by an acceptance step that checked nothing; the anchor is pinned on
-/// first use, and a compromise found elsewhere is answered online (SA-175, DSM
-/// Amendment A24). `native_reserve_checkpoint` keeps the sealed checkpoint of
-/// the reserve lineage this device established, and the memo below it keeps
-/// only this device's own releases (SA-75). A database made at 41 is refused
-/// at open.
-///
-/// v43: `peer_frontier` is gone. A peer's step is validated one hop, from its
-/// own parent (DSM Amendment A14 restored, A19 removed by the owner's ruling
-/// of 2026-11-03), so no frontier is kept. A database made at 42 is refused at
-/// open.
-///
-/// v44: an offline payment needs a board on both sides (owner, 2026-11-07). A
-/// payment received offline names the receiving account's own bundle
-/// (`pending_offline_receipt.receiver_bundle`): it sits in that account's
-/// received amount until its unload. `own_offline_hop` replaces
-/// `own_offline_spend`: an account moves between its boundaries by spends,
-/// receives and the unloads of received payments, in order (`seq`).
-/// `bilateral_sessions` keeps a receive's account move (`receive_*`) while the
-/// receiver's board commits it, and `offline_acknowledgement` keeps each step's
-/// acknowledgement, the receiver board's receive commit. A database made at 43
-/// is refused at open. 45 adds `contact_relationship`, where each relationship
-/// stands (DSM Amendment A33); a database made at 44 is refused at open. 46
-/// adds `relationship_write_authorization`, each relationship's write keys and
-/// grants (DSM Amendment A34); a database made at 45 is refused at open. 47
-/// adds `inbox_route`, the route digest and lock of each inbox address this
-/// device writes to (DSM Amendment A34); a database made at 46 is refused.
-///
-/// v48: `peer_kept_state`, each state of a peer this receiver proved: a
-/// receiver keeps each payer's last proven state and checks the payer's steps
-/// from it forward (the owner's ruling of 2026-11-15, specs/README.md). A
-/// database made at 47 is refused at open.
-///
-/// v49: `contact_first_inbox_lock`, the first-inbox lock each contact's
-/// directory entry publishes, which the relationship's first inbox from that
-/// contact is bound to (DSM Amendment A37). A database made at 48 is refused
-/// at open.
-///
-/// Still 49, additively (DSM Amendment A39): `pending_offline_origin`
-/// and `pending_offline_origin_write`, the payer's steps a payment received
-/// offline was carried with, and `offline_boundary_signing`, a load or unload
-/// its board is signing, are new tables a database made at 49 takes at its next
-/// open, and `peer_offline_exposure` is dropped there. No version moves,
-/// so a wallet bound to a board opens as it is.
-///
-/// Still 49, additively (DSM Amendment A41): `route_chain_write_proof`, the
-/// proof a recorded write's copies carry (a fulfillment cell's genesis), is a
-/// new table a database made at 49 takes at its next open.
-///
-/// Still 49, additively (owner, 2026-11-21): `contact_added_tokens`, the
-/// tokens each contact has added, and `own_token_list`, the list this device
-/// last published, are new tables a database made at 49 takes at its next
-/// open. No version moves, so a wallet bound to a board opens as it is.
-///
-/// Still 49, additively (SoFi Amendment S36, "Who proves"):
-/// `sofi_vault_proof_owed`, the generations this device traded whose proof
-/// record it has not seen published, is a new table a database made at 49
-/// takes at its next open.
-pub const CLIENT_DB_SCHEMA_VERSION: i64 = 49;
+/// Current client-database schema version. A database at any other version
+/// is refused at open (see [`enforce_schema_version`]). 50: no kept peer state
+/// and no compatibility rows for older databases; a database at 49 is refused.
+pub const CLIENT_DB_SCHEMA_VERSION: i64 = 50;
 
 /// A 32-byte column, exactly. Any other length is a corrupt row and an error —
 /// never padded, never truncated.
@@ -721,9 +420,8 @@ fn enforce_schema_version(conn: &Connection) -> Result<()> {
     if found != CLIENT_DB_SCHEMA_VERSION {
         return Err(anyhow!(
             "SCHEMA RESET REQUIRED: client database is version {found}, this build expects \
-             {CLIENT_DB_SCHEMA_VERSION} and upgrades in place only from 0.1.0-beta.4's (47) or \
-             48. DSM beta does not migrate any other version — wipe the app database and \
-             re-provision from the wallet seed."
+             {CLIENT_DB_SCHEMA_VERSION}. DSM beta migrates no version: wipe the app database \
+             and re-provision from the wallet seed."
         ));
     }
     Ok(())
@@ -827,16 +525,6 @@ fn create_schema(conn: &Connection) -> Result<()> {
             last_error        TEXT NOT NULL DEFAULT ''
         );
 
-        -- SoFi v8: the persistent DLV node store is GONE (spec §44.4). Every
-        -- line of it was dark, and the vault head past its genesis needs the
-        -- leaf PREIMAGES a later acquisition consumes, which a node store
-        -- cannot return. Beta takes clean cuts, so the tables go with the
-        -- code rather than waiting for a migration nobody will write.
-        DROP TABLE IF EXISTS sofi_smt_nodes;
-        DROP TABLE IF EXISTS sofi_smt_pins;
-        DROP TABLE IF EXISTS sofi_smt_nodes_v2;
-        DROP TABLE IF EXISTS sofi_smt_pins_v2;
-
         -- v16: the vault head and evidence store (spec §44.4). The post
         -- state a resolved transition SELECTED, kept so the next trade
         -- against that vault has evidence to stand on. It decides no
@@ -928,6 +616,14 @@ fn create_schema(conn: &Connection) -> Result<()> {
             policy        BLOB NOT NULL,
             PRIMARY KEY (vault_id, policy_commit)
         ) WITHOUT ROWID;
+        -- Still 49, additively: the step statement T of the owner's carry the
+        -- kept genesis's creation was accepted through, when acceptance held
+        -- it (a conditional carry's witness names it per leg). A genesis kept
+        -- without a row here was kept without it.
+        CREATE TABLE IF NOT EXISTS sofi_vault_genesis_statement(
+            vault_id        BLOB PRIMARY KEY CHECK (length(vault_id) = 32),
+            owner_statement BLOB NOT NULL CHECK (length(owner_statement) = 32)
+        ) WITHOUT ROWID;
         -- SoFi Amendment S44: the last entry this device put at a cell's
         -- leader alone (a vault's header cell), with the arrival index and
         -- running hash the leader answered for it. A later read of the
@@ -953,12 +649,6 @@ fn create_schema(conn: &Connection) -> Result<()> {
             object          BLOB NOT NULL,
             PRIMARY KEY (index_namespace, locator, addr)
         ) WITHOUT ROWID;
-        -- The owner baselines and published histories (SoFi Amendments S24,
-        -- S26) are gone: a vault's state is read from its proof records
-        -- (owner ruling 2026-11-22).
-        DROP TABLE IF EXISTS sofi_vault_baseline;
-        DROP TABLE IF EXISTS sofi_vault_owner_baseline;
-        DROP TABLE IF EXISTS sofi_vault_history_published;
         -- Still 49 (SoFi Amendment S36, "Who proves"): each generation
         -- this device's own trade made and whose proof record it has not
         -- seen published. Its trader proves it, and before its next trade
@@ -1125,7 +815,10 @@ fn create_schema(conn: &Connection) -> Result<()> {
             void_root         BLOB,          -- 32B, kind 2
             -- The digest of the claim the lineage accepted at the position:
             -- present for kinds 0 and 1, NULL for kind 2.
-            claim_ref         BLOB          -- 32B or NULL
+            claim_ref         BLOB,         -- 32B or NULL
+            -- The entry digest of what holds the position's root cell: what
+            -- the next claim names as its parent. Kinds 0 and 1, NULL for 2.
+            claim_entry       BLOB          -- 32B or NULL
         );
 
         -- The EK steps this device's checks verified: a later check of the
@@ -1141,22 +834,6 @@ fn create_schema(conn: &Connection) -> Result<()> {
         -- one of its offline boundaries left it, validated by this receiver's
         -- own walk of the peer's online history, named by the anchor bundle.
         -- Offline acceptance trusts only what is recorded here.
-        -- Each state of a peer this receiver proved, each from the state before
-        -- it: the root the peer's step at that position installed and the
-        -- claim accepted there (kind 1: a single-root claim by its envelope
-        -- digest; kind 2: a conditional SoFi position by its fulfillment). A
-        -- check of that peer starts from the highest state kept below the step
-        -- it is asked about (the owner's ruling of 2026-11-15).
-        CREATE TABLE IF NOT EXISTS peer_kept_state(
-            peer_genesis        BLOB NOT NULL,      -- 32B
-            peer_devid          BLOB NOT NULL,      -- 32B
-            economic_position   INTEGER NOT NULL,
-            economic_root       BLOB NOT NULL,      -- 32B
-            accepted_kind       INTEGER NOT NULL,
-            accepted_ref        BLOB NOT NULL,      -- 32B
-            PRIMARY KEY(peer_genesis, peer_devid, economic_position)
-        );
-
         CREATE TABLE IF NOT EXISTS peer_offline_account(
             peer_genesis        BLOB NOT NULL,      -- 32B
             peer_devid          BLOB NOT NULL,      -- 32B
@@ -1180,11 +857,6 @@ fn create_schema(conn: &Connection) -> Result<()> {
             contact_device      BLOB PRIMARY KEY,   -- 32B
             economic_position   INTEGER NOT NULL
         );
-
-        -- What a peer's offline boundary exposed is no longer how a payment
-        -- received offline settles: its payer's origin cells are (DSM Amendment
-        -- A39 draft). A database from before keeps no table for it.
-        DROP TABLE IF EXISTS peer_offline_exposure;
 
         -- The payer's steps a payment received offline was carried with, each
         -- as a write at the payer's origin cell of the root it starts from, from
@@ -1268,7 +940,6 @@ fn create_schema(conn: &Connection) -> Result<()> {
             commitment_hash     BLOB PRIMARY KEY,   -- 32B
             acknowledgement     BLOB NOT NULL       -- dsm.anchor.OfflineRelease
         );
-        DROP TABLE IF EXISTS economic_admitted;
 
         -- v17: every admitted position, in economic_admitted_v2's shape. The
         -- row for a position is written in the same transaction as
@@ -1281,7 +952,17 @@ fn create_schema(conn: &Connection) -> Result<()> {
             fulfillment_id    BLOB,
             realize_root      BLOB,
             void_root         BLOB,
-            claim_ref         BLOB
+            claim_ref         BLOB,
+            claim_entry       BLOB
+        );
+
+        -- A resolved SoFi position's claim C_q (F in its signed envelope, and
+        -- P) as K_root(q) holds it, written in the transaction that admits the
+        -- position: what the position's one proof reads
+        -- (`econ_proof::job::own_resolved`), after a restart too.
+        CREATE TABLE IF NOT EXISTS economic_resolved_claim(
+            economic_position INTEGER PRIMARY KEY,
+            held              BLOB NOT NULL
         );
 
         -- v8: producer-side R_econ leaves (strategy A). A CACHE, never an
@@ -1391,10 +1072,6 @@ fn create_schema(conn: &Connection) -> Result<()> {
             route_digest     BLOB NOT NULL CHECK (length(route_digest) = 32),
             lock_public_key  BLOB NOT NULL
         );
-
-        -- Storage-node auth tokens are gone with writer authorization
-        -- (storage spec §4); an older database drops its table here.
-        DROP TABLE IF EXISTS auth_tokens;
 
         -- Computed escrow matches this wallet locked a stake in (SoFi
         -- Amendment S22; duel_matches.rs). One row per match cell: the
@@ -1595,11 +1272,6 @@ fn create_schema(conn: &Connection) -> Result<()> {
         -- written FIRST as durable evidence. An incomplete ('pending') row must
         -- block every new op on the relationship until recovery converges it via
         -- CAS phases (head advance, outbound-reply insert, mark complete).
-        -- Pre-release schema cut (§16.6 fold v2): the acceptance journal + marker
-        -- gained explicit A/B root pairs before ever shipping wired. The old-shape
-        -- tables never held live rows — drop the old names (bcr_states precedent).
-        DROP TABLE IF EXISTS recipient_acceptance_journal;
-        DROP TABLE IF EXISTS accepted_transition;
 
         -- status: 'prepared' -> 'applied' -> 'complete' (+ 'rejected'). The receipt
         -- is generated + persisted at 'prepared' (BEFORE apply); the B/A cert heads
@@ -1987,11 +1659,6 @@ fn create_schema(conn: &Connection) -> Result<()> {
             value       TEXT NOT NULL
         );
 
-        CREATE TABLE IF NOT EXISTS bcr_reports(
-            report_id   INTEGER PRIMARY KEY AUTOINCREMENT,
-            report      BLOB NOT NULL
-        );
-
         -- Per-relationship chain state archive (§2.2/§4.2).
         -- Authoritative per-advance history keyed by chain_tip (h_{n+1}).
         -- The device-monolith `bcr_states` table is fully removed —
@@ -2099,11 +1766,6 @@ fn create_schema(conn: &Connection) -> Result<()> {
                                                         -- acceptance B-side binds to;
                                                         -- NULL for an offline boundary
         );
-
-        -- Device head storage is BCR-only (§4.3): no state counter and no
-        -- monolithic snapshot keyed by hash.
-        DROP TABLE IF EXISTS bcr_states;
-        DROP INDEX IF EXISTS idx_bcr_states_device_published;
 
         CREATE TABLE IF NOT EXISTS bilateral_sessions(
             commitment_hash           BLOB PRIMARY KEY,
@@ -2236,10 +1898,6 @@ fn create_schema(conn: &Connection) -> Result<()> {
         CREATE INDEX IF NOT EXISTS idx_bitcoin_accounts_active
             ON bitcoin_accounts(active);
 
-        -- A frame's chunks were kept by its commitment alone, the first chunk
-        -- per index winning: a peer could poison another's frame. They are
-        -- kept by the link they arrived on now; the old rows were transient.
-        DROP TABLE IF EXISTS ble_reassembly_state;
         CREATE TABLE IF NOT EXISTS ble_reassembly_chunks(
             peer_link         TEXT NOT NULL,
             frame_commitment  BLOB NOT NULL CHECK (length(frame_commitment) = 32),
@@ -2386,6 +2044,38 @@ fn create_schema(conn: &Connection) -> Result<()> {
             partition_pk       BLOB NOT NULL,
             pk_chip            BLOB NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS recovery_prefs(
+            key   TEXT PRIMARY KEY,
+            value BLOB NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS recovery_sync_status(
+            device_id   BLOB NOT NULL PRIMARY KEY,
+            synced      INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS recovered_chain_tips(
+            device_id   BLOB NOT NULL PRIMARY KEY,
+            height      INTEGER NOT NULL,
+            head_hash   BLOB NOT NULL
+        );
+
+        -- P5 bearer-asset reconciliation registry (spec §0.4). Keyed by token_id.
+        -- state: BearerAssetLockState wire tag (1..=6). frontier_cap: reconciled spendable
+        -- cap (used for Reduced). is_dbtc: 1 marks an asset that MUST NOT be reconciled via
+        -- the generic token path (stays LockedRecovery until the dedicated dBTC replay pass).
+        CREATE TABLE IF NOT EXISTS recovery_locked_assets(
+            token_id     BLOB NOT NULL PRIMARY KEY,
+            state        INTEGER NOT NULL,
+            frontier_cap INTEGER NOT NULL DEFAULT 0,
+            is_dbtc      INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS tombstoned_devices(
+            device_id       BLOB NOT NULL PRIMARY KEY,
+            tombstone_hash  BLOB NOT NULL
+        );
         "#
         );
         match res {
@@ -2460,14 +2150,6 @@ pub fn set_setting(key: &str, value: &str) -> Result<()> {
     let arc = get_connection()?;
     let conn = arc.lock().map_err(|e| anyhow!("DB lock poisoned: {e}"))?;
     settings_set(&conn, key, value)
-}
-
-/// Count total processed transactions (inbox items applied).
-pub fn get_transaction_count() -> Result<u64> {
-    let arc = get_connection()?;
-    let conn = arc.lock().map_err(|e| anyhow!("DB lock poisoned: {e}"))?;
-    let count: i64 = conn.query_row("SELECT COUNT(*) FROM transactions", [], |row| row.get(0))?;
-    Ok(u64::try_from(count)?)
 }
 
 // =========================== tests ===========================
@@ -2601,7 +2283,7 @@ mod tests {
         let observed_tip = [0xB2u8; 32];
 
         seed_contact_for_chain_tip_tests(device_id, genesis_hash, "BleCapable", [0x70u8; 32]);
-        update_local_bilateral_chain_tip(&device_id, &local_tip).expect("seed local tip");
+        seed_local_tip(&device_id, &local_tip);
 
         record_observed_remote_chain_tip(
             &device_id,
@@ -2716,7 +2398,7 @@ mod tests {
         let deferred_tip = [0x66u8; 32];
 
         seed_contact_for_chain_tip_tests(device_id, genesis_hash, "BleCapable", target_tip);
-        update_local_bilateral_chain_tip(&device_id, &stale_local).expect("seed stale local");
+        seed_local_tip(&device_id, &stale_local);
         record_observed_remote_chain_tip(
             &device_id,
             &deferred_tip,
@@ -2753,7 +2435,7 @@ mod tests {
         let finalized_tip = [0x22u8; 32];
 
         seed_contact_for_chain_tip_tests(device_id, genesis_hash, "BleCapable", finalized_tip);
-        update_local_bilateral_chain_tip(&device_id, &stale_local_tip).expect("seed local tip");
+        seed_local_tip(&device_id, &stale_local_tip);
         mark_contact_needs_online_reconcile(&device_id).expect("mark reconcile");
 
         restore_finalized_bilateral_chain_tip(&device_id, &finalized_tip)
@@ -3019,7 +2701,7 @@ mod tests {
         let stale_local = [0x04u8; 32];
 
         seed_contact_for_chain_tip_tests(device_id, genesis_hash, "BleCapable", target_tip);
-        update_local_bilateral_chain_tip(&device_id, &stale_local).expect("seed stale local");
+        seed_local_tip(&device_id, &stale_local);
 
         let request = bilateral_tip_sync::TipSyncRequest {
             counterparty_device_id: device_id,
@@ -3127,8 +2809,7 @@ mod tests {
         let next_tip = [0x0Au8; 32];
 
         seed_contact_for_chain_tip_tests(device_id, genesis_hash, "BleCapable", parent_tip);
-        store_pending_online_outbox(&device_id, "msg123", &parent_tip, &next_tip)
-            .expect("insert gate");
+        seed_gate(&device_id, "msg123", &parent_tip, &next_tip);
 
         let request = bilateral_tip_sync::TipSyncRequest {
             counterparty_device_id: device_id,
@@ -3156,99 +2837,6 @@ mod tests {
                 .expect("gate survives the tip advance")
                 .message_id,
             "msg123"
-        );
-    }
-
-    #[test]
-    #[serial]
-    fn test_exact_gate_delete_does_not_kill_newer_gate() {
-        crate::economic_fixtures::use_test_storage_dir();
-        reset_database_for_tests();
-        init_database().expect("init db");
-
-        let device_id = [0xE7u8; 32];
-        let old_parent = [0x10u8; 32];
-        let old_next = [0x11u8; 32];
-        let new_parent = [0x12u8; 32];
-        let new_next = [0x13u8; 32];
-
-        // Insert gate A
-        let genesis = [0xF7u8; 32];
-        seed_contact_for_chain_tip_tests(device_id, genesis, "BleCapable", [0x70u8; 32]);
-        store_pending_online_outbox(&device_id, "old_msg", &old_parent, &old_next)
-            .expect("insert gate A");
-
-        // Replace with gate B (simulates concurrent online send)
-        clear_pending_online_outbox(&device_id).expect("clear A");
-        store_pending_online_outbox(&device_id, "new_msg", &new_parent, &new_next)
-            .expect("insert gate B");
-
-        // Attempt exact-match delete using gate A's identity — should NOT delete gate B
-        let deleted = clear_pending_online_outbox_if_matches(&device_id, &old_parent, &old_next)
-            .expect("exact delete should not error");
-        assert!(!deleted, "old gate identity must not match newer gate");
-
-        // Gate B survives
-        let gate = get_pending_online_outbox(&device_id)
-            .expect("load")
-            .expect("gate exists");
-        assert_eq!(gate.message_id, "new_msg");
-        assert_eq!(gate.parent_tip, new_parent.to_vec());
-        assert_eq!(gate.next_tip, new_next.to_vec());
-    }
-
-    // ============ §5.4 stale-gate decision (clear_stale_pending_online_gate) ============
-    //
-    // The test above pins the storage PRIMITIVE: an exact-match delete carrying a
-    // stale identity refuses. The BLE handler used to ignore that refusal — it
-    // consumed the `Result<bool>` with `if let Err(..)`, so `Ok(false)` read as
-    // success and it cleared the in-memory §5.4 modal lock and admitted the
-    // offline transfer anyway. These pin the DECISION the handler now consumes.
-
-    // ===================== tagged-hash cut deployment preflight =====================
-    //
-    // The drain is a CUT BOUNDARY, not an observation. These pin that the
-    // preflight refuses in both blocking conditions and permits only when both
-    // are clear. Prose in the ADR describes the operator sequence; this is the
-    // part a machine enforces.
-
-    #[test]
-    fn the_cut_preflight_permits_only_a_fully_clear_state() {
-        use crate::storage::client_db::cert_resync::CutPreflight;
-        assert!(CutPreflight::Clear.may_upgrade());
-        assert!(
-            !CutPreflight::OutstandingResyncs(1).may_upgrade(),
-            "a relationship mid-resync cannot complete across the cut — its \
-             in-flight joint statement was derived under the pre-cut digest"
-        );
-        // The node's spool keeps every entry and deduplicates none, so no
-        // spool row has to be drained before the cut.
-    }
-
-    /// ANTI-VACUITY for the B3 arm, and the third of the three B3 checks: a
-    /// relationship that still owes a resync must BLOCK the cut. Its in-flight
-    /// joint statement was derived under the pre-cut digest and cannot be
-    /// completed across it — the two sides would derive different statements.
-    #[test]
-    #[serial]
-    fn an_outstanding_cert_resync_blocks_the_cut() {
-        crate::economic_fixtures::use_test_storage_dir();
-        reset_database_for_tests();
-        init_database().expect("init db");
-
-        let rel = [0x5Au8; 32];
-        crate::storage::client_db::cert_resync::mark_cert_resync_required(&rel)
-            .expect("mark required");
-
-        let outcome = crate::storage::client_db::cert_resync::tagged_hash_cut_preflight()
-            .expect("preflight must not error");
-        assert_eq!(
-            outcome,
-            crate::storage::client_db::cert_resync::CutPreflight::OutstandingResyncs(1)
-        );
-        assert!(
-            !outcome.may_upgrade(),
-            "the cut proceeded while a relationship was mid-resync"
         );
     }
 
@@ -3324,19 +2912,7 @@ mod tests {
         }
     }
 
-    #[test]
-    #[serial]
-    fn the_cut_preflight_is_clear_on_a_quiesced_database() {
-        crate::economic_fixtures::use_test_storage_dir();
-        reset_database_for_tests();
-        init_database().expect("init db");
-
-        assert_eq!(
-            crate::storage::client_db::cert_resync::tagged_hash_cut_preflight()
-                .expect("preflight must not error"),
-            crate::storage::client_db::cert_resync::CutPreflight::Clear
-        );
-    }
+    // ============ §5.4 stale-gate decision (clear_stale_pending_online_gate) ============
 
     /// Only an absent or provably-deleted gate admits. Every ambiguous answer refuses.
     #[test]
@@ -3352,6 +2928,32 @@ mod tests {
             "a gate that changed under the clear must refuse — this is the answer the \
              old code discarded"
         );
+    }
+
+    fn seed_local_tip(device_id: &[u8; 32], tip: &[u8; 32]) {
+        let binding = get_connection().expect("conn");
+        let conn = binding.lock().expect("lock");
+        conn.execute(
+            "UPDATE contacts SET local_bilateral_chain_tip = ?1 WHERE device_id = ?2",
+            rusqlite::params![tip.as_slice(), device_id.as_slice()],
+        )
+        .expect("seed local tip");
+    }
+
+    fn seed_gate(device_id: &[u8; 32], message_id: &str, parent: &[u8; 32], next: &[u8; 32]) {
+        let binding = get_connection().expect("conn");
+        let conn = binding.lock().expect("lock");
+        conn.execute(
+            "INSERT INTO pending_online_outbox (counterparty_device_id, message_id, parent_tip, \
+             next_tip) VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                device_id.as_slice(),
+                message_id,
+                parent.as_slice(),
+                next.as_slice()
+            ],
+        )
+        .expect("insert gate");
     }
 
     /// Finality-barrier staleness: the ONLY thing that keeps a gate alive is an
@@ -3409,8 +3011,7 @@ mod tests {
             reset_database_for_tests();
             init_database().expect("init db");
             seed_contact_for_chain_tip_tests(device_id, next, "BleCapable", [0x70u8; 32]);
-            store_pending_online_outbox(&device_id, "held_msg", &parent, &next)
-                .expect("insert gate");
+            seed_gate(&device_id, "held_msg", &parent, &next);
             seed_outbox_row_for(local, device_id, (parent, next), status, tag);
 
             let outcome =
@@ -3478,17 +3079,11 @@ mod tests {
         let local = [0xE0u8; 32];
 
         let device_id = [0xE8u8; 32];
-        let old_parent = [0x20u8; 32];
-        let old_next = [0x21u8; 32];
         let new_parent = [0x22u8; 32];
         let new_next = [0x23u8; 32];
 
         seed_contact_for_chain_tip_tests(device_id, new_parent, "BleCapable", [0x70u8; 32]);
-        store_pending_online_outbox(&device_id, "old_msg", &old_parent, &old_next)
-            .expect("insert gate A");
-        clear_pending_online_outbox(&device_id).expect("clear A");
-        store_pending_online_outbox(&device_id, "new_msg", &new_parent, &new_next)
-            .expect("insert gate B");
+        seed_gate(&device_id, "new_msg", &new_parent, &new_next);
         seed_outbox_row_for(local, device_id, (new_parent, new_next), "submitted", 0x11);
 
         let outcome = clear_stale_pending_online_gate(&device_id).expect("decision must not error");
@@ -3516,8 +3111,7 @@ mod tests {
         let next = [0x31u8; 32];
 
         seed_contact_for_chain_tip_tests(device_id, [0x32u8; 32], "BleCapable", [0x70u8; 32]);
-        store_pending_online_outbox(&device_id, "settled_msg", &parent, &next)
-            .expect("insert gate");
+        seed_gate(&device_id, "settled_msg", &parent, &next);
         // A fully released send (gc_pending) does not hold the gate.
         seed_outbox_row_for(local, device_id, (parent, next), "gc_pending", 0x12);
 
@@ -3551,7 +3145,7 @@ mod tests {
 
         // Tip already at the gate's TARGET (post-finalization shape).
         seed_contact_for_chain_tip_tests(device_id, next, "BleCapable", [0x70u8; 32]);
-        store_pending_online_outbox(&device_id, "live_msg", &parent, &next).expect("insert gate");
+        seed_gate(&device_id, "live_msg", &parent, &next);
         seed_outbox_row_for(
             local,
             device_id,
@@ -3752,7 +3346,7 @@ mod tests {
         let err = enforce_schema_version(&conn).expect_err("stale schema must fail closed");
         let msg = err.to_string();
         assert!(msg.contains("SCHEMA RESET REQUIRED"), "unexpected: {msg}");
-        assert!(msg.contains("does not migrate"), "unexpected: {msg}");
+        assert!(msg.contains("migrates no version"), "unexpected: {msg}");
     }
 
     /// A populated but UNVERSIONED database predates versioning and is equally

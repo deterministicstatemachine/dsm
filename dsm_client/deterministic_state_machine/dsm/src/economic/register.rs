@@ -190,7 +190,7 @@ fn claim_at(cell: &RootCell) -> impl Fn(&[u8]) -> Option<([u8; 32], RegisteredEc
         root_claim_naming(bytes, cell.cell.key()).map(|claim| {
             let id = match &claim {
                 RegisteredEconomicClaim::SingleRoot(_) => crate::storage_cell::entry_digest(bytes),
-                RegisteredEconomicClaim::ConditionalSofi(c) => {
+                RegisteredEconomicClaim::ConditionalSofi(c, _) => {
                     crate::storage_cell::entry_digest(&c.encode())
                 }
             };
@@ -408,56 +408,58 @@ impl std::error::Error for RegisterResolutionError {}
 /// wiped and reprovisioned on 2026-12-06 (UTC) for SoFi Amendment S40
 /// (owner, 2026-12-06: "We'll wipe it all out. I want it all wiped out, all
 /// the old stuff. We'll start over."), and again on 2026-12-08 (UTC) for
-/// SoFi Amendment S45 (owner, 2026-12-08, of the wipe: "I want it done.").
+/// SoFi Amendment S45 (owner, 2026-12-08, of the wipe: "I want it done."),
+/// and again on 2026-12-14 (UTC) for the economic proof benchmark (owner,
+/// 2026-12-13, wiped clean and redone).
 /// Every member's database was created empty and each minted a NEW
 /// incarnation on first boot; these are the values each logged at that boot,
-/// and the set id they derive (030Y3CP7…) is the one every member logged.
+/// and the set id they derive (17BGQF39…) is the one every member logged.
 /// Their Base32-Crockford renderings are pinned in
 /// `beta_root_register_pins_render_to_the_logged_values`. Nothing from the
 /// GCP provisionings, the 2026-11-10 OVH one (set BE5WR3N1…), the 2026-11-11
 /// one (set 1ANV2W9V…), the 2026-11-16 one (set RDAWE9EY…) or the 2026-12-06
-/// one (set 6J40CM0Q…) carries over:
+/// one (set 6J40CM0Q…) or the 2026-12-08 one (set 030Y3CP7…) carries over:
 /// their incarnations and set ids are retired, and a claim made under them
 /// cannot validate here.
 const BETA_ROOT_REGISTER_MEMBERS: [PinnedMember; 5] = [
     (
         b"dsm-node-1",
         [
-            0xBB, 0xE9, 0x2D, 0x2B, 0xC5, 0x38, 0x70, 0x0C, 0x8D, 0x6B, 0x15, 0x60, 0x9F, 0x7A,
-            0x6E, 0x02, 0x21, 0xB5, 0xBC, 0x0E, 0x2A, 0x12, 0x7C, 0xBE, 0x70, 0xCC, 0xE6, 0x14,
-            0x43, 0x41, 0x3B, 0xB5,
+            0xB2, 0x4F, 0x5B, 0x06, 0x5C, 0xCB, 0x7B, 0xC9, 0xA1, 0x6E, 0x55, 0x89, 0x87, 0xAF,
+            0x43, 0xA8, 0xA3, 0x5C, 0x50, 0x38, 0x31, 0xCA, 0x89, 0xF1, 0xBE, 0xE2, 0x9F, 0x5E,
+            0x3D, 0x68, 0x17, 0x2B,
         ],
     ),
     (
         b"dsm-node-2",
         [
-            0xC0, 0xB2, 0x6A, 0x04, 0x1D, 0xDB, 0x36, 0x31, 0x8A, 0x11, 0x34, 0xDF, 0xCD, 0xC2,
-            0x8C, 0xE9, 0x54, 0x18, 0x92, 0xFF, 0x82, 0x3D, 0x1A, 0x8E, 0x5E, 0xE0, 0xD7, 0xF8,
-            0x11, 0x63, 0xE0, 0x33,
+            0xEC, 0x8D, 0x27, 0xAB, 0x05, 0xE8, 0xB0, 0x5E, 0x6A, 0x5C, 0x40, 0x8F, 0xDA, 0x9C,
+            0x9B, 0xFA, 0xE6, 0x50, 0x5C, 0x85, 0x55, 0xFE, 0xA6, 0xE5, 0x97, 0xEC, 0xA0, 0xA2,
+            0x10, 0x99, 0x3C, 0x24,
         ],
     ),
     (
         b"dsm-node-3",
         [
-            0xCB, 0xE3, 0x22, 0xEE, 0x83, 0xF9, 0x10, 0x1C, 0xE1, 0xB0, 0x94, 0x1A, 0x03, 0x07,
-            0x93, 0x43, 0xB3, 0xE0, 0x37, 0x06, 0x7C, 0xB8, 0x19, 0x9F, 0xC5, 0x8F, 0x56, 0x44,
-            0x85, 0x25, 0x15, 0xFF,
+            0x0C, 0x01, 0x0F, 0xC5, 0xA6, 0x3B, 0xD0, 0xB4, 0x98, 0xFD, 0x5F, 0xD5, 0x16, 0x86,
+            0x25, 0x69, 0x19, 0x21, 0x90, 0x36, 0xDD, 0x95, 0x2D, 0xA2, 0xD0, 0x8C, 0xBE, 0xAC,
+            0x1B, 0x09, 0x9E, 0xA5,
         ],
     ),
     (
         b"dsm-node-4",
         [
-            0x93, 0xBC, 0x06, 0xAA, 0x94, 0xAC, 0x0B, 0x1F, 0x8E, 0x4E, 0x5F, 0x7A, 0xAD, 0xF3,
-            0x31, 0x26, 0x44, 0x6B, 0x0E, 0x8B, 0x7A, 0x10, 0xFF, 0xF5, 0xA0, 0x11, 0x27, 0xA9,
-            0x71, 0x4A, 0x1A, 0x6D,
+            0x25, 0x97, 0xAE, 0x40, 0x78, 0x6C, 0xDD, 0x9A, 0xC7, 0xF6, 0xE6, 0x2B, 0x02, 0x2D,
+            0xB1, 0x28, 0x2E, 0xAB, 0x48, 0x8D, 0x30, 0x79, 0x60, 0x68, 0xC2, 0x19, 0x5C, 0x64,
+            0xC9, 0xA8, 0xAC, 0x5E,
         ],
     ),
     (
         b"dsm-node-5",
         [
-            0x28, 0xF4, 0xB4, 0xCD, 0x69, 0x53, 0x60, 0x6C, 0x6B, 0x34, 0x54, 0x86, 0x92, 0xBD,
-            0x1D, 0x7A, 0x8E, 0x26, 0x37, 0x32, 0x91, 0x69, 0x2A, 0xFE, 0x0F, 0x1D, 0x3C, 0x2B,
-            0x93, 0xC1, 0x56, 0x02,
+            0xE0, 0xA6, 0xA2, 0x6E, 0x8D, 0x01, 0x78, 0xAF, 0x9D, 0xE2, 0xC0, 0xEC, 0xBA, 0x8D,
+            0x28, 0x9B, 0x41, 0x25, 0x80, 0xED, 0x37, 0xC7, 0x2F, 0xCC, 0xCC, 0x8A, 0x8B, 0x8D,
+            0x30, 0x2A, 0xEB, 0xD4,
         ],
     ),
 ];
@@ -565,6 +567,14 @@ pub struct RegisteredEconomicRoot {
     storage_set_id: [u8; 32],
     /// `ClaimRef`: the digest of the exact envelope the claim arrived in.
     claim_ref: [u8; 32],
+    /// The root cell's id of the claim: the entry digest of the exact bytes
+    /// it arrived in. What the claim at the next position names as its
+    /// `parent_claim_ref`.
+    claim_entry: [u8; 32],
+    /// The entry digest of the exact claim at the position before, as this
+    /// claim's signed body names it (`lineage::activation_parent` at
+    /// position 1).
+    parent_claim_ref: [u8; 32],
 }
 
 impl RegisteredEconomicRoot {
@@ -586,7 +596,21 @@ impl RegisteredEconomicRoot {
             admission_manifest_addr: body.admission_manifest_addr,
             storage_set_id: body.root_register_storage_set_id,
             claim_ref: crate::sofi::derive::claim_ref(claim.envelope_bytes()),
+            claim_entry: crate::storage_cell::entry_digest(claim.envelope_bytes()),
+            parent_claim_ref: body.parent_claim_ref,
         }
+    }
+
+    /// The entry digest of the exact claim envelope this root was registered
+    /// in: the root cell's id of it, and what the next claim names.
+    pub fn claim_entry(&self) -> [u8; 32] {
+        self.claim_entry
+    }
+
+    /// The entry digest of the exact claim at the position before, as this
+    /// claim's signed body names it.
+    pub fn parent_claim_ref(&self) -> [u8; 32] {
+        self.parent_claim_ref
     }
 
     /// The digest of the exact claim envelope this root was registered in.
@@ -684,6 +708,7 @@ mod registered_root_construction_tests {
             crate::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
             &d.pk,
             d.att_a,
+            crate::economic::lineage::activation_parent(),
         )
         .unwrap();
         let envelope = sign_economic_root_claim(&body, &d.sk).unwrap();
@@ -778,6 +803,7 @@ mod registered_root_construction_tests {
                 crate::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
                 &squatter.pk,
                 squatter.att_a,
+                crate::economic::lineage::activation_parent(),
             )
             .unwrap(),
             &squatter.sk,

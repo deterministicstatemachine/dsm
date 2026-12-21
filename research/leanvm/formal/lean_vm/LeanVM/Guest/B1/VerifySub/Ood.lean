@@ -62,21 +62,21 @@ abbrev vsAtom288 : Atom :=
     .n (val% «verify_sub» "nxt[10]@2"), .n (val% «verify_sub» "nxt[11]@2"), .n (val% «verify_sub» "nxt[12]@2")] (vsRun 288 13) false false
 
 theorem vs_oodPerm (w268 : WordAt rd σ 8 268) (w271 : WordAt rd σ 9 271)
-    (hn : FsPackOk σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")) 284 dsPowNonce) (h286 : σ (.n (val% «verify_sub» "rate[6]@3")) = 0) (h287 : σ (.n (val% «verify_sub» "rate[7]@3")) = 0)
+    (hn : FsPackOk σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")) 284 dsPowNonce) (h286 : σ (.n (val% «verify_sub» "rate[6]@3")) = 0) (h287 : σ (.n (val% «verify_sub» "rate[7]@3")) = 0)
     (hk : vsAtom288.Holds rd σ) :
     cells13 ((vsRun 288 13).map σ) =
       cellsOfState ((⟨[σ (.n (val% «verify_sub» "nxt[8]@2")), σ (.n (val% «verify_sub» "nxt[9]@2")), σ (.n (val% «verify_sub» "nxt[10]@2")), σ (.n (val% «verify_sub» "nxt[11]@2")), σ (.n (val% «verify_sub» "nxt[12]@2"))],
-        [(σ (.n (val% «verify_sub» "x@9")), dsObserve), (σ (.n (val% «verify_sub» "x@10")), dsObserve)]⟩ : Fs).nonceState (σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")))) false := by
+        [(σ (.n (val% «verify_sub» "x@9")), dsObserve), (σ (.n (val% «verify_sub» "x@10")), dsObserve)]⟩ : Fs).nonceState (σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")))) false := by
   obtain ⟨-, -, hc⟩ := keccakA_perm hk
   have c0 := wordAt_cells w268
   have c1 := wordAt_cells w271
   have c2 := fsPackT_cells hn
   have e : (⟨[σ (.n (val% «verify_sub» "nxt[8]@2")), σ (.n (val% «verify_sub» "nxt[9]@2")), σ (.n (val% «verify_sub» "nxt[10]@2")), σ (.n (val% «verify_sub» "nxt[11]@2")), σ (.n (val% «verify_sub» "nxt[12]@2"))],
-      [(σ (.n (val% «verify_sub» "x@9")), dsObserve), (σ (.n (val% «verify_sub» "x@10")), dsObserve)]⟩ : Fs).nonceState (σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) =
-      permOf (rateOf [(σ (.n (val% «verify_sub» "x@9")), dsObserve), (σ (.n (val% «verify_sub» "x@10")), dsObserve), (σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")), dsPowNonce)] ++
+      [(σ (.n (val% «verify_sub» "x@9")), dsObserve), (σ (.n (val% «verify_sub» "x@10")), dsObserve)]⟩ : Fs).nonceState (σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) =
+      permOf (rateOf [(σ (.n (val% «verify_sub» "x@9")), dsObserve), (σ (.n (val% «verify_sub» "x@10")), dsObserve), (σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")), dsPowNonce)] ++
         [σ (.n (val% «verify_sub» "nxt[8]@2")), σ (.n (val% «verify_sub» "nxt[9]@2")), σ (.n (val% «verify_sub» "nxt[10]@2")), σ (.n (val% «verify_sub» "nxt[11]@2")), σ (.n (val% «verify_sub» "nxt[12]@2"))]) := by
     simp [Fs.nonceState, Fs.absorb, Fs.perm, rateScalars]
-  have hl : rateOf [(σ (.n (val% «verify_sub» "x@9")), dsObserve), (σ (.n (val% «verify_sub» "x@10")), dsObserve), (σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")), dsPowNonce)] ++
+  have hl : rateOf [(σ (.n (val% «verify_sub» "x@9")), dsObserve), (σ (.n (val% «verify_sub» "x@10")), dsObserve), (σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")), dsPowNonce)] ++
       [σ (.n (val% «verify_sub» "nxt[8]@2")), σ (.n (val% «verify_sub» "nxt[9]@2")), σ (.n (val% «verify_sub» "nxt[10]@2")), σ (.n (val% «verify_sub» "nxt[11]@2")), σ (.n (val% «verify_sub» "nxt[12]@2"))] =
       List.map σ [.n (val% «verify_sub» "rate[0]@3"), .n (val% «verify_sub» "rate[1]@3"), .n (val% «verify_sub» "rate[2]@3"), .n (val% «verify_sub» "rate[3]@3"), .n (val% «verify_sub» "rate[4]@3"), .n (val% «verify_sub» "rate[5]@3"), .n (val% «verify_sub» "rate[6]@3"), .n (val% «verify_sub» "rate[7]@3"), .n (val% «verify_sub» "nxt[8]@2"), .n (val% «verify_sub» "nxt[9]@2"),
         .n (val% «verify_sub» "nxt[10]@2"), .n (val% «verify_sub» "nxt[11]@2"), .n (val% «verify_sub» "nxt[12]@2")] := by
@@ -115,10 +115,10 @@ theorem vsOodT_holds {κ : ℕ} (hκ : κ ≤ 32) (hκw : winTabBits ≤ κ) (L 
     ∃ (z : List E) (v nn : E),
       RunsTo (readOod m) ⟨[σ (.n (val% «verify_sub» "nxt[8]@2")), σ (.n (val% «verify_sub» "nxt[9]@2")), σ (.n (val% «verify_sub» "nxt[10]@2")), σ (.n (val% «verify_sub» "nxt[11]@2")), σ (.n (val% «verify_sub» "nxt[12]@2"))],
           [(σ (.n (val% «verify_sub» "x@9")), dsObserve), (σ (.n (val% «verify_sub» "x@10")), dsObserve)]⟩
-        [σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")), v] (fun x ↦ eqEval z x, v)
+        [σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")), v] (fun x ↦ eqEval z x, v)
         ⟨[σ (.n (val% «verify_sub» "fs0@1")), σ (.n (val% «verify_sub» "fs1@1")), σ (.n (val% «verify_sub» "fs2@1")), σ (.n (val% «verify_sub» "fs3@1")), σ (.n (val% «verify_sub» "fs4@1"))], [(v, dsObserve)]⟩ ∧
       z.length = m ∧ ReadsAt L.read (σ (.n (val% «verify_sub» "ood_z"))) z ∧ ReadsAt L.read (σ (.n (val% «verify_sub» "ood_value"))) [v] ∧
-      LoadHolds L.read (σ (.n (val% «verify_sub» "stream"))) 10 (σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) ∧ σ (.n (val% «verify_sub» "word0~9")) = σ (.n (val% «verify_sub» "stream")) * gen ^ 11 ∧
+      LoadHolds L.read (σ (.n (val% «verify_sub» "stream"))) 10 (σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) ∧ σ (.n (val% «verify_sub» "word0~9")) = σ (.n (val% «verify_sub» "stream")) * gen ^ 11 ∧
       LoadHolds L.read (σ (.n (val% «verify_sub» "word0~9"))) 0 v ∧ LoadHolds L.read (σ (.n (val% «verify_sub» "word0~9"))) 1 nn ∧
       [σ (.n (val% «verify_sub» "word0")), σ (.n (val% «verify_sub» "pow_word")), σ (.n (val% «verify_sub» "fs0@2")), σ (.n (val% «verify_sub» "fs1@2")), σ (.n (val% «verify_sub» "fs2@2")), σ (.n (val% «verify_sub» "fs3@2")), σ (.n (val% «verify_sub» "fs4@2")),
           σ (.n (val% «verify_sub» "cursor@1"))] =
@@ -139,7 +139,7 @@ theorem vsOodT_holds {κ : ℕ} (hκ : κ ≤ 32) (hκw : winTabBits ≤ κ) (L 
   obtain ⟨hg, -, ⟨j, hj, hj278, hsp⟩, -, e311, m312, hom, hn'⟩ := h
   -- the nonce's permutation
   have hc := vs_oodPerm w268 w271 hn h286 h287 hk
-  obtain ⟨S, hS⟩ : ∃ S, (vsRootFs σ).nonceState (σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) = S := ⟨_, rfl⟩
+  obtain ⟨S, hS⟩ : ∃ S, (vsRootFs σ).nonceState (σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) = S := ⟨_, rfl⟩
   rw [hS] at hc
   have e288 : σ (.n (val% «verify_sub» "nxt[0]@3")) = cellsOfState S false 0 := congrFun hc 0
   have e289 : σ (.n (val% «verify_sub» "nxt[1]@3")) = cellsOfState S false 1 := congrFun hc 1
@@ -151,14 +151,14 @@ theorem vsOodT_holds {κ : ℕ} (hκ : κ ≤ 32) (hκw : winTabBits ≤ κ) (L 
   have hcapS : [σ (.n (val% «verify_sub» "nxt[8]@3")), σ (.n (val% «verify_sub» "nxt[9]@3")), σ (.n (val% «verify_sub» "nxt[10]@3")), σ (.n (val% «verify_sub» "nxt[11]@3")), σ (.n (val% «verify_sub» "nxt[12]@3"))] = capOf S := by
     rw [capOf, e296, e297, e298, e299, e300]
   -- the grind
-  have hwt : WinTabs L.read (σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s1#1"))) := by rw [h302]; exact winTabs_of_expWinTab hwin
+  have hwt : WinTabs L.read (σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s1#1"))) := by rw [h302]; exact winTabs_of_expWinTab hwin
   obtain ⟨-, hpow⟩ := (grind_check_holds 15 (by decide) hκ hκw L _ _ hwt []).1 (hC _ _ _ hg)
-  have hok : powOk 15 (Keccak.lane ((vsRootFs σ).nonceState (σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")))) 2) = true := by
-    refine ((grindOk_iff (s := vsRootFs σ) (bits := 15) (by decide) (σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")))).2 ?_).resolve_left
+  have hok : powOk 15 (Keccak.lane ((vsRootFs σ).nonceState (σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")))) 2) = true := by
+    refine ((grindOk_iff (s := vsRootFs σ) (bits := 15) (by decide) (σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0")))).2 ?_).resolve_left
       (by decide)
     rw [hS, ← e289]
     exact hpow
-  have hG := runsToG_grind (bits := Whir.oodGrindingBits) (by decide) (vsRootFs σ) (σ (.n (val% «verify_sub» "s38.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) hok
+  have hG := runsToG_grind (bits := Whir.oodGrindingBits) (by decide) (vsRootFs σ) (σ (.n (val% «verify_sub» "s39.i0:fs_grind_squeeze.s0.e.s0.e.s0#0"))) hok
   rw [hS] at hG
   have h303 : σ (.n (val% «verify_sub» "nxt[0]@3")) = challengeOf S := by rw [e288, Keccak.challengeOf_cells]
   -- the point

@@ -120,14 +120,6 @@ impl MerkleTree {
         tree
     }
 
-    /// Create a new empty Merkle tree
-    pub fn new_empty() -> Self {
-        MerkleTree {
-            root: None,
-            leaves: Vec::new(),
-        }
-    }
-
     /// Add a leaf to the tree and rebuild
     pub fn add_leaf(&mut self, leaf_hash: [u8; 32]) {
         self.leaves.push(leaf_hash);

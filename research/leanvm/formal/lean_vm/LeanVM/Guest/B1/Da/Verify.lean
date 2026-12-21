@@ -69,6 +69,7 @@ theorem b_stepW {C : CallRel} {Vm : FrameMap} (hVm : UnfoldsV rd C Vm) {x : E} {
   rw [hpar, hN] at hps
   simp only [List.tail_cons, List.map_cons, List.map_nil, List.cons.injEq, and_true] at hps
   obtain ⟨-, h2, h3⟩ := hps
+  unfold hasCall at hcall
   have c := call_of_flat hall hcall
   simp only [List.map_cons, List.map_nil] at c
   rw [h2] at c

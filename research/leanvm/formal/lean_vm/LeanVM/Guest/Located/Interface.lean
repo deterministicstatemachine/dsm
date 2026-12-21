@@ -37,7 +37,8 @@ call's frame (`unfoldsV_RL`), so a statement for every such `C` and `V` gives on
 decoded witness. `MainSoundV bytecode W` is that statement for `main`, with the witness
 `W σ rd V` (B1-f's `decWitV σ rd V piOf`, with B1-d's child proof `piOf`): on a memory image whose
 public input cells hold the digest `D`, a run of `main`'s body over `C` gives the seed
-`decSeed σ` and the statement `decStmt σ rd` of digest `D`, and `W σ rd V` holds them.
+`decSeed σ` and the statement `decStmt σ rd` of digest `D`, its vault chains the Rust's
+(`NodeStatement.VaultsWellFormed`), and `W σ rd V` holds them.
 -/
 
 namespace LeanVM.Guest.Located
@@ -61,7 +62,8 @@ theorem unfoldsV_RL {κ : ℕ} (L : MemoryImage κ) : UnfoldsV L.read (RLg L) (f
 /-- **`main`, soundly, its witness `W σ rd V`, over any call relation that unfolds along a frame
 map** (B1-f's `main_sound_V bytecode piOf`, `W σ rd V = decWitV σ rd V piOf`): on a memory image
 whose public input cells hold the digest `D`, every run of `main`'s body over `C` gives the seed
-`decSeed σ` and the statement `decStmt σ rd` of digest `D`, which `W σ rd V` holds. -/
+`decSeed σ` and the statement `decStmt σ rd` of digest `D`, its vault chains the Rust's, which
+`W σ rd V` holds (`ExplainsPublicInput`'s three parts). -/
 def MainSoundV (bytecode : List K) (W : Val → Reader → FrameMap → NodeWitness) : Prop :=
   bytecode.length = 2 ^ bytecodeVars →
   ∀ (rd : Reader), MemOk rd → ∀ (C : CallRel) (V : FrameMap), UnfoldsV rd C V →
@@ -69,7 +71,7 @@ def MainSoundV (bytecode : List K) (W : Val → Reader → FrameMap → NodeWitn
   ∀ (D : Digest) (σ : Val), LoadHolds rd 1 0 (digestHalves D).1 →
     LoadHolds rd 1 1 (digestHalves D).2 →
     Stmt.HoldsList C rd σ Data.core0.body False (fun rs => rs = []) →
-      statementDigest (decSeed σ) (decStmt σ rd) = D ∧
+      statementDigest (decSeed σ) (decStmt σ rd) = D ∧ (decStmt σ rd).VaultsWellFormed ∧
         NodeRelation bytecode (decSeed σ) (decStmt σ rd) (W σ rd V)
 
 end

@@ -55,9 +55,10 @@ theorem layoutLite_stackLog (layout : Verifier.Layout) :
     (layoutLite layout).stackLog = layout.stackLog :=
   rfl
 
-/-- `Layout.placement` on the lighter layout. -/
+/-- The placement of a column's first piece, on the lighter layout (a memory column's one piece,
+as `memoryImage` reads it). -/
 @[expose] def LayoutLite.placement (layout : LayoutLite) (column : ℕ) : Placement :=
-  (layout.placements.getD column none).getD default
+  ((layout.pieces.getD column []).headD default).placement
 
 /-- `memoryImage` on the lighter layout. -/
 @[expose] def memoryImageLite (layout : LayoutLite) {μ : ℕ} (q : Vector K (2 ^ μ)) :

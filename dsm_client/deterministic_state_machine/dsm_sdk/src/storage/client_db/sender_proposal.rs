@@ -99,17 +99,10 @@ fn row_to_proposal(row: &rusqlite::Row) -> rusqlite::Result<SenderOnlineProposal
     })
 }
 
-/// Insert a fresh proposal (status `proposed`). Idempotent for the identical
-/// identity; FAILS CLOSED if a DIFFERENT proposal already consumed this
-/// (relationship, canonical_parent) — one canonical step yields exactly one
-/// proposal.
-pub fn insert_sender_proposal(p: &SenderOnlineProposal) -> Result<()> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|e| e.into_inner());
-    insert_sender_proposal_with_conn(&conn, p)
-}
-
-/// Same insert, INSIDE a caller-owned transaction.
+/// Insert a fresh proposal, INSIDE a caller-owned transaction. Idempotent for
+/// the identical identity; FAILS CLOSED if a DIFFERENT proposal already
+/// consumed this (relationship, canonical_parent) — one canonical step yields
+/// exactly one proposal.
 ///
 /// defect zero: the proposal is committed together with the canonical
 /// advance, the gate, the pending EK head, and the outbox row — one
@@ -181,24 +174,6 @@ pub fn insert_sender_proposal_with_conn(
     Ok(())
 }
 
-pub fn get_sender_proposal(
-    relationship_key: &[u8; 32],
-    canonical_parent: &[u8; 32],
-) -> Result<Option<SenderOnlineProposal>> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|e| e.into_inner());
-    Ok(conn
-        .query_row(
-            &format!(
-                "SELECT {COLS} FROM sender_online_proposal \
-                 WHERE relationship_key = ?1 AND canonical_parent = ?2"
-            ),
-            params![relationship_key.as_slice(), canonical_parent.as_slice()],
-            row_to_proposal,
-        )
-        .optional()?)
-}
-
 /// This device's own send on `relationship_key` still awaiting its finality:
 /// proposed or submitted, not yet finalized. The relationship's gate admits
 /// one at a time, so there is at most one.
@@ -267,33 +242,13 @@ pub fn get_sender_proposal_by_commitment(
 }
 
 /// Terminally finalize by canonical identity — the reply window keys off the
-/// canonical step, not the wire message id. Idempotent: a second call after
-/// finalization returns `Ok(false)`.
-/// Finalize by canonical identity INSIDE a caller-owned transaction
+/// canonical step, not the wire message id — INSIDE a caller-owned transaction
 /// (§16.6 defect 1). Idempotent: a second call after finalization is `false`.
 pub fn mark_sender_proposal_finalized_by_canonical_with_conn(
     conn: &rusqlite::Connection,
     relationship_key: &[u8; 32],
     canonical_parent: &[u8; 32],
 ) -> Result<bool> {
-    let n = conn.execute(
-        "UPDATE sender_online_proposal SET status = ?3
-         WHERE relationship_key = ?1 AND canonical_parent = ?2 AND status != ?3",
-        params![
-            relationship_key.as_slice(),
-            canonical_parent.as_slice(),
-            PROPOSAL_FINALIZED
-        ],
-    )?;
-    Ok(n > 0)
-}
-
-pub fn mark_sender_proposal_finalized_by_canonical(
-    relationship_key: &[u8; 32],
-    canonical_parent: &[u8; 32],
-) -> Result<bool> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|e| e.into_inner());
     let n = conn.execute(
         "UPDATE sender_online_proposal SET status = ?3
          WHERE relationship_key = ?1 AND canonical_parent = ?2 AND status != ?3",
@@ -395,50 +350,27 @@ pub fn mark_sender_proposal_submitted_if_proposed(
     Ok(n > 0)
 }
 
-pub fn mark_sender_proposal_rolled_back(
-    relationship_key: &[u8; 32],
-    canonical_parent: &[u8; 32],
-) -> Result<bool> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|e| e.into_inner());
-    let n = conn.execute(
-        "UPDATE sender_online_proposal SET status = ?3
-         WHERE relationship_key = ?1 AND canonical_parent = ?2 AND status != ?4",
-        params![
-            relationship_key.as_slice(),
-            canonical_parent.as_slice(),
-            PROPOSAL_ROLLED_BACK,
-            PROPOSAL_FINALIZED,
-        ],
-    )?;
-    Ok(n > 0)
-}
-
-/// Rollback marking by (relationship, tx_id) — the rollback path knows the
-/// wallet transaction, not the canonical parent. Never touches `finalized`.
-pub fn mark_sender_proposals_rolled_back_for_tx(
-    relationship_key: &[u8; 32],
-    tx_id: &str,
-) -> Result<usize> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|e| e.into_inner());
-    let n = conn.execute(
-        "UPDATE sender_online_proposal SET status = ?3
-         WHERE relationship_key = ?1 AND tx_id = ?2 AND status != ?4",
-        params![
-            relationship_key.as_slice(),
-            tx_id,
-            PROPOSAL_ROLLED_BACK,
-            PROPOSAL_FINALIZED,
-        ],
-    )?;
-    Ok(n)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use serial_test::serial;
+
+    fn insert_sender_proposal(p: &SenderOnlineProposal) -> Result<()> {
+        let binding = get_connection()?;
+        let conn = binding.lock().expect("lock");
+        insert_sender_proposal_with_conn(&conn, p)
+    }
+
+    fn mark_finalized(p: &SenderOnlineProposal) -> bool {
+        let binding = get_connection().unwrap();
+        let conn = binding.lock().expect("lock");
+        mark_sender_proposal_finalized_by_canonical_with_conn(
+            &conn,
+            &p.relationship_key,
+            &p.canonical_parent,
+        )
+        .unwrap()
+    }
 
     fn fixture() -> SenderOnlineProposal {
         SenderOnlineProposal {
@@ -489,20 +421,9 @@ mod tests {
         assert_eq!(loaded.status, PROPOSAL_SUBMITTED);
         assert_eq!(loaded.canonical_child, p.canonical_child);
 
-        // Finalize only from submitted; rolled_back refused after finalize.
-        assert!(mark_sender_proposal_finalized_by_canonical(
-            &p.relationship_key,
-            &p.canonical_parent
-        )
-        .unwrap());
-        assert!(!mark_sender_proposal_finalized_by_canonical(
-            &p.relationship_key,
-            &p.canonical_parent
-        )
-        .unwrap());
-        assert!(
-            !mark_sender_proposal_rolled_back(&p.relationship_key, &p.canonical_parent).unwrap()
-        );
+        // Finalization is idempotent: a second call finds nothing to finalize.
+        assert!(mark_finalized(&p));
+        assert!(!mark_finalized(&p));
     }
 
     /// A ROLLED_BACK proposal must not permanently block the canonical parent it
@@ -516,11 +437,8 @@ mod tests {
         crate::storage::client_db::init_database().unwrap();
 
         let mut p = fixture();
+        p.status = PROPOSAL_ROLLED_BACK.into();
         insert_sender_proposal(&p).unwrap();
-        // Abandon it.
-        assert!(
-            mark_sender_proposal_rolled_back(&p.relationship_key, &p.canonical_parent).unwrap()
-        );
 
         // A DIFFERENT proposal at the SAME (relationship, canonical_parent) — a
         // legitimate retry — is now accepted, superseding the rolled-back one.
@@ -529,7 +447,7 @@ mod tests {
         p.status = PROPOSAL_PROPOSED.into();
         insert_sender_proposal(&p).expect("retry supersedes a rolled-back proposal");
 
-        let loaded = get_sender_proposal(&p.relationship_key, &p.canonical_parent)
+        let loaded = get_sender_proposal_by_commitment(&p.commitment)
             .unwrap()
             .unwrap();
         assert_eq!(loaded.canonical_child, [0x7Bu8; 32]);

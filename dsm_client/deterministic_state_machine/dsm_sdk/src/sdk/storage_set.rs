@@ -329,7 +329,7 @@ mod tests {
             .expect("the beta network is provisioned");
         assert_eq!(
             crate::util::text_id::encode_base32_crockford(&profile.storage_set_id),
-            "030Y3CP7GAWXX1HF4RKC3YPDR7C8TFSVKACZKTC72TD6QQ87CAE0",
+            "17BGQF39AS9GDD8HT85JEZVRDHXRV6X4SC2KZ5JSXNK1RFHJ1ZP0",
             "core's derivation must equal what all five provisioned members logged"
         );
     }
@@ -354,7 +354,7 @@ mod tests {
             .expect("the bundled env config resolves the pinned beta set");
         assert_eq!(
             crate::util::text_id::encode_base32_crockford(&set.id()),
-            "030Y3CP7GAWXX1HF4RKC3YPDR7C8TFSVKACZKTC72TD6QQ87CAE0"
+            "17BGQF39AS9GDD8HT85JEZVRDHXRV6X4SC2KZ5JSXNK1RFHJ1ZP0"
         );
     }
 
@@ -363,23 +363,23 @@ mod tests {
         let logged = [
             (
                 "dsm-node-1",
-                "QFMJTAY571R0S3BB2NG9YYKE08GVBF0E5897SFKGSKK18GT17ETG",
+                "P97NP1JWSDXWK8BEAP4RFBT3N2HNRM1R6758KWDYWAFNWFB82WNG",
             ),
             (
                 "dsm-node-2",
-                "R2S6M10XVCV332GH6KFWVGMCX5A1H4QZG8YHN3JYW3BZG4B3W0SG",
+                "XJ6JFAR5X2R5WTJW827XN74VZBK50Q45AQZADSCQXJGA444S7GJ0",
             ),
             (
                 "dsm-node-3",
-                "SFHJ5VM3Z481SRDGJGD061WK8ESY0DR6FJW1K7Y5HXB491952QZG",
+                "1G0GZHD67F8B967XBZAHD1H5D4CJ341PVPAJV8PGHJZAR6R9KTJG",
             ),
             (
                 "dsm-node-4",
-                "JEY0DAMMNG5HZ3JEBXXAVWSH4S26P3MBF88FZXD024KTJWAA39PG",
+                "4PBTWG3RDKESNHZPWRNG4BDH50QAPJ4D61WP0T6235E69JD8NHF0",
             ),
             (
                 "dsm-node-5",
-                "53TB9KB9ADG6RTSMAJ395F8XFA72CDSJJ5MJNZGF3MY2Q4Y1AR10",
+                "W2KA4VMD05WAZ7F2R3PBN398KD0JB07D6Z3JZK6CHA5RTC1AXFA0",
             ),
         ];
         let pinned = dsm::economic::register::pinned_root_register_members(b"dsm-testnet")

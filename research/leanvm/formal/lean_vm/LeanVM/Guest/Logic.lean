@@ -10,6 +10,7 @@ module
 
 public import LeanVM.Guest.Code
 public import LeanVM.Semantics.KeccakCells
+public import LeanVM.Semantics.Blake3Cells
 
 /-!
 # The program logic
@@ -76,6 +77,12 @@ def Holds (pc : ℕ) (fp : K) : OffsetInstruction → Prop
       (∀ c : Fin 13, c.val < outCells.cellCount →
         L.read (fp * addressOfIndex (out + c.val)) = some (output c)) ∧
       KeccakCellsRelation input inOdd output outOdd outCells
+  | .blake3 m0 m1 m2 m3 cv out md x y w => ∃ input output : Fin 13 → E,
+      (∀ c : Fin 13, L.read (fp * addressOfIndex (blake3InOff m0 m1 m2 m3 cv md x y w c.val)) =
+        some (input c)) ∧
+      (∀ c : Fin 13, c.val < 2 →
+        L.read (fp * addressOfIndex (out + c.val)) = some (output c)) ∧
+      Blake3CellsRelation input output
 
 /-- What a `JUMP fp[oc], fp[od], fp[of]` at `(g^pc, fp)` checks, and where it goes. -/
 def JumpsTo (pc : ℕ) (fp : K) (oc od of : ℕ) (r : Registers K) : Prop :=
@@ -169,6 +176,14 @@ theorem execute_iff_holds {pc : ℕ} {fp : K} {ins : OffsetInstruction} (hj : in
   | keccak m0 m1 m2 m3 tail b8 cap out inOdd outOdd outCells =>
     rw [OffsetInstruction.toLeanIsaInstruction, execute_keccak_eq_some_iff, hnext]
     simp only [Holds, keccakInOffset_gpow, keccakOutOffset_gpow]
+    constructor
+    · rintro ⟨input, output, hin, hout, hk, rfl⟩
+      exact ⟨⟨input, output, hin, hout, hk⟩, rfl⟩
+    · rintro ⟨⟨input, output, hin, hout, hk⟩, rfl⟩
+      exact ⟨input, output, hin, hout, hk, rfl⟩
+  | blake3 m0 m1 m2 m3 cv out md x y w =>
+    rw [OffsetInstruction.toLeanIsaInstruction, execute_blake3_eq_some_iff, hnext]
+    simp only [Holds, blake3InOffset_gpow, keccakOutOffset_gpow]
     constructor
     · rintro ⟨input, output, hin, hout, hk, rfl⟩
       exact ⟨⟨input, output, hin, hout, hk⟩, rfl⟩

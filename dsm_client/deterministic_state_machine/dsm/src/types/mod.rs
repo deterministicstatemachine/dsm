@@ -16,8 +16,6 @@
 //! - [`crypto_error`] — Cryptographic operation errors
 //! - [`serialization`] — Protobuf serialization helpers
 //! - [`proto`] — Generated protobuf types (from `dsm_app.proto`)
-//! - [`ui_error`] — UI-facing error mappings
-//! - [`unified_error`] — Cross-layer error adaptation
 
 pub mod contact_types;
 pub mod crypto_error;
@@ -36,8 +34,6 @@ pub mod state_types;
 pub(crate) mod step_fixture; // real identities, real steps and their receipts, for tests
 pub mod step_transition; // every leaf one step writes, proven against its pre-root
 pub mod token_types;
-pub mod ui_error;
-pub mod unified_error;
 // Re-export correctly named types
 pub use contact_types::DsmVerifiedContact;
 pub use identifiers::{Entropy, GenesisHash, NodeId, SessionId, Signature, TransactionId, VaultId}; // New type-safe identifiers

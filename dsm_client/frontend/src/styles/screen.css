@@ -1279,3 +1279,6 @@ label.sb-btn.is-disabled { opacity: 0.45; pointer-events: none; }
 @media (prefers-reduced-motion: reduce) {
   .home-mail-envelope { animation: none; }
 }
+
+/* Held still while a proof runs on this device (proof.busy, from the SDK). */
+html[data-proof-busy] .home-mail-envelope { animation-play-state: paused; }

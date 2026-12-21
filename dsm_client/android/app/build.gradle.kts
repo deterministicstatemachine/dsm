@@ -46,6 +46,12 @@ fun promptForKeyPassword(alias: String): String? {
     return String(passwordChars).trim().ifEmpty { null }
 }
 
+// `-PdsmTestApp=test` builds a separate test wallet (com.dsm.wallet.test) that installs
+// beside the real one: its own data, keystore entries and providers (all per package),
+// its own name and icon, and its own Bluetooth service and advertisement, so it never
+// finds or links to the real wallet nearby.
+val dsmTestApp = (findProperty("dsmTestApp") as String?) == "test"
+
 plugins {
     id("com.android.application")
     kotlin("android")
@@ -78,6 +84,11 @@ android {
         targetSdk = 35
         versionCode = 5
         versionName = "0.1.1-beta.5"
+
+        buildConfigField("String", "DSM_BLE_SERVICE_UUID", "\"8e7f1002-7c07-4f3f-9b32-7bf3ba6c2a01\"")
+        buildConfigField("String", "DSM_BLE_TX_REQUEST_UUID", "\"8e7f0002-7c07-4f3f-9b32-7bf3ba6c2a01\"")
+        buildConfigField("String", "DSM_BLE_TX_RESPONSE_UUID", "\"8e7f0003-7c07-4f3f-9b32-7bf3ba6c2a01\"")
+        buildConfigField("int", "DSM_BLE_MAGIC_LAST", "0x01")
 
         // Instrumentation runner for androidTest
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -135,6 +146,14 @@ android {
         debug {
             // keep symbols default; avoid AGP version fragility here
             isMinifyEnabled = false
+            if (dsmTestApp) {
+                applicationIdSuffix = ".test"
+                versionNameSuffix = "-test"
+                buildConfigField("String", "DSM_BLE_SERVICE_UUID", "\"8e7f1002-7c07-4f3f-9b32-7bf3ba6c2a7e\"")
+                buildConfigField("String", "DSM_BLE_TX_REQUEST_UUID", "\"8e7f0002-7c07-4f3f-9b32-7bf3ba6c2a7e\"")
+                buildConfigField("String", "DSM_BLE_TX_RESPONSE_UUID", "\"8e7f0003-7c07-4f3f-9b32-7bf3ba6c2a7e\"")
+                buildConfigField("int", "DSM_BLE_MAGIC_LAST", "0x54")
+            }
         }
         release {
             isMinifyEnabled = true
@@ -212,6 +231,9 @@ android {
             proto {
                 srcDir("../../../proto")
             }
+        }
+        if (dsmTestApp) {
+            getByName("debug").res.srcDir("src/dsmtest/res")
         }
     }
 
@@ -384,7 +406,40 @@ val refreshDsmJniLibs = tasks.register("refreshDsmJniLibs") {
     }
     outputs.dir(appJniLibs)
 
+    // The prover of proof-carrying acceptance (dsm_sdk feature econ-proof, DSM Amendment A47) is in every wallet:
+    // without it no receiver accepts the wallet's payments. Gradle packages whatever cargo-ndk last built, so the
+    // library itself is checked: the prover's debit-objects namespace is in its bytes exactly when the prover was
+    // built in (the carry-record namespace is not a marker: every build reads carries). Every build, the test wallet
+    // and the wallet alike, refuses a library without it.
+    val econProofMarker = "DSM/economic-proof/debit-objects/v1".toByteArray(Charsets.US_ASCII)
+
     doLast {
+        // The offset of `needle` in `f`, or -1 when it is not there.
+        fun findBytes(f: File, needle: ByteArray): Long {
+            val chunk = 1 shl 20
+            val buf = ByteArray(chunk + needle.size - 1)
+            var kept = 0
+            var base = 0L
+            f.inputStream().use { inp ->
+                var n = inp.read(buf, kept, chunk)
+                while (n > 0) {
+                    val filled = kept + n
+                    var i = 0
+                    while (i + needle.size <= filled) {
+                        var j = 0
+                        while (j < needle.size && buf[i + j] == needle[j]) j++
+                        if (j == needle.size) return base + i
+                        i++
+                    }
+                    kept = minOf(needle.size - 1, filled)
+                    System.arraycopy(buf, filled - kept, buf, 0, kept)
+                    base += (filled - kept).toLong()
+                    n = inp.read(buf, kept, chunk)
+                }
+            }
+            return -1L
+        }
+
         fun sha256Hex(f: File): String {
             val md = MessageDigest.getInstance("SHA-256")
             f.inputStream().use { inp ->
@@ -408,6 +463,15 @@ val refreshDsmJniLibs = tasks.register("refreshDsmJniLibs") {
                 )
             }
 
+            val econProof = findBytes(src, econProofMarker) >= 0
+            if (!econProof) {
+                throw GradleException(
+                    "$src was built without the prover of proof-carrying acceptance (dsm_sdk feature econ-proof): " +
+                    "no receiver would accept this wallet's payments.\n(hint: cd crates/dsm-android-anchor && " +
+                    "cargo ndk -t $abi --platform 26 build --release --features on_device_installs)"
+                )
+            }
+
             // Copy to app-level jniLibs (what gets packaged)
             val appDst = File(File(appJniLibs, abi), "libdsm_sdk.so")
             appDst.parentFile.mkdirs()
@@ -425,7 +489,9 @@ val refreshDsmJniLibs = tasks.register("refreshDsmJniLibs") {
             }
 
             val digest = sha256Hex(appDst)
-            logger.lifecycle("[DSM JNI] Refreshed $abi/libdsm_sdk.so from ${src.parentFile} sha256=$digest")
+            logger.lifecycle(
+                "[DSM JNI] Refreshed $abi/libdsm_sdk.so from ${src.parentFile} sha256=$digest econ-proof=$econProof"
+            )
         }
     }
 }
@@ -452,6 +518,14 @@ afterEvaluate {
     }
     mergeJniTasks.configureEach {
         dependsOn(refreshDsmJniLibs)
+    }
+    // The test wallet is a debug build: its release variant would be com.dsm.wallet carrying the benchmark.
+    if (dsmTestApp) {
+        mergeJniTasks.matching { it.name.contains("Release") }.configureEach {
+            doFirst {
+                throw GradleException("-PdsmTestApp=test builds the debug test wallet only, never a release")
+            }
+        }
     }
     // Bind a sanity check at config time — Gradle resolves matching{}
     // lazily, so we have to force evaluation to count matches. Reading

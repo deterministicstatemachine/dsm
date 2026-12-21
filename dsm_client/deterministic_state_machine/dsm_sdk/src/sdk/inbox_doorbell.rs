@@ -303,6 +303,8 @@ pub(crate) async fn put_up_at(
     };
     let url = format!("{}/api/v2/b0x/doorbell", endpoint.trim_end_matches('/'));
     log::info!("[node request] POST {url} -> sent (doorbell)");
+    #[cfg(feature = "econ-proof")]
+    crate::sdk::econ_proof::meter::node_request(&format!("POST {url} (doorbell)"));
     let answer = client
         .post(&url)
         .header("Content-Type", "application/protobuf")

@@ -488,7 +488,7 @@ theorem walk_dispatchZ (H : WH L j fp X segs wJ wenv σ es vs kfps hdr ck) (v : 
     simp
   set n := (calls ebef).length with hn
   have hci : (calls es)[n]? = some ⟨fs[k], args, rets, true⟩ := by rw [hes2]; exact calls_at rfl
-  obtain ⟨s0, hs0, hq0, hr0, ht0⟩ := siteOk_spec hsite
+  obtain ⟨s0, hs0, hq0, hr0, ht0⟩ := siteOk_spec (List.all_eq_true.mp hsite _ (List.getElem_mem hkf))
   have hnl := notLast H hci fun h ↦ hself _ (List.getElem_mem hkf) (h.trans H.name.symm)
   have hfr := inFrame_mem hin
   have hin' : inFrame X.fs (s0.q :: args.map X.loc.cell) = true := by

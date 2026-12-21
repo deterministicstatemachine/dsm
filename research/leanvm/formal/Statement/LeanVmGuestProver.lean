@@ -428,38 +428,59 @@ def blockGroupOrder (layout : Layout) : Entry :=
     (acc.1 ++ (runHeads ((blockOrder side.1).map (groups.getD · 0))).map count,
       acc.2 + (runHeads groups).length)) ([], 0)).1
 
-/-- The committed columns: every global column but the `KECCAK` value lanes. -/
-def committedColumns (layout : Layout) : List ℕ :=
-  (List.range layout.placements.length).filter fun c ↦
-    (keccakSlot c).isNone ∧ c ∉ keccakOutputColumns
+/-- The committed blocks of the stack (the `Some`s of `col_kappa_sources`,
+`crates/stable_prover/lean_vm_core/src/cpu/layout.rs`): every global column but those `q_keccak`
+carries, the `KECCAK` output lanes and the `BLAKE3` value limbs, which are `q_flock`'s words; then
+the second pieces of those of them that have one, `q_flock`'s and the `BLAKE3` columns', numbered
+after the columns (`stackedBlocks`, `secondPiece`). -/
+def committedColumns (layout : Layout) : List ℕ := stackedBlocks layout.pieces.length
 
-/-- A global column's kappa source, as a key (`col_kappa_sources`, `layout.rs`): the memory's two
-columns and `MFCNT` `0`, `BFCNT` `1`, `QKECCAK` `2`, a table's columns their table. -/
-def colKey (c : ℕ) : ℕ :=
-  if c < 3 then 0 else if c < 5 then c - 2 else 3 + (globalColumnBases.filter (· ≤ c)).length
+/-- A committed block's kappa source, as a key (`col_kappa_sources`, `layout.rs`): the memory's two
+columns and `MFCNT` `0`, `BFCNT` `1`, `QKECCAK` `2`, `QFLOCK` `3`, a table's columns their table;
+then, past the `columns` columns, `QFLOCK`'s second piece and the `BLAKE3` columns' second
+pieces, a source each. -/
+def colKey (columns c : ℕ) : ℕ :=
+  if c < 3 then 0 else if c < 5 then c - 2
+  else if c < columns then 3 + (globalColumnBases.filter (· ≤ c)).length
+  else if c = columns then 4 + tables.length
+  else 5 + tables.length
 
-/-- The committed columns' groups in stack order, each as `g` to its index, once per group,
-whose columns are consecutive (`col_group_order`): a group is a maximal run of committed columns,
+/-- Where a committed block sits in the stack (`placements[block].offset`, `layout.rs`): a
+column's first piece, or the second piece of the column whose second block it is. -/
+def blockOffset (layout : Layout) (block : ℕ) : ℕ :=
+  let columns := layout.pieces.length
+  if block < columns then ((layout.pieces.getD block []).headD default).placement.index
+  else
+    match (List.range columns).find? fun c ↦ secondPiece c columns = some block with
+    | some c => ((layout.pieces.getD c []).getD 1 default).placement.index
+    | none => 0
+
+/-- The committed blocks' groups in stack order, each as `g` to its index, once per group,
+whose blocks are consecutive (`col_group_order`): a group is a maximal run of committed blocks,
 in their order, of one kappa source. -/
 def colGroupOrder (layout : Layout) : Entry :=
   let columns := committedColumns layout
-  let groups := runGroups 0 none (columns.map colKey)
-  let offset := fun i ↦ (layout.placement (columns.getD i 0)).index
+  let groups := runGroups 0 none (columns.map (colKey layout.pieces.length))
+  let offset := fun i ↦ blockOffset layout (columns.getD i 0)
   (runHeads (((List.range columns.length).mergeSort fun i j ↦ offset i ≤ offset j).map
     (groups.getD · 0))).map count
 
 /-- A child's hints (`gen_verify`): its proof stream zero-padded to `streamCap` (`stream`); the
-tables' rounds (`zc_tau_max`) and log heights (`table_logs`); the two layout orders; and every
-query's leaf and path. Nothing for a proof whose sizes do not read. -/
+tables' rounds (`zc_tau_max`) and log heights (`table_logs`); the log heights of the `BLAKE3`
+table's two committed pieces (`blake3_pieces`, `blake3Pieces` of its announced rows); the two
+layout orders; and every query's leaf and path. Nothing for a proof whose sizes do not read. -/
 def childHints (bytecode : List K) (seed : Digest) (c : Child) : List (String × Entry) :=
   match announcedLayoutAndRate bytecode c.proof.stream with
   | none => []
   | some (layout, _) =>
     let queries := merkleHints true (childQueries bytecode seed c) c.proof.openings
     let rounds := layout.tableLogHeights.foldl max 0
+    let pieces := blake3Pieces (layout.tableRows.getD opBlake3 0)
+      (layout.tableLogHeights.getD opBlake3 0)
     [("stream", c.proof.stream ++ List.replicate (streamCap - c.proof.stream.length) 0),
       ("zc_tau_max", [count rounds]),
       ("table_logs", layout.tableLogHeights.map count),
+      ("blake3_pieces", [count pieces.1, count pieces.2]),
       ("col_group_order", colGroupOrder layout), ("block_group_order", blockGroupOrder layout)] ++
       queries
 

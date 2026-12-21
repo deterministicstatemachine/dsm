@@ -18,6 +18,7 @@ public import LeanVM.Protocol.Field
 public import LeanVM.Semantics.KeccakCells
 public import LeanVM.Protocol.ToArkLib.Oracles
 public import LeanVM.Protocol.ToCompPoly.Multilinear
+public import LeanVM.Protocol.Spine.Layout
 public import CompPoly.Multivariate.Basic
 
 /-!
@@ -86,35 +87,6 @@ structure Shape where
 
 /-- A column: table `j`, column `i`. -/
 abbrev Shape.ColumnId (S : Shape) : Type := Σ j : Fin S.ntab, Fin (S.width j)
-
-/-! ## Layouts -/
-
-/-- Read column `c` off the stack through a lift of points: cell `x` of the column is the cell
-of the stack at the cube point the lift sends `x` to. -/
-def Layout.readWith {μ : ℕ} {ι : Type} {κ : ι → ℕ}
-    (extend : (c : ι) → Vector E (κ c) → Vector E μ) (q : Column μ) (c : ι) : Column (κ c) :=
-  ⟨Vector.ofFn fun x ↦ q.values.get (boolIndex (extend c (boolVec x)))⟩
-
-/-- How a point of a column of height `2 ^ κ c` lifts to a point of the stack of height `2 ^ μ`
-(for an aligned block at selector bits `sel`, `extend c z = (z, sel)`; for a strided slot, the
-slot's bits below the point), with the one law that reading the column through the lift and
-evaluating it equals evaluating the stack at the lifted point (§4.1, the stacking identity, and
-§5.4, equation (2)). It is a reading law, not a stacking law: it does not say the columns are
-disjoint slices of `q`. The weaker law "a cube point of the column lifts to a cube point of the
-stack" would not do: `z ↦ (z, z)` sends the cube to the cube and `q̃(z, z)` is no column's
-extension. -/
-structure Layout (μ : ℕ) (ι : Type) (κ : ι → ℕ) where
-  /-- Lift a point of column `c` to the point of the stack that reads the same value. -/
-  extend : (c : ι) → Vector E (κ c) → Vector E μ
-  /-- The reading law: reading then evaluating is lifting then evaluating. -/
-  read_eval : ∀ (q : Column μ) (c : ι) (z : Vector E (κ c)),
-    eval₂Mle (Layout.readWith extend q c).values (algebraMap K E) z =
-      eval₂Mle q.values (algebraMap K E) (extend c z)
-
-/-- Read column `c` off the stack. -/
-abbrev Layout.read {μ : ℕ} {ι : Type} {κ : ι → ℕ} (L : Layout μ ι κ) :
-    Column μ → (c : ι) → Column (κ c) :=
-  Layout.readWith L.extend
 
 /-! ## Boundary blocks, public lines, the Keccak region -/
 
@@ -195,14 +167,18 @@ instance {S : Shape} (r : KeccakRegion S) (c : Column (r.logSteps + 6)) : Decida
 
 /-- Where Flock's committed column sits (research build): a column of height `2 ^ (h + 8)`, `2^8`
 word slots of `2^h` instances, word `w` of instance `x` at cell `x + 2^h · w` (`QFLOCK`,
-`crates/verifier/src/layout.rs`). The `BLAKE3` table's value limbs are words of it
-(`BLAKE3_SLOTS`): the chaining value at `0 … 4`, the output at `4 … 8`, the message at `10 … 18`,
-the metadata at `18, 19`, `X`, `Y`, `W` at `181 … 193`. -/
+`crates/verifier/src/layout.rs`), the first `instances` of them compressions, the rest padding
+(`verify_flock`'s `instances`, `crates/verifier/src/flock.rs`: their constant wire is `0`, and they
+state nothing). The `BLAKE3` table's value limbs are words of it (`BLAKE3_SLOTS`): the chaining
+value at `0 … 4`, the output at `4 … 8`, the message at `10 … 18`, the metadata at `18, 19`, `X`,
+`Y`, `W` at `181 … 193`. -/
 structure FlockRegion (S : Shape) where
   /-- The column. -/
   col : S.ColumnId
   /-- The log-count of instances. -/
   logSteps : ℕ
+  /-- The count of the instances that are compressions, the first ones. -/
+  instances : ℕ
   /-- The column holds `2^8` slots of `2 ^ logSteps` words. -/
   height : S.τ col.1 = logSteps + 8
 
@@ -230,13 +206,16 @@ def FlockRegion.outputs {S : Shape} (r : FlockRegion S) (c : Column (r.logSteps 
     (x : Fin (2 ^ r.logSteps)) : Fin 13 → E :=
   fun k ↦ if k.val < 2 then r.cell c (4 + 2 * k.val) x else 0
 
-/-- What Flock's reduction is to establish of the region: every instance's output cells are the
-compression of its input cells (`Blake3CellsRelation`). -/
+/-- What Flock's reduction is to establish of the region: every instance below `instances` has
+its output cells the compression of its input cells (`Blake3CellsRelation`); the padding instances
+past them state nothing. -/
 def FlockRegion.Holds {S : Shape} (r : FlockRegion S) (c : Column (r.logSteps + 8)) : Prop :=
-  ∀ x, Blake3CellsRelation (r.inputs c x) (r.outputs c x)
+  ∀ x : Fin (2 ^ r.logSteps), x.val < r.instances →
+    Blake3CellsRelation (r.inputs c x) (r.outputs c x)
 
 instance {S : Shape} (r : FlockRegion S) (c : Column (r.logSteps + 8)) : Decidable (r.Holds c) :=
-  inferInstanceAs (Decidable (∀ x, Blake3CellsRelation (r.inputs c x) (r.outputs c x)))
+  inferInstanceAs (Decidable (∀ x : Fin (2 ^ r.logSteps), x.val < r.instances →
+    Blake3CellsRelation (r.inputs c x) (r.outputs c x)))
 
 /-! ## The instance -/
 
@@ -268,8 +247,8 @@ structure M3Instance extends Shape where
   boundary : List (BoundaryBlock toShape)
   /-- Log-height of the committed stack. -/
   μ : ℕ
-  /-- The stack layout. -/
-  layout : Layout μ toShape.ColumnId (fun c ↦ τ c.1)
+  /-- The stack layout: each column read in pieces (one, or two for a column committed in two). -/
+  layout : PLayout μ toShape.ColumnId (fun c ↦ τ c.1)
   /-- The columns derived from the stack rather than read off it, with how: for leanISA, the
   `KECCAK` table's output lanes. A derived column's claims are never opened against the stack. -/
   derived : (c : toShape.ColumnId) → Option (Column μ → Column (τ c.1))
@@ -459,7 +438,7 @@ instance instDecidableKeccakAux (q : Column I.μ) : Decidable (I.keccakAux q) :=
   inferInstanceAs (Decidable (∀ r ∈ I.keccak, r.Holds (I.keccakColumn r q)))
 
 /-- The Flock predicate holds of the Flock region, if there is one (research build): every
-instance compresses. -/
+instance below its count compresses. -/
 def flockAux (q : Column I.μ) : Prop := ∀ r ∈ I.flock, r.Holds (I.flockColumn r q)
 
 instance instDecidableFlockAux (q : Column I.μ) : Decidable (I.flockAux q) :=

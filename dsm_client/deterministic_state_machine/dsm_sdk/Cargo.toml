@@ -18,13 +18,33 @@ doctest = false
 # No binaries - just library
 
 [features]
-default = []
+# The prover is in every build: without it no receiver accepts this wallet's payments (DSM Amendment A47).
+default = ["econ-proof"]
 demos = []
 jni = ["dep:jni"]
 # The C ABI Swift calls on iOS (`src/ffi`); the host registers C callbacks.
 ffi = []
 test-utils = []
 bluetooth = ["tokio-stream"]
+# The prover of proof-carrying acceptance (DSM Amendment A47): the payer proves its carry after its debit is admitted
+# and publishes it; Core accepts a payer's step only through that carry, and the payee proves its own credit carry
+# from it. On by default: in every wallet build, since without it no receiver accepts this wallet's payments. Core's
+# acceptance never depends on it; a build without it only cannot pay.
+# Two engines, pinned apart: the economic engine (leanvm-e1, research/leanvm_econ; Core links its verifier only) and
+# beta's vault engine (leanvm-b3, research/leanvm, the crates Core links for vaults), named here only to pin its
+# identity and to show each engine refuses the other's proofs.
+econ-proof = [
+    "dep:econ_aggregation",
+    "dep:econ_vault_step",
+    "dep:econ_prover",
+    "dep:econ_isa",
+    "dep:econ_verifier",
+    "dep:vault_aggregation",
+    "dep:vault_verifier",
+    "dep:vault_isa",
+    "dep:vault_prover",
+    "dep:vault_step_b3",
+]
 [build-dependencies]
 cbindgen = "0.29.3"
 anyhow = "1.0"
@@ -46,6 +66,21 @@ dsm-anchor-core = { path = "../../../crates/dsm-anchor-core" }
 # The outcome program staked Wildstate matches are decided by (SoFi Amendment
 # S22): registered with every verifier this SDK builds, never part of Core.
 wildstate-duel = { path = "../../../crates/wildstate-duel" }
+
+# The economic engine (leanvm-e1), vendored at its own version (0.4.0): see research/leanvm_econ/VENDORED_FROM. Core
+# links its verifier (DSM Amendment A47); the prover is here, feature `econ-proof` only.
+econ_aggregation = { package = "aggregation", path = "../../../research/leanvm_econ/crates/aggregation", optional = true }
+econ_vault_step = { package = "vault_step", path = "../../../research/leanvm_econ/crates/vault_step", optional = true }
+econ_prover = { package = "stable_lean_vm_core", path = "../../../research/leanvm_econ/crates/stable_prover/lean_vm_core", optional = true }
+econ_isa = { package = "isa", path = "../../../research/leanvm_econ/crates/isa", optional = true }
+econ_verifier = { package = "verifier", path = "../../../research/leanvm_econ/crates/verifier", optional = true }
+# Beta's vault engine (leanvm-b3): the same packages Core links (research/leanvm, unchanged), named so the SDK can pin
+# their identity and test that the two engines refuse each other's proofs. Feature `econ-proof` only.
+vault_aggregation = { package = "aggregation", path = "../../../research/leanvm/crates/aggregation", optional = true }
+vault_verifier = { package = "verifier", path = "../../../research/leanvm/crates/verifier", optional = true }
+vault_isa = { package = "isa", path = "../../../research/leanvm/crates/isa", optional = true }
+vault_prover = { package = "stable_lean_vm_core", path = "../../../research/leanvm/crates/stable_prover/lean_vm_core", optional = true }
+vault_step_b3 = { package = "vault_step", path = "../../../research/leanvm/crates/vault_step", optional = true }
 
 # JNI for Android integration
 jni = { version = "0.21", optional = true }

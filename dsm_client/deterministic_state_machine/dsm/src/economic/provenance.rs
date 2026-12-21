@@ -173,6 +173,10 @@ pub struct PeerTransitionFacts {
     /// The claim `advance_validated` accepted at this position: what a
     /// setup of this peer names by `claim_ref` (SoFi Amendment S9).
     accepted_claim: AcceptedClaim,
+    /// The step statement (anchors) of the peer's carry the step was
+    /// accepted through (DSM Amendment A47), set by the step check that
+    /// verified and bound that carry; `None` for a step accepted otherwise.
+    carry_statement: Option<[u8; 32]>,
 }
 
 impl ValidatedPeerTransition {
@@ -204,7 +208,27 @@ impl ValidatedPeerTransition {
             substrate,
             admission_manifest_addr,
             accepted_claim,
+            carry_statement: None,
         })
+    }
+
+    /// This transition as accepted through the peer's carry whose step
+    /// statement (anchors) is `statement`. **Only `peer_lineage`'s carried
+    /// step check calls this**, with the carry it has just verified and
+    /// bound to this very step.
+    pub(crate) fn accepted_through_carry(mut self, statement: [u8; 32]) -> Self {
+        match &mut self {
+            Self::SingleRoot(f) | Self::ResolvedSofi(f) => f.carry_statement = Some(statement),
+        }
+        self
+    }
+
+    /// The step statement of the carry the step check accepted this step
+    /// through: for a vault owner's creation, the `T` a conditional carry's
+    /// witness names for the vault's leg. `None` when the step was not
+    /// accepted through a carry.
+    pub fn carry_statement(&self) -> Option<&[u8; 32]> {
+        self.facts().carry_statement.as_ref()
     }
 
     /// PRIVATE on purpose: handing out `&PeerTransitionFacts` would let a
@@ -365,18 +389,32 @@ pub struct ReserveReleaseWin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerLineageFailure {
     Incomplete(String),
+    /// The reads in hand establish that no claim is final at the position's root cell: the leader holds no claim
+    /// naming it, or the claim the leader holds has fewer further links than finality needs even counting every
+    /// route seat not read. Finality is decided as always (storage spec §9); this only says the answer "not final"
+    /// is the reads' own and not a read that did not come back, which stays `Incomplete`. Everywhere but a restore
+    /// it is treated as `Incomplete`.
+    NotFinal(String),
     Invalid(String),
     Quarantined(String),
     Unresolved(String),
+    /// The peer's step was not accepted because no carry of it verified and
+    /// bound to it (DSM Amendment A47): missing, or refused for the reason
+    /// named. Nothing accepts the step without one. A carry may still be
+    /// published, or a binding one appended beside a refused one, so the
+    /// caller asks again; it never accepts the step on anything else.
+    CarryRefused(crate::economic::payer_carry::CarryRefusal),
 }
 
 impl core::fmt::Display for PeerLineageFailure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Incomplete(m) => write!(f, "peer lineage incomplete: {m}"),
+            Self::NotFinal(m) => write!(f, "peer lineage not final: {m}"),
             Self::Invalid(m) => write!(f, "peer lineage INVALID: {m}"),
             Self::Quarantined(m) => write!(f, "peer lineage QUARANTINED: {m}"),
             Self::Unresolved(m) => write!(f, "peer lineage UNRESOLVED: {m}"),
+            Self::CarryRefused(r) => write!(f, "peer step REFUSED without a binding carry: {r}"),
         }
     }
 }
@@ -939,8 +977,28 @@ pub fn prevalidate_sender_debit(
     {
         return Err(ProvenanceError::PeerWitnessDoesNotMatchValidatedRoot);
     }
-    let debit = peer
-        .witness()
+    named_debit(
+        peer.witness(),
+        peer.verified_operation(),
+        peer_debit_mutation_index,
+        consumer_genesis,
+        consumer_devid,
+    )
+}
+
+/// The debit a sender's locator names, `peer_debit_mutation_index` into its
+/// step's witness, held to the step's own operation: a debit, of the sender's
+/// ONLINE Transfer, addressed to this consumer's lineage, and THE debit that
+/// operation performed. [`prevalidate_sender_debit`] runs it on the step
+/// accepted through the sender's carry. It accepts nothing.
+pub fn named_debit(
+    witness: &EconomicTransitionWitness,
+    operation: Option<&crate::types::operations::Operation>,
+    peer_debit_mutation_index: u32,
+    consumer_genesis: &[u8; 32],
+    consumer_devid: &[u8; 32],
+) -> Result<EligiblePeerDebit, ProvenanceError> {
+    let debit = witness
         .mutations
         .get(peer_debit_mutation_index as usize)
         .ok_or(ProvenanceError::IndexOutOfRange {
@@ -953,8 +1011,7 @@ pub fn prevalidate_sender_debit(
     // "Some peer had a validated debit" is not the semantics. The debit must
     // be the sender's ONLINE Transfer, addressed to THIS consumer, and the
     // named mutation must be THE debit that operation performed.
-    let (op_recipient, op_recipient_genesis, op_amount, op_asset) = match peer.verified_operation()
-    {
+    let (op_recipient, op_recipient_genesis, op_amount, op_asset) = match operation {
         Some(crate::types::operations::Operation::Transfer {
             to_device_id,
             to_genesis,

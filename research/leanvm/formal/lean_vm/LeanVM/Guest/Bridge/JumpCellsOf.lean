@@ -205,8 +205,8 @@ theorem jumpCells_of (hT : T.name = "main") (hH : HonestAt coreProgram B2C.fs B2
     intro es' vs' hw' i c q s hc htk hs
     obtain rfl := hes es' vs' hw'
     rw [hA] at hs
-    obtain ⟨hsm, hsq, hsa, hsr⟩ := siteAt_ofData hs
-    have hso : siteOf (i0 + 1) c = some s := siteOf_eq huniq hsm hsa hsr
+    obtain ⟨hsm, hsq, hsa, hsr, hsf⟩ := siteAt_ofData hs
+    have hso : siteOf (i0 + 1) c = some s := siteOf_eq huniq hsm hsa hsr hsf
     have hi : i < (calls (e.pre ++ e.es)).length := (List.getElem?_eq_some_iff.mp hc).1
     obtain ⟨kfp, hkfp⟩ : ∃ kfp, e.I.kidFps[i]? = some kfp :=
       ⟨_, List.getElem?_eq_getElem (by rw [hF.len]; exact hi)⟩

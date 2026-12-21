@@ -492,6 +492,8 @@ impl AppRouterImpl {
         &self,
         intent: OnlineSendIntent,
     ) -> AppResult {
+        #[cfg(feature = "econ-proof")]
+        crate::sdk::econ_proof::mark("send-tap");
         self.send_online(intent, DeliveryWait::InBackground)
             .await
             .answer()

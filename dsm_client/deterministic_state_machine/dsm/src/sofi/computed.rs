@@ -962,6 +962,12 @@ impl MatchCellRead {
         self.held.as_ref().map(|(occupant, _)| occupant)
     }
 
+    /// The exact bytes of the occupant holding the cell: what a relay
+    /// carries.
+    pub fn value(&self) -> Option<&[u8]> {
+        self.held.as_ref().map(|(_, value)| value.as_slice())
+    }
+
     /// Why each value ahead of the one holding the cell counts as nothing.
     pub fn passed_over(&self) -> &[ComputedRefusal] {
         &self.passed_over

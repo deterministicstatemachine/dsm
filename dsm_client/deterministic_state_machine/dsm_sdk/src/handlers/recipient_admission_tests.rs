@@ -486,3 +486,773 @@ async fn an_outage_holds_the_transfer_cleanly_and_it_recovers() {
         "the credit admitted"
     );
 }
+
+/// The verdict of the job that proved `device`'s carry at `position`, from the
+/// device's own prover store.
+#[cfg(feature = "econ-proof")]
+fn carry_verdict(device: &TestDevice, position: u64) -> Option<String> {
+    device.enter();
+    let files = crate::sdk::econ_proof::store::Files::of_this_device().expect("the device's store");
+    crate::sdk::econ_proof::store::at(&files, |s| s.job_verdict(position)).expect("the store reads")
+}
+
+/// REPEATED PAYMENTS, EACH THROUGH ITS CARRY (DSM Amendment A47). A pays B
+/// three times. Each payment is accepted only through A's carry of it, and
+/// B's credit carry extends that carry: A's carries at 2, 3 and 4 each rest on
+/// the one before (its faucet claim's at 1 under the first), and B's at 1, 2
+/// and 3 likewise. Every one of them is proven by the device's own prover,
+/// and passes. Each payment's times are printed, from A's Send: to A's carry
+/// published, to B's credit (the harness's tap-to-done), and to B's own carry
+/// kept.
+#[cfg(feature = "econ-proof")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn repeated_payments_are_each_accepted_through_their_carry() {
+    let p = Pair::boot(100, 0).await;
+    let mut credited = 0;
+    for (n, amount) in [(1u64, 10u64), (2, 7), (3, 5)] {
+        let tap = std::time::Instant::now();
+        let sent = p.a.send(&p.b, amount).await;
+        assert!(sent.success, "payment {n}: {:?}", sent.error_message);
+        let payer_carried = tap.elapsed().as_millis();
+        let b_sync = p.b.sync_unsettled().await;
+        assert!(b_sync.success, "payment {n}: {:?}", b_sync.errors);
+        let done = tap.elapsed().as_millis();
+        credited += amount;
+        assert_eq!(p.b.era_balance(), credited, "payment {n} credited once");
+        crate::test_support::two_device::carries_settled().await;
+        eprintln!(
+            "[tap-to-done] payment {n}: A's carry published {payer_carried} ms, \
+             B credited {done} ms, B's carry kept {} ms",
+            tap.elapsed().as_millis()
+        );
+        // A takes in B's acceptance and B the release, so the relationship
+        // is ready for the next payment.
+        let finalized = p.a.sync().await;
+        assert!(finalized.success, "payment {n}: {:?}", finalized.errors);
+        let released = p.b.sync().await;
+        assert!(released.success, "payment {n}: {:?}", released.errors);
+    }
+    for position in 1..=4 {
+        assert_eq!(
+            carry_verdict(&p.a, position).as_deref(),
+            Some("PASS"),
+            "A's carry at {position}"
+        );
+    }
+    for position in 1..=3 {
+        assert_eq!(
+            carry_verdict(&p.b, position).as_deref(),
+            Some("PASS"),
+            "B's carry at {position}"
+        );
+    }
+}
+
+/// `payee`'s credit of `one` built again at the write-set builder over the
+/// payee's real tree after the credit: the refusal a second credit of the same
+/// debit meets.
+#[cfg(feature = "econ-proof")]
+fn second_credit_of(
+    payee: &TestDevice,
+    payer: &TestDevice,
+    one: &crate::test_support::arrivals::OneTransfer,
+) -> dsm::economic::write_set::WriteSetError {
+    use prost::Message;
+    payee.enter();
+    let rel = payee.rel_key_with(payer);
+    let transfer = dsm::types::proto::OnlineTransferRequest::decode(one.transfer_bytes.as_slice())
+        .expect("the delivered transfer request");
+    let op = dsm::types::operations::Operation::decode_and_bind_signed(
+        &transfer.canonical_operation_bytes,
+        &transfer.signature,
+        &payer.ak_pk,
+    )
+    .expect("the staged operation is the payer's signed transfer");
+    let bundle =
+        client_db::frozen_publication_artifact::find_current_payload_with_prefix_and_purpose(
+            &format!(
+                "immutable::{}::",
+                String::from_utf8_lossy(
+                    dsm::common::domain_tags::TAG_DSM_PEER_TRANSFER_ACCEPTANCE.source_bytes()
+                )
+            ),
+            "peer-transfer-acceptance",
+        )
+        .expect("frozen artifacts")
+        .expect("the payee froze the acceptance bundle of the credit");
+    let head = payee
+        .router()
+        .core_sdk
+        .device_head()
+        .expect("the payee's head");
+    let econ_op_id = dsm::economic::admission::dsm_economic_operation_id(
+        &payee.genesis,
+        &payee.device_id,
+        &head.chain_tip(&rel).expect("the relationship has a tip"),
+    );
+    let validated = {
+        let admitted = client_db::economic_lineage::get_admitted()
+            .expect("read admitted")
+            .expect("the credit is admitted");
+        dsm::economic::lineage::ValidatedEconomicRoot::rehydrate_from_admitted_store(admitted)
+            .expect("an ordinary admitted position")
+    };
+    let (mut tree, pre_state) =
+        crate::sdk::economic_admission_flow::producer_tree_and_pre_state(&validated)
+            .expect("the payee's producer tree");
+    dsm::economic::write_set::build_write_set(
+        &op,
+        &payee.genesis,
+        &payee.device_id,
+        &econ_op_id,
+        &pre_state.as_write_set_pre_state(),
+        &mut tree,
+        &dsm::economic::write_set::CreditSourceFacts::PeerDebit {
+            peer_genesis: payer.genesis,
+            peer_devid: payer.device_id,
+            peer_economic_position: transfer.sender_economic_position,
+            peer_debit_mutation_index: transfer.sender_debit_mutation_index,
+            acceptance_evidence_addr: dsm::economic::peer_acceptance::acceptance_evidence_addr(
+                &bundle,
+            ),
+        },
+    )
+    .expect_err("a second credit of the same debit")
+}
+
+/// `payee`'s prevalidation of `one` with its signature altered by one bit:
+/// the payer's step is accepted through its carry, and the signed operation
+/// then does not bind.
+#[cfg(feature = "econ-proof")]
+async fn prevalidated_with_a_mismatched_signature(
+    payee: &TestDevice,
+    payer: &TestDevice,
+    one: &crate::test_support::arrivals::OneTransfer,
+) -> crate::sdk::economic_admission_flow::PrevalidationRefusal {
+    use crate::sdk::economic_admission_flow::{
+        prevalidate_incoming_transfer_admission, IncomingTransfer,
+    };
+    use crate::storage::client_db::recipient_staging::LocatorHint;
+    use prost::Message;
+    let wire = dsm::types::proto::OnlineTransferRequest::decode(one.transfer_bytes.as_slice())
+        .expect("the delivered transfer request");
+    let mut signature = wire.signature.clone();
+    let last = signature.len() - 1;
+    signature[last] ^= 1;
+    let rel = payee.rel_key_with(payer);
+    payee.enter();
+    prevalidate_incoming_transfer_admission(
+        &payee.router().core_sdk,
+        &payer.genesis,
+        &payer.device_id,
+        &payer.ak_pk,
+        &IncomingTransfer {
+            canonical_operation_bytes: &wire.canonical_operation_bytes,
+            signature: &signature,
+            hint: LocatorHint {
+                economic_position: wire.sender_economic_position,
+                debit_mutation_index: wire.sender_debit_mutation_index,
+            },
+            evidence_bytes: &one.evidence_bytes,
+        },
+        &rel,
+    )
+    .await
+    .map(|_| ())
+    .expect_err("a mismatched signature is refused")
+}
+
+/// PAYMENTS BOTH WAYS, EACH THROUGH ITS CARRIES (DSM Amendment A47; the
+/// credit proof approved 2026-12-11). A pays B and B pays A, three rounds.
+/// Each payee accepts the payer's debit through the payer's carry of it; each
+/// payer checks its payee's release through the payee's credit carry, bound to
+/// the credit and to the payer's own debit, and keeps the payee's head from it,
+/// so the next payment either way is held to that head. In the first round,
+/// both ways: a transfer whose signature is altered by one bit is refused
+/// terminally after the payer's carry is accepted, and once the payment is
+/// credited a second credit of the same debit is refused at the consumed
+/// source. Every carry of both registers is proven and passes.
+/// MUTATION CONTROL: a sender checking its payee's release without the payee's
+/// credit carry (Core's `bind_to_credit`), or binding only debit carries,
+/// leaves the first release unverified, and the second payment is never sent:
+/// red.
+#[cfg(feature = "econ-proof")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn payments_both_ways_are_each_accepted_through_their_carries() {
+    use crate::sdk::economic_admission_flow::PrevalidationRefusal;
+    let p = Pair::boot(100, 0).await;
+    let (mut a_balance, mut b_balance) = (p.a.era_balance(), p.b.era_balance());
+    for (round, (a_pays, b_pays)) in [(10u64, 4u64), (7, 3), (5, 2)].into_iter().enumerate() {
+        let round = round + 1;
+        for (payer, payee, amount) in [(&p.a, &p.b, a_pays), (&p.b, &p.a, b_pays)] {
+            let sent = payer.send(payee, amount).await;
+            assert!(
+                sent.success,
+                "round {round}: {} pays: {:?}",
+                payer.slot, sent.error_message
+            );
+            let one = if round == 1 {
+                let one = crate::test_support::arrivals::the_one_transfer(payee, &p.fleet).await;
+                let refusal = prevalidated_with_a_mismatched_signature(payee, payer, &one).await;
+                assert!(
+                    matches!(&refusal, PrevalidationRefusal::Terminal(m) if m.contains("does not bind")),
+                    "round {round}: a mismatched signature is refused for good, got: {refusal}"
+                );
+                Some(one)
+            } else {
+                None
+            };
+            let credited = payee.sync().await;
+            assert!(credited.success, "round {round}: {:?}", credited.errors);
+            // The payer checks the release through the payee's credit carry,
+            // and keeps the payee's head from it.
+            let finalized = payer.sync().await;
+            assert!(finalized.success, "round {round}: {:?}", finalized.errors);
+            let released = payee.sync().await;
+            assert!(released.success, "round {round}: {:?}", released.errors);
+            if let Some(one) = one {
+                assert_eq!(
+                    second_credit_of(payee, payer, &one),
+                    dsm::economic::write_set::WriteSetError::SourceAlreadyConsumed,
+                    "round {round}: a duplicate credit is refused at the consumed source"
+                );
+            }
+        }
+        a_balance = a_balance - a_pays + b_pays;
+        b_balance = b_balance + a_pays - b_pays;
+        assert_eq!(p.a.era_balance(), a_balance, "round {round}: A's balance");
+        assert_eq!(p.b.era_balance(), b_balance, "round {round}: B's balance");
+    }
+    // A: its faucet claim, then debit and credit three times; B: credit and
+    // debit three times.
+    for position in 1..=7 {
+        assert_eq!(
+            carry_verdict(&p.a, position).as_deref(),
+            Some("PASS"),
+            "A's carry at {position}"
+        );
+    }
+    for position in 1..=6 {
+        assert_eq!(
+            carry_verdict(&p.b, position).as_deref(),
+            Some("PASS"),
+            "B's carry at {position}"
+        );
+    }
+}
+
+/// A CARRY NO MEMBER TOOK IS PUBLISHED AGAIN UNTIL IT IS TAKEN. A pays B, and
+/// the publishes of A's carry and of its debit's objects fail, as an
+/// unreachable fleet's would: A keeps the carry and owes both records; its
+/// prover publishes them again under the SDK's retry schedule, and once they
+/// are taken B accepts the payment through the carry. Delivery only: nothing
+/// is accepted before the carry is under A's locator.
+/// MUTATION CONTROL: without the retry (`job::Retry`), A's carry is never
+/// published, B takes nothing, and the harness waits on the owed records: red.
+#[cfg(feature = "econ-proof")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_carry_publish_that_fails_is_published_again_until_taken() {
+    let p = Pair::boot(100, 0).await;
+    crate::sdk::econ_proof::job::fail_publishes(2);
+    let sent = p.a.send(&p.b, 10).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    assert_eq!(
+        crate::sdk::econ_proof::job::owed_anywhere(),
+        0,
+        "every owed record was taken"
+    );
+    p.a.enter();
+    let paid_at = client_db::economic_lineage::get_admitted_coordinate()
+        .expect("read")
+        .expect("A's debit is admitted")
+        .0;
+    let files = crate::sdk::econ_proof::store::Files::of_this_device().expect("A's store");
+    let (_, verdict, reason) = crate::sdk::econ_proof::store::at(&files, |s| s.last_row(paid_at))
+        .expect("the store reads")
+        .expect("a row for A's debit");
+    assert_eq!(verdict, "PASS", "the carry was kept: {reason}");
+    assert!(
+        reason.contains("publishing again until taken"),
+        "the first publishes failed: {reason}"
+    );
+    let synced = p.b.sync().await;
+    assert!(synced.success, "{:?}", synced.errors);
+    assert_eq!(
+        p.b.era_balance(),
+        10,
+        "B accepted the payment once A's carry was taken"
+    );
+}
+
+/// The credit vector the step proof's credit arm is pinned to
+/// (`research/leanvm`): A pays B through the production route, then a
+/// verifier that keeps no state of either validates B's credit at its
+/// position 1 with Core's own step check, at the recording fetch boundary.
+/// Every immutable object that check read lands in the vector, exact bytes by
+/// exact address, beside each position's claim as its device froze it: A's
+/// faucet claim (1) and debit (2), B's credit (1). The cells themselves are
+/// derived from the claims the way `economic_root_cell_vector.rs` derives
+/// them, so they are not recorded here.
+///
+/// Fields (each its name's length, the name, four big-endian length bytes,
+/// the bytes): `network`; `a_genesis`, `a_device`, `b_genesis`, `b_device`;
+/// `a_claim_1`, `a_claim_2`, `b_claim_1` and their roots `a_root_1`,
+/// `a_root_2`, `b_root_1`; `objects`, the count; and per object `i`,
+/// `obj{i}_ns` (the namespace tag), `obj{i}_addr`, `obj{i}_bytes`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_credit_vector_is_what_cores_check_of_the_credit_reads() {
+    let p = Pair::boot(100, 0).await;
+    let sent = p.a.send(&p.b, 10).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    let b_sync = p.b.sync().await;
+    assert!(b_sync.success, "{:?}", b_sync.errors);
+    assert_eq!(p.b.era_balance(), 10, "credited once");
+
+    let claim_at = |d: &TestDevice, q: u64| {
+        d.enter();
+        let (_, envelope) = client_db::economic_lineage::get_frozen_root_claim(q)
+            .unwrap()
+            .expect("the device froze its claim at the position");
+        let root = match client_db::economic_lineage::get_admitted_at(q)
+            .unwrap()
+            .expect("the position is admitted")
+        {
+            dsm::economic::lineage::AdmittedEconomicPosition::SingleRoot {
+                economic_root, ..
+            } => economic_root,
+            other => panic!("a transfer's position is single-root: {other:?}"),
+        };
+        (envelope, root)
+    };
+    let (a1, a_root_1) = claim_at(&p.a, 1);
+    let (a2, a_root_2) = claim_at(&p.a, 2);
+    let (b1, b_root_1) = claim_at(&p.b, 1);
+
+    // A keeps no state of B: its check walks B from the activation root, and
+    // B's credit walks its source, A's debit at 2, the same way.
+    p.a.enter();
+    let (b_genesis, b_device) = (p.b.genesis, p.b.device_id);
+    let handle = tokio::runtime::Handle::current();
+    let (validated, recorded) = tokio::task::spawn_blocking(move || {
+        let set = crate::sdk::storage_set::canonical_set(crate::economic_fixtures::NETWORK)
+            .expect("canonical set");
+        let live = crate::sdk::economic_registers::LiveRegisterResolver {
+            set: &set,
+            runtime: handle,
+            expected_network_id: crate::economic_fixtures::NETWORK.to_vec(),
+            checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
+        };
+        let recorder = crate::sdk::economic_registers::RecordingResolver::new(&live);
+        let sofi =
+            crate::sdk::sofi_reads::VerifierContext::new(&set, None, None).expect("SoFi reads");
+        let validated = recorder
+            .validated_peer_step(&b_genesis, &b_device, 1, &sofi.peer_position_resolver())
+            .expect("Core's check accepts B's credit");
+        (validated, recorder.recorded.into_inner())
+    })
+    .await
+    .expect("join");
+    let witness = validated.witness();
+    assert_eq!(
+        witness.mutations.len(),
+        2,
+        "the consumed source and the balance"
+    );
+    assert_eq!(witness.credit_sources.len(), 1, "one source");
+    assert_eq!(
+        &witness.post_economic_root, &b_root_1,
+        "the root B admitted"
+    );
+
+    // The EK steps the acceptance bundle names as each side's predecessor,
+    // and every step before them back to the relationship's first (its prior
+    // absent). The verifier above is a party and held them, so the check read
+    // none; a proof that carries no relationship record needs them all, each
+    // once, forward from the AK.
+    let mut recorded = recorded;
+    {
+        use prost::Message;
+        let bundle_tag = dsm::common::domain_tags::TAG_DSM_PEER_TRANSFER_ACCEPTANCE;
+        let bundle = recorded
+            .iter()
+            .find(|(ns, _, _)| ns.source_bytes() == bundle_tag.source_bytes())
+            .map(|(_, _, bytes)| bytes.clone())
+            .expect("the check read the acceptance bundle");
+        let bundle = dsm::types::proto::PeerTransferAcceptanceEvidenceV1::decode(bundle.as_slice())
+            .expect("the bundle decodes");
+        let set = crate::sdk::storage_set::canonical_set(crate::economic_fixtures::NETWORK)
+            .expect("canonical set");
+        for prior in [bundle.a_prior_step_addr, bundle.b_prior_step_addr] {
+            let mut cursor: Option<[u8; 32]> = prior.map(|p| {
+                p.as_slice()
+                    .try_into()
+                    .expect("a prior step address is 32 bytes")
+            });
+            while let Some(addr) = cursor {
+                let bytes = crate::sdk::storage_io::fetch_immutable(
+                    &set,
+                    dsm::common::domain_tags::TAG_DSM_EK_CERT_STEP,
+                    &addr,
+                )
+                .await
+                .expect("the EK step fetch")
+                .expect("a member holds the EK step");
+                assert_eq!(
+                    dsm::economic::peer_acceptance::ek_cert_step_addr(&bytes),
+                    addr,
+                    "the step's bytes hash to its address"
+                );
+                let step = dsm::types::proto::EkCertStepV1::decode(bytes.as_slice())
+                    .expect("the EK step decodes");
+                cursor = step.prior_step_addr.as_ref().map(|p| {
+                    p.as_slice()
+                        .try_into()
+                        .expect("a prior step address is 32 bytes")
+                });
+                recorded.push((dsm::common::domain_tags::TAG_DSM_EK_CERT_STEP, addr, bytes));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut put = |name: &str, bytes: &[u8]| {
+        out.push(u8::try_from(name.len()).expect("a short name"));
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(
+            &u32::try_from(bytes.len())
+                .expect("a field under 4 GiB")
+                .to_be_bytes(),
+        );
+        out.extend_from_slice(bytes);
+    };
+    put("network", crate::economic_fixtures::NETWORK);
+    put("a_genesis", &p.a.genesis);
+    put("a_device", &p.a.device_id);
+    put("b_genesis", &b_genesis);
+    put("b_device", &b_device);
+    put("a_claim_1", &a1);
+    put("a_claim_2", &a2);
+    put("b_claim_1", &b1);
+    put("a_root_1", &a_root_1);
+    put("a_root_2", &a_root_2);
+    put("b_root_1", &b_root_1);
+    put("objects", &(recorded.len() as u64).to_be_bytes());
+    for (i, (ns, addr, bytes)) in recorded.iter().enumerate() {
+        put(&format!("obj{i}_ns"), ns.source_bytes());
+        put(&format!("obj{i}_addr"), addr);
+        put(&format!("obj{i}_bytes"), bytes);
+    }
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/tmp");
+    std::fs::create_dir_all(dir).expect("the vector's directory");
+    let path = format!("{dir}/economic_credit.bin");
+    std::fs::write(&path, &out).expect("the vector written");
+    eprintln!(
+        "credit vector: {} objects, {} bytes at {path}",
+        recorded.len(),
+        out.len()
+    );
+}
+
+/// Repeated payments both ways, as the production route makes them: A pays B
+/// 10, B pays A 4, A pays B 3, B pays A 2, the receiver and then the payer
+/// syncing after each (the payer finalizes on the receiver's release). Each credit is checked by Core's own check of the credit, by
+/// the other party (which holds no state of the payee's register), and the
+/// objects it read are recorded; the ESTABLISH steps the first credit's
+/// bundle stands on are added once. Written to
+/// `target/tmp/economic_credit_repeated.bin` as the credit vector is
+/// (`a_credit_vector_is_what_cores_check_of_the_credit_reads`), with every
+/// claim and root: `a_claim_{1..5}`, `a_root_{1..5}`, `b_claim_{1..4}`,
+/// `b_root_{1..4}`, the objects each once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_repeated_payments_vector_is_what_cores_checks_of_the_credits_read() {
+    let p = Pair::boot(100, 0).await;
+    let pay = |from: &'static str, amount: u64| (from, amount);
+    let rounds = [pay("a", 10), pay("b", 4), pay("a", 3), pay("b", 2)];
+    let a_start = p.a.era_balance();
+    for (from, amount) in rounds {
+        let (payer, payee) = if from == "a" {
+            (&p.a, &p.b)
+        } else {
+            (&p.b, &p.a)
+        };
+        let sent = payer.send(payee, amount).await;
+        assert!(
+            sent.success,
+            "{from} pays {amount}: {:?}",
+            sent.error_message
+        );
+        let synced = payee.sync().await;
+        assert!(synced.success, "{:?}", synced.errors);
+        // The payer finalizes on the payee's release, so the payee may pay back.
+        let finalized = payer.sync().await;
+        assert!(finalized.success, "{:?}", finalized.errors);
+    }
+    assert_eq!(
+        p.a.era_balance(),
+        a_start - 10 + 4 - 3 + 2,
+        "A's balance after the four payments"
+    );
+    assert_eq!(
+        p.b.era_balance(),
+        10 - 4 + 3 - 2,
+        "B's balance after the four payments"
+    );
+
+    let claim_at = |d: &TestDevice, q: u64| {
+        d.enter();
+        let (_, envelope) = client_db::economic_lineage::get_frozen_root_claim(q)
+            .unwrap()
+            .expect("the device froze its claim at the position");
+        let root = match client_db::economic_lineage::get_admitted_at(q)
+            .unwrap()
+            .expect("the position is admitted")
+        {
+            dsm::economic::lineage::AdmittedEconomicPosition::SingleRoot {
+                economic_root, ..
+            } => economic_root,
+            other => panic!("a transfer's position is single-root: {other:?}"),
+        };
+        (envelope, root)
+    };
+    p.a.enter();
+    let (a_last, _) = client_db::economic_lineage::get_admitted_coordinate()
+        .unwrap()
+        .expect("A admitted");
+    assert_eq!(a_last, 5, "A: faucet claim, debit, credit, debit, credit");
+    p.b.enter();
+    let (b_last, _) = client_db::economic_lineage::get_admitted_coordinate()
+        .unwrap()
+        .expect("B admitted");
+    assert_eq!(b_last, 4, "B: credit, debit, credit, debit");
+    let a_claims: Vec<_> = (1..=5).map(|q| claim_at(&p.a, q)).collect();
+    let b_claims: Vec<_> = (1..=4).map(|q| claim_at(&p.b, q)).collect();
+
+    // Each credit, checked by the payer side's device as Core checks it.
+    let mut recorded: Vec<(
+        dsm::crypto::domain::TaggedHashDomain<'static>,
+        [u8; 32],
+        Vec<u8>,
+    )> = Vec::new();
+    let mut first_read = Vec::new();
+    let credits = [
+        (&p.a, &p.b, 1u64),
+        (&p.b, &p.a, 3),
+        (&p.a, &p.b, 3),
+        (&p.b, &p.a, 5),
+    ];
+    for (verifier, payee, q) in credits {
+        verifier.enter();
+        let (genesis, device) = (payee.genesis, payee.device_id);
+        let handle = tokio::runtime::Handle::current();
+        let (validated, read) = tokio::task::spawn_blocking(move || {
+            let set = crate::sdk::storage_set::canonical_set(crate::economic_fixtures::NETWORK)
+                .expect("canonical set");
+            let live = crate::sdk::economic_registers::LiveRegisterResolver {
+                set: &set,
+                runtime: handle,
+                expected_network_id: crate::economic_fixtures::NETWORK.to_vec(),
+                checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
+            };
+            let recorder = crate::sdk::economic_registers::RecordingResolver::new(&live);
+            let sofi =
+                crate::sdk::sofi_reads::VerifierContext::new(&set, None, None).expect("SoFi reads");
+            let validated = recorder
+                .validated_peer_step(&genesis, &device, q, &sofi.peer_position_resolver())
+                .expect("Core's check accepts the credit");
+            (validated, recorder.recorded.into_inner())
+        })
+        .await
+        .expect("join");
+        let witness = validated.witness();
+        assert_eq!(
+            witness.mutations.len(),
+            2,
+            "the consumed source and the balance"
+        );
+        assert_eq!(witness.credit_sources.len(), 1, "one source");
+        if first_read.is_empty() {
+            first_read = read.clone();
+        }
+        recorded.extend(read);
+    }
+
+    // The ESTABLISH steps the first credit's bundle names as each side's
+    // predecessor (each its relationship's first, its prior absent). Later
+    // bundles name the steps the payment before them appended.
+    {
+        use prost::Message;
+        let bundle_tag = dsm::common::domain_tags::TAG_DSM_PEER_TRANSFER_ACCEPTANCE;
+        let bundles: Vec<dsm::types::proto::PeerTransferAcceptanceEvidenceV1> = first_read
+            .iter()
+            .filter(|(ns, _, _)| ns.source_bytes() == bundle_tag.source_bytes())
+            .map(|(_, _, bytes)| {
+                dsm::types::proto::PeerTransferAcceptanceEvidenceV1::decode(bytes.as_slice())
+                    .expect("the bundle decodes")
+            })
+            .collect();
+        let set = crate::sdk::storage_set::canonical_set(crate::economic_fixtures::NETWORK)
+            .expect("canonical set");
+        let mut establish = Vec::new();
+        for bundle in &bundles {
+            for prior in [&bundle.a_prior_step_addr, &bundle.b_prior_step_addr] {
+                let Some(prior) = prior else { continue };
+                let addr: [u8; 32] = prior
+                    .as_slice()
+                    .try_into()
+                    .expect("a prior step address is 32 bytes");
+                let bytes = crate::sdk::storage_io::fetch_immutable(
+                    &set,
+                    dsm::common::domain_tags::TAG_DSM_EK_CERT_STEP,
+                    &addr,
+                )
+                .await
+                .expect("the EK step fetch")
+                .expect("a member holds the EK step");
+                let step = dsm::types::proto::EkCertStepV1::decode(bytes.as_slice())
+                    .expect("the EK step decodes");
+                assert!(
+                    step.prior_step_addr.is_none(),
+                    "the first credit's predecessors are ESTABLISH steps"
+                );
+                establish.push((dsm::common::domain_tags::TAG_DSM_EK_CERT_STEP, addr, bytes));
+            }
+        }
+        assert_eq!(
+            {
+                let mut a: Vec<_> = establish.iter().map(|(_, addr, _)| *addr).collect();
+                a.sort();
+                a.dedup();
+                a.len()
+            },
+            2,
+            "the two ESTABLISH steps, one a side"
+        );
+        recorded.extend(establish);
+    }
+    // A's faucet claim at 1, which the chain's first carry proves: its manifest, the three objects the manifest
+    // names and the reserve release funding it, fetched by the addresses Core's own decoders read.
+    {
+        use dsm::common::domain_tags as t;
+        let set = crate::sdk::storage_set::canonical_set(crate::economic_fixtures::NETWORK)
+            .expect("canonical set");
+        let fetch = |ns: dsm::crypto::domain::TaggedHashDomain<'static>, addr: [u8; 32]| {
+            let set = set.clone();
+            async move {
+                let held = crate::sdk::storage_io::fetch_immutable(&set, ns, &addr)
+                    .await
+                    .expect("the faucet object fetch");
+                let Some(bytes) = held else {
+                    panic!(
+                        "no member holds the faucet object under {:?}",
+                        String::from_utf8_lossy(ns.source_bytes())
+                    );
+                };
+                (ns, addr, bytes)
+            }
+        };
+        let claim =
+            match dsm::economic::claim_envelope::decode_registered_economic_claim(&a_claims[0].0)
+                .expect("A's first claim decodes")
+            {
+                dsm::economic::claim_envelope::RegisteredEconomicClaim::SingleRoot(c) => c,
+                other => panic!("A's faucet claim is single-root: {other:?}"),
+            };
+        let manifest = fetch(
+            t::TAG_DSM_ECONOMIC_ADMISSION_MANIFEST,
+            claim.body().admission_manifest_addr,
+        )
+        .await;
+        let m = dsm::economic::decode::decode_admission_manifest(&manifest.2)
+            .expect("the manifest decodes");
+        let successor = match m.substrate {
+            dsm::economic::claim::AdmissionSubstrate::DsmSuccessor { evidence_addr } => {
+                evidence_addr
+            }
+            other => panic!("A's faucet claim rests on a DSM successor: {other:?}"),
+        };
+        assert_eq!(
+            m.provenance_evidence_addrs().len(),
+            1,
+            "the faucet claim is funded by one reserve release"
+        );
+        let release = m.provenance_evidence_addrs()[0];
+        recorded.push(manifest);
+        recorded.push(
+            fetch(
+                t::TAG_DSM_ECONOMIC_TRANSITION_WITNESS_OBJ,
+                m.transition_witness_addr,
+            )
+            .await,
+        );
+        recorded.push(
+            fetch(
+                t::TAG_DSM_ECONOMIC_AUTHORITY_EVIDENCE,
+                m.authority_evidence_addr,
+            )
+            .await,
+        );
+        recorded.push(fetch(t::TAG_DSM_ECONOMIC_SUCCESSOR_EVIDENCE, successor).await);
+        // The release is named by its full address (`release_evidence_addr`), the address the faucet flow stored
+        // its exact bytes at, not by an inner identity.
+        let served = crate::sdk::storage_node_sdk::SetClient::new(&set)
+            .expect("the set's client")
+            .fetch_verified(&release)
+            .await;
+        let Some(release_bytes) = served else {
+            panic!("no member holds the reserve release");
+        };
+        assert_eq!(
+            dsm::storage_object::immutable_addr(t::TAG_DSM_NATIVE_RESERVE_RELEASE, &release_bytes),
+            release,
+            "the release's bytes are at its address"
+        );
+        recorded.push((t::TAG_DSM_NATIVE_RESERVE_RELEASE, release, release_bytes));
+    }
+    let mut seen = std::collections::BTreeSet::new();
+    recorded.retain(|(ns, addr, _)| seen.insert((ns.source_bytes().to_vec(), *addr)));
+
+    let mut out = Vec::new();
+    let mut put = |name: &str, bytes: &[u8]| {
+        out.push(u8::try_from(name.len()).expect("a short name"));
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(
+            &u32::try_from(bytes.len())
+                .expect("a field under 4 GiB")
+                .to_be_bytes(),
+        );
+        out.extend_from_slice(bytes);
+    };
+    put("network", crate::economic_fixtures::NETWORK);
+    put("a_genesis", &p.a.genesis);
+    put("a_device", &p.a.device_id);
+    put("b_genesis", &p.b.genesis);
+    put("b_device", &p.b.device_id);
+    for (i, (claim, root)) in a_claims.iter().enumerate() {
+        put(&format!("a_claim_{}", i + 1), claim);
+        put(&format!("a_root_{}", i + 1), root);
+    }
+    for (i, (claim, root)) in b_claims.iter().enumerate() {
+        put(&format!("b_claim_{}", i + 1), claim);
+        put(&format!("b_root_{}", i + 1), root);
+    }
+    put("objects", &(recorded.len() as u64).to_be_bytes());
+    for (i, (ns, addr, bytes)) in recorded.iter().enumerate() {
+        put(&format!("obj{i}_ns"), ns.source_bytes());
+        put(&format!("obj{i}_addr"), addr);
+        put(&format!("obj{i}_bytes"), bytes);
+    }
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../target/tmp");
+    std::fs::create_dir_all(dir).expect("the vector's directory");
+    let path = format!("{dir}/economic_credit_repeated.bin");
+    std::fs::write(&path, &out).expect("the vector written");
+    eprintln!(
+        "repeated credit vector: {} objects, {} bytes at {path}",
+        recorded.len(),
+        out.len()
+    );
+}

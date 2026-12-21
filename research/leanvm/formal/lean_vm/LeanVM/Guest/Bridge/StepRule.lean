@@ -71,7 +71,7 @@ structure JumpCells {κ : ℕ} (img : MemoryImage κ) (A : String → FnAl) (e :
       getF (A e.I.t.name).X.jt (a.2 + k) = some t → cellAt img e.I.fp od = some (ofK (addressOfIndex t))
   site : ∀ es vs, walk e.σ e.fn.body = .ret es vs → ∀ (i : ℕ) (c : Call) q (s : B2C.Site), (calls es)[i]? = some c →
     c.taken = true →
-    (A e.I.t.name).X.siteAt q c.args c.rets = some s → ∃ kfp, e.I.kidFps[i]? = some kfp ∧
+    (A e.I.t.name).X.siteAt q c.f c.args c.rets = some s → ∃ kfp, e.I.kidFps[i]? = some kfp ∧
       cellAt img e.I.fp q = some (ofK (addressOfIndex kfp)) ∧
       cellAt img kfp 0 = some (ofK (addressOfIndex s.r)) ∧ cellAt img kfp 1 = some (ofK (addressOfIndex e.I.fp)) ∧
       (s.tgt ≠ 0 → cellAt img e.I.fp s.tgt = some (ofK (addressOfIndex (A c.f).X.entry)))
@@ -514,7 +514,7 @@ theorem stepRule_at (hP : ProgAl prog P A)
     have hcalls : calls e'.es = ⟨fs[i], args, rets, true⟩ :: calls es' := by rw [hes']; rfl
     obtain ⟨J, hJ, fn, hk, hkf, hfJ, hname⟩ := hE'.callee_named hIs hcalls rfl
     obtain ⟨kfp, hkfp, hq, hk0, hk1, htg⟩ := hc.site _ vs0 hw0 e'.nc _ of s
-      (by rw [← hfull]; exact calls_at hcalls) rfl hs
+      (by rw [← hfull]; exact calls_at hcalls) rfl (AlignCtx.siteAt_dsp hs)
     rw [← hI, hkf] at hkfp
     obtain rfl := Option.some.inj hkfp
     obtain ⟨e'', hm'', hI'', ha''⟩ := atPc_dispatch (P := P) (rd := rd) (Is := Is) hent hal hp hzc hc'

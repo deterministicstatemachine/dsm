@@ -162,6 +162,7 @@ def Atom.vars : Atom → List V
   | .assertNe x i p => [x, i, p]
   | .rangeCheck x y t1 t2 k => [x, y, t1, t2, k]
   | .keccak ins outs _ _ => ins ++ outs
+  | .blake3 ins outs => ins ++ outs
   | .frameAddr p run => p :: run
   | .hint _ => []
   | .touch t p => [p, t]
@@ -181,6 +182,8 @@ def Atom.rel (rd : Reader) : Atom → List E → Prop
   | .keccak ins outs inOdd outOdd, ws => ins.length = 13 ∧ ∃ outCells : KeccakOutputCells,
       outs.length = outCells.cellCount ∧
         KeccakCellsRelation (cells13 (ws.take 13)) inOdd (cells13 (ws.drop 13)) outOdd outCells
+  | .blake3 ins outs, ws => ins.length = 13 ∧ outs.length = 2 ∧
+      Blake3CellsRelation (cells13 (ws.take 13)) (cells13 (ws.drop 13))
   | .frameAddr _ run, p :: ws => IsInK p ∧ ∀ (k : Nat) (_ : k < run.length) (w : E),
       rd (p.limb 0 * addressOfIndex k) = some w → w = ws.getD k 0
   | .hint _, _ => True
@@ -366,6 +369,12 @@ theorem Atom.rel_map (rd : Reader) (σ : Val) (a : Atom) :
     a.rel rd (a.vars.map σ) ↔ a.Holds rd σ := by
   cases a with
   | keccak ins outs i o =>
+    simp only [Atom.vars, List.map_append, Atom.rel, Atom.Holds]
+    refine and_congr_right fun hi => ?_
+    have hl : (ins.map σ).length = 13 := by rw [List.length_map, hi]
+    rw [List.take_append_of_le_length (by omega), List.take_of_length_le (by omega),
+      List.drop_append_of_le_length (by omega), List.drop_of_length_le (by omega), List.nil_append]
+  | blake3 ins outs =>
     simp only [Atom.vars, List.map_append, Atom.rel, Atom.Holds]
     refine and_congr_right fun hi => ?_
     have hl : (ins.map σ).length = 13 := by rw [List.length_map, hi]

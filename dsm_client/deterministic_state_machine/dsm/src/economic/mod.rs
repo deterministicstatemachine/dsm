@@ -52,6 +52,8 @@
 
 pub mod admission;
 pub mod authority_evidence;
+#[cfg(test)]
+mod carry_property_tests;
 pub mod claim;
 pub mod claim_envelope;
 pub mod classifier;
@@ -64,6 +66,7 @@ pub mod lineage;
 pub mod mutation;
 pub mod native_reserve;
 pub mod offline_boundary;
+pub mod payer_carry;
 pub mod peer_acceptance;
 pub mod peer_lineage;
 pub mod provenance;

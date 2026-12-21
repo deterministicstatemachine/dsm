@@ -31,6 +31,8 @@ pub mod bitcoin_helpers;
 pub mod bitcoin_invoke_routes;
 pub mod bitcoin_query_routes;
 #[cfg(test)]
+mod carry_property_tests;
+#[cfg(test)]
 mod computed_escrow_e2e_tests;
 #[cfg(test)]
 mod connect_duel_e2e_tests;

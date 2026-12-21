@@ -1502,6 +1502,14 @@ mod tests {
     use dsm::types::proto as generated;
     use dsm::types::operations::Operation;
 
+    fn insert_token(
+        row: &crate::storage::client_db::token_registry::TokenRegistryRow,
+    ) -> anyhow::Result<()> {
+        let binding = crate::storage::client_db::get_connection()?;
+        let conn = binding.lock().expect("lock");
+        crate::storage::client_db::token_registry::insert_token_with_conn(&conn, row)
+    }
+
     /// Rendering is exact at the magnitudes a hand-rolled conversion gets
     /// wrong, in both directions of sign.
     #[test]
@@ -1890,7 +1898,7 @@ mod tests {
         commit: [u8; 32],
         genesis_supply: u128,
     ) {
-        crate::storage::client_db::token_registry::insert_token(
+        insert_token(
             &crate::storage::client_db::token_registry::TokenRegistryRow {
                 token_id: format!("token-{}", policy.ticker),
                 policy_commit: commit,
@@ -1951,7 +1959,7 @@ mod tests {
     #[serial_test::serial]
     fn a_created_token_named_btc_takes_its_own_decimals() {
         fresh_db();
-        crate::storage::client_db::token_registry::insert_token(
+        insert_token(
             &crate::storage::client_db::token_registry::TokenRegistryRow {
                 token_id: "token-BTC".to_string(),
                 policy_commit: [0x42; 32],

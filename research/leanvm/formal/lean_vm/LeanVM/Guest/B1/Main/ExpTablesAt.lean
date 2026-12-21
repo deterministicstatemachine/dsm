@@ -15,7 +15,7 @@ import LeanVM.Guest.LitRef
 /-!
 # `exponent_tables`, placed
 
-`exponent_tables` allocates one `HeapBuf(236 + 2^11)` from `b = fp + fs "exponent_tables"` and
+`exponent_tables` allocates one `HeapBuf(239 + 2^11)` from `b = fp + fs "exponent_tables"` and
 writes the table and its bit windows there (`expTabAllWords`). `et_at`: on a memory holding them,
 it holds at `fp` by its frame and its buffer, returning `g^b` and claiming the buffer.
 -/
@@ -49,7 +49,7 @@ theorem et_split : Fn.body fn% «exponent_tables» = etAs.map Stmt.atom ++ [.ret
 theorem et_straight : (etAs.map Stmt.atom).all Main.Stmt.straight = true := by
   simp [Main.Stmt.straight]
 
-theorem length_expTableWords : expTableWords.length = 236 := by
+theorem length_expTableWords : expTableWords.length = 239 := by
   simp [expTableWords, length_etWordsN]
 
 /-- The table's first `34` words are the squares `g^(2^j)`. -/

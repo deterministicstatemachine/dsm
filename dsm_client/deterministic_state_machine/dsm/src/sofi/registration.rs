@@ -408,7 +408,7 @@ fn names_the_fulfillment(
 ) -> bool {
     matches!(
         claim,
-        RegisteredEconomicClaim::ConditionalSofi(c)
+        RegisteredEconomicClaim::ConditionalSofi(c, _)
             if c.fulfillment_id == derive::fulfillment_id(fulfillment)
     )
 }

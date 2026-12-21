@@ -102,27 +102,18 @@ theorem fwdOff_spec {X : AlignCtx} {i t o : ℕ} (h : X.fwdOff i t = some o) : X
   · rw [Exec.natSeq_eq] at h
     exact ⟨by simpa using h1, (Option.some.inj h).symm⟩
 
-theorem siteAt_spec {X : AlignCtx} {q : ℕ} {args rets : List V} {s : B2C.Site} (h : X.siteAt q args rets = some s) :
-    getF X.sites q = some s ∧ s.args.length = args.length ∧ s.rets.length = rets.length := by
-  unfold AlignCtx.siteAt at h
-  split at h
-  · rename_i s' hs'
-    simp only [Bool.cond_eq_ite, Bool.and_eq_true, beq_iff_eq] at h
-    split_ifs at h with hh
-    cases h
-    exact ⟨hs', by rw [hh.1]; simp, by rw [hh.2]; simp⟩
-  · cases h
+theorem siteAt_spec {X : AlignCtx} {q : ℕ} {f : String} {args rets : List V} {s : B2C.Site}
+    (h : X.siteAt q f args rets = some s) :
+    getF X.sites q = some s ∧ s.args.length = args.length ∧ s.rets.length = rets.length ∧
+      (s.f.isEmpty || s.f == f) = true := by
+  obtain ⟨hs, ha, hr, hf⟩ := AlignCtx.siteAt_some_iff.mp h
+  exact ⟨hs, by rw [ha]; simp, by rw [hr]; simp, hf⟩
 
-theorem siteAt_eq {X : AlignCtx} {q : ℕ} {args rets : List V} {s : B2C.Site} (h : X.siteAt q args rets = some s) :
-    getF X.sites q = some s ∧ s.args = args.map (·.idx) ∧ s.rets = rets.map (·.idx) := by
-  unfold AlignCtx.siteAt at h
-  split at h
-  · rename_i s' hs'
-    simp only [Bool.cond_eq_ite, Bool.and_eq_true, beq_iff_eq] at h
-    split_ifs at h with hh
-    cases h
-    exact ⟨hs', hh.1, hh.2⟩
-  · cases h
+theorem siteAt_eq {X : AlignCtx} {q : ℕ} {f : String} {args rets : List V} {s : B2C.Site}
+    (h : X.siteAt q f args rets = some s) :
+    getF X.sites q = some s ∧ s.args = args.map (·.idx) ∧ s.rets = rets.map (·.idx) ∧
+      (s.f.isEmpty || s.f == f) = true :=
+  AlignCtx.siteAt_some_iff.mp h
 
 theorem entOk_spec {X : AlignCtx} {t : ℕ} {f : String} (h : X.entOk t f = true) : getF X.ents t = some f := by
   unfold AlignCtx.entOk at h
@@ -339,7 +330,7 @@ theorem lookup_mem {α β : Type} [BEq α] [LawfulBEq α] {a : α} {b : β} :
 
 /-- A dispatch site's `JUMP`: what `dspSite` says. -/
 theorem dspSite_of {X : AlignCtx} {od of : ℕ} {args rets : List V} {s : B2C.Site} (hpc : X.pcAt od = none)
-    (hsite : X.siteAt of args rets = some s) (htg : s.tgt = od) (hd0 : od ≠ 0) : dspSite X od of = true := by
+    {f : String} (hsite : X.siteAt of f args rets = some s) (htg : s.tgt = od) (hd0 : od ≠ 0) : dspSite X od of = true := by
   obtain ⟨hs, -, -⟩ := siteAt_spec hsite
   have h0 : Nat.beq od 0 = false := by cases h : Nat.beq od 0 <;> simp_all [Nat.beq_eq]
   simp only [dspSite, hpc, hs, h0, htg, Nat.beq_refl, Option.isNone_none, Bool.not_false, Bool.and_self]
@@ -348,7 +339,7 @@ theorem dspSite_of {X : AlignCtx} {od of : ℕ} {args rets : List V} {s : B2C.Si
 dispatch at its site among them. -/
 theorem dsp_at {Cf : CFun} (hcb : (stmtsOf Cf.fn.body).all (dspB Cf) = true) {k od of : ℕ} (hdj : dspJ Cf k od of = true) {x : V}
     {fs : List String} {args rets : List V} {s : B2C.Site} (hst : Stmt.dispatch x fs args rets ∈ stmtsOf Cf.fn.body)
-    (hsite : Cf.X.siteAt of args rets = some s) :
+    (hsite : Cf.X.siteAt of "" args rets = some s) :
     ∃ pcs, Cf.frame.calls.get k = some pcs ∧ Cf.frame.arms.get k = none ∧ Cf.X.selfAt of = false ∧
       Cf.X.nextAt of = false ∧ s.r < 2 ^ 30 ∧ s.tgt = od ∧ (∀ t ∈ pcs, dspPc Cf s t = true) ∧
       ∀ f ∈ fs, ∃ t ∈ pcs, Cf.X.entOk t f = true := by
@@ -375,7 +366,7 @@ theorem dsp_at {Cf : CFun} (hcb : (stmtsOf Cf.fn.body).all (dspB Cf) = true) {k 
 theorem honF_dsp {img : MemoryImage κ} {Cf : CFun} {fp : ℕ} {σ : Val} (hσ : HonF img Cf fp σ) {f : String}
     {args rets : List V} {pre es : List Ev}
     {vs : List V} (hb : walk σ Cf.fn.body = .ret (pre ++ Ev.call f args rets :: es) vs) {q : ℕ} {s : B2C.Site}
-    (hsite : Cf.X.siteAt q args rets = some s) (htg : s.tgt ≠ 0) {t : ℕ} (he : Cf.X.entOk t f = true) :
+    (hsite : Cf.X.siteAt q f args rets = some s) (htg : s.tgt ≠ 0) {t : ℕ} (he : Cf.X.entOk t f = true) :
     Rd img fp s.tgt = some (ofK (g ^ t)) :=
   hσ.tgt _ _ hb (calls pre).length ⟨f, args, rets, true⟩ q s calls_mid rfl hsite htg t he
 
@@ -429,8 +420,8 @@ theorem core_tgt {img : MemoryImage κ} {Cf : CFun} {code : List OffsetInstructi
     split at hpt
     · rename_i f1 hf1
       simp only [Bool.and_eq_true, decide_eq_true_eq] at hpt
-      have hrd := honF_dsp hσ (pre := pre ++ (as ++ bs).map Ev.atom) (by rw [hb, hes, List.append_assoc]) hsite
-        (by omega) hte
+      have hrd := honF_dsp hσ (pre := pre ++ (as ++ bs).map Ev.atom) (by rw [hb, hes, List.append_assoc])
+        (AlignCtx.siteAt_dsp hsite) (by omega) hte
       rw [htg, hdv, Option.some.injEq] at hrd
       subst hrd
       have hgt : (g : K) ^ t = g ^ pc := by simpa using hdl
@@ -810,7 +801,7 @@ theorem core_jtd {img : MemoryImage κ} (hκ : κ ≤ 28) {K : Mode.Cert} {Cf : 
         rw [ha] at ha'; cases ha'
       · exact h
     obtain ⟨-, -, s0, -, -, hsite, -, -⟩ := headH_dispatch hh hcur
-    obtain ⟨hs0, hargs, hrets⟩ := siteAt_eq hsite
+    obtain ⟨hs0, hargs, hrets, -⟩ := siteAt_eq hsite
     have hs1 : getF Cf.X.sites of = some s0 := hs0
     rw [hst] at hs1
     cases hs1
@@ -1892,7 +1883,7 @@ are written by the events before it (`hrw`); the callee frame holds the header a
 theorem call_split {img : MemoryImage κ} (hκ : κ ≤ 28) {Cf : CFun} {s s1 s' : St} {f : String} {args rets : List V}
     {st : B2C.Site} {of : ℕ} {pos' : List Stmt} {as : List Atom} {σ : Val} {pre es : List Ev} {vs : List V}
     {rd : Reader} (hm : Moves (refMem img) s s1) (sof : of < 2 ^ 28)
-    (h1 : s1.mem.get (s1.fp + of) = some (ofK (g ^ s'.fp))) (hsite : Cf.X.siteAt of args rets = some st)
+    (h1 : s1.mem.get (s1.fp + of) = some (ofK (g ^ s'.fp))) (hsite : Cf.X.siteAt of f args rets = some st)
     (hσ : HonF img Cf s.fp σ) (hb : walk σ Cf.fn.body = .ret (pre ++ es) vs)
     (hrw : ReadsAt Cf.sigOf Cf.H rd σ (Cf.fn.params.map σ) pre es)
     (hk : ∃ (evs : List Ev) (cs : List Atom) (es' : List Ev), es = evs ++ Ev.call f args rets :: (cs.map Ev.atom ++ es') ∧

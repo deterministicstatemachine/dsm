@@ -38,7 +38,7 @@ theorem pair_callLC {X : AlignCtx} {O S : Exec.Trie Unit} {body : List Stmt}
     (hf : fwdJ X i oc od of = false) (hnr : ¬ (od = 0 ∧ of = 1)) (hm : X.main = false) (hsf : X.selfAt of = false)
     (hst : ∀ s ∈ stmtsOf body, loopStmtC s = true)
     (hcif : ∀ c f args, Stmt.callIf c f args ∈ stmtsOf body → X.nzAt (X.locAt c.idx) = false) :
-    ∃ f args rets s t o pos', Stmt.call f args rets ∈ stmtsOf body ∧ X.siteAt of args rets = some s ∧
+    ∃ f args rets s t o pos', Stmt.call f args rets ∈ stmtsOf body ∧ X.siteAt of f args rets = some s ∧
       X.pcAt od = some t ∧ X.entOk t f = true ∧
       X.fwdOff i s.r = some o ∧ pairAt (PairCtx.ofH X H O S) body code d o = some pos' ∧
       ∃ as : List Atom, List.Forall₂ (Pairs X) (as.filter flowAtom)
@@ -81,7 +81,7 @@ theorem pair_callLC {X : AlignCtx} {O S : Exec.Trie Unit} {body : List Stmt}
     | dispatch x fs args rets => exact absurd (hst _ hs) (by simp [loopStmtC])
     | call f args rets => exact ⟨f, args, rets, rfl⟩
   simp only [headStepH, hcur] at hr
-  rcases hsite : X.siteAt of args rets with _ | s
+  rcases hsite : X.siteAt of f args rets with _ | s
   · simp [hsite] at hr
   rcases hpt : X.pcAt od with _ | t
   · simp [hsite, hpt] at hr

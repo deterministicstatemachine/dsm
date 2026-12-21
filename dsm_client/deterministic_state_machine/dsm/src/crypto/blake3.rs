@@ -22,7 +22,7 @@
 //! ```
 //!
 //! This makes cross-token hash collisions mathematically impossible. See
-//! [`token_domain_hasher`], [`token_domain_hash`], [`token_domain_hash_bytes`].
+//! [`token_domain_hasher`], [`token_domain_hash`].
 //!
 //! # Key Functions
 //!
@@ -31,7 +31,6 @@
 //! - [`domain_hash_bytes`] -- one-shot domain-separated hash returning `[u8; 32]`.
 //! - [`token_domain_hasher`] -- hierarchical hasher for token operations.
 //! - [`token_domain_hash`] -- one-shot hierarchical token hash.
-//! - [`token_domain_hash_bytes`] -- one-shot hierarchical token hash returning bytes.
 //!
 //! # Thread Safety
 //!
@@ -172,13 +171,6 @@ pub fn token_domain_hash(policy_commit: &[u8; 32], verb: &str, data: &[u8]) -> H
     hasher.finalize()
 }
 
-/// One-shot hierarchical domain hash returning raw bytes.
-///
-/// Same as [`token_domain_hash`] but returns `[u8; 32]` directly.
-pub fn token_domain_hash_bytes(policy_commit: &[u8; 32], verb: &str, data: &[u8]) -> [u8; 32] {
-    *token_domain_hash(policy_commit, verb, data).as_bytes()
-}
-
 #[cfg(test)]
 mod tests_token_domain {
     use super::*;
@@ -255,16 +247,6 @@ mod tests_token_domain {
         // Must differ from non-empty data
         let h2 = token_domain_hash(&pc, "transfer", b"x");
         assert_ne!(h.as_bytes(), h2.as_bytes());
-    }
-
-    #[test]
-    fn bytes_variant_matches_hash_variant() {
-        let pc = test_policy_a();
-        let data = b"consistency check";
-        let h = token_domain_hash(&pc, "burn", data);
-        let hb = token_domain_hash_bytes(&pc, "burn", data);
-        assert_eq!(h.as_bytes(), &hb);
-        assert_eq!(hb.len(), 32);
     }
 
     #[test]

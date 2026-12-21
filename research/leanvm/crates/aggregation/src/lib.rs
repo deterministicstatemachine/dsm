@@ -56,7 +56,7 @@ mod tests;
 
 pub use claims::{AggregateClaims, LeanSphincsClaim, LeanXmssClaim, OutputClaims, VAULT_SLOTS, VaultChain};
 pub use error::AggregateError;
-pub use guest::unified_guest;
+pub use guest::{unified_guest, unified_guest_iv};
 pub use node::{VaultStep, aggregate, aggregate_with_vault};
 pub use proof::AggregateProof;
 

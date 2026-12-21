@@ -26,8 +26,8 @@ candidate stack, any predicate `R` of the candidates fixed before the phase, and
 `T ≤ 2^-125`, that there is a specification of `flockPhase` in the doom calculus:
 
 * from "no candidate of `S` meets `R` and Flock's predicate on its committed `q_flock`"
-  (`FlockAuxQ`, the instance's `flockAux`: every instance of the `BLAKE3` table is accepted by
-  Flock's walk);
+  (`FlockAuxQ`, the instance's `flockAux`: every instance below the `BLAKE3` table's announced
+  rows is a compression; the padding instances past them state nothing);
 * to "no candidate of `S` meets `R` with `q_flock`'s true slices at the returned point equal to
   the returned slices" (`FlockSlicesTrue`, the slices ring switching reads on region `QFLOCK`);
 * every group of challenges at most `εmsg = 2^-125` after the grind before it, lead at most `εmsg`.

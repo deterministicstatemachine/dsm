@@ -357,29 +357,6 @@ pub fn advance_resolved(
     moved_by(derived, precommit, fulfillment)
 }
 
-/// The trader's OWN resolved position, replayed by a wallet restored from its
-/// phrase (DSM Amendment A40): the verdict, the root, the claim, the balances,
-/// the leaves and the vault states exactly as [`advance_resolved`] derived them
-/// on the device that took the position, from the same public objects and the
-/// same facts, by the same functions.
-///
-/// What it leaves out is the adoption precondition. The trader's device held
-/// it when it admitted the position, and refused a realized advance without
-/// it, so a position its register holds already passed it. A restored device
-/// rebuilds what that admission installed; nothing in it depends on adoption,
-/// and the leaves are refused unless they recompute the root the register
-/// holds ([`ResolvedAdvance::installed_leaves`]).
-pub fn advance_own_replayed(
-    previous: &ValidatedEconomicRoot,
-    precommit: &TraderPrecommitBody,
-    fulfillment: &TraderFulfillmentBody,
-    parent_claim: &ParentClaimRef,
-    established: &Established,
-) -> Result<ResolvedAdvance, AdvanceError> {
-    let derived = derive_resolved(previous, precommit, fulfillment, parent_claim, established)?;
-    moved_by(derived, precommit, fulfillment)
-}
-
 /// What the verdict `derived` moves: for a `Realized` one, the balances the
 /// realize root holds for the tokens T° moves, the leaves it holds for every
 /// key T° touches, and the state each leg selected, all from the bytes the
@@ -507,6 +484,14 @@ fn derive_resolved<'e>(
     if *parent_claim != *precommit.parent_claim_ref() {
         return Err(AdvanceError::ParentClaimMismatch);
     }
+    // A conditional parent is named by the exact value its root cell holds,
+    // F under its one signature and P: the predecessor's own claim entry
+    // (DSM Amendment A48), as a single-root claim's parent is.
+    if let ParentClaimRef::Conditional { claim_entry, .. } = precommit.parent_claim_ref() {
+        if *claim_entry != previous.claim_entry() {
+            return Err(AdvanceError::ParentClaimMismatch);
+        }
+    }
     // The facts must be THIS operation's: established for this F, bound to
     // this P's E. Facts of another exercise, however resolved, install
     // nothing here.
@@ -543,11 +528,16 @@ fn derive_resolved<'e>(
     };
     // C_q is DERIVED from (P, F): the claim accepted at q is the one they
     // derive, never one read out of a register.
-    let derived_digest =
-        derive::claim_ref(&derive::resolution_claim(precommit, fulfillment).encode());
+    let c_q = derive::resolution_claim(precommit, fulfillment).encode();
+    let derived_digest = derive::claim_ref(&c_q);
+    // What the next claim names as its parent: the root cell's id of the
+    // claim holding it (`economic::register::read_root_cell`).
+    // The claim at q + 1 names K_root(q)'s exact value, F under its one
+    // signature and P, as its parent (DSM Amendment A48).
+    let claim_entry = *established.claim_entry();
     Ok(Derived {
         resolution,
-        root: ValidatedEconomicRoot::from_resolved_sofi_position(q, root),
+        root: ValidatedEconomicRoot::from_resolved_sofi_position(q, root, claim_entry),
         claim: crate::economic::lineage::AcceptedClaim::from_resolved_sofi_position(
             *precommit.genesis(),
             *precommit.device_id(),
@@ -829,6 +819,7 @@ pub struct AcceptedVaultGenesis {
     preimage: VaultGenesisPreimage,
     genesis_root: D32,
     terms: GenesisTerms,
+    owner_statement: Option<D32>,
 }
 
 impl AcceptedVaultGenesis {
@@ -846,6 +837,7 @@ impl AcceptedVaultGenesis {
             preimage,
             genesis_root,
             terms: GenesisTerms::Market(market),
+            owner_statement: None,
         }
     }
 
@@ -890,6 +882,24 @@ impl AcceptedVaultGenesis {
             GenesisTerms::Computed(terms) => Some(terms),
             GenesisTerms::Market(..) | GenesisTerms::Escrow(..) => None,
         }
+    }
+
+    /// The step statement `T` of the owner's carry at `p_create` that the
+    /// owner's creation was accepted through (its anchors): what a
+    /// conditional carry's witness W names for this vault's leg. Every
+    /// genesis the SoFi verifier accepts holds it (`Verifier::vault_genesis`:
+    /// from the carry Core verified at `p_create`, or kept with the genesis);
+    /// `None` for an acceptance not joined to its owner's carry, which
+    /// `payer_carry::owner_statements` refuses at its leg.
+    pub fn owner_statement(&self) -> Option<&D32> {
+        self.owner_statement.as_ref()
+    }
+
+    /// This acceptance with the owner carry's statement `T` it was accepted
+    /// beside. Data only: nothing it establishes changes.
+    pub fn with_owner_statement(mut self, statement: D32) -> Self {
+        self.owner_statement = Some(statement);
+        self
     }
 }
 
@@ -1006,6 +1016,7 @@ pub fn kept_genesis_accepted(
         },
         token_policies,
     )
+    .map(|accepted| accepted.with_owner_statement(owner.statement))
 }
 
 /// The owner's creation a device kept from the walk that validated it: the
@@ -1016,6 +1027,11 @@ pub struct KeptOwnerCreation {
     pub device_id: D32,
     pub position: u64,
     pub operation: crate::types::operations::Operation,
+    /// The step statement `T` of the owner's carry at `position` the
+    /// creation was accepted through: the anchors of the carry Core verified
+    /// when it accepted the step ([`AcceptedVaultGenesis::owner_statement`]),
+    /// kept with the genesis.
+    pub statement: D32,
 }
 
 /// The owner's validated transition, as far as acceptance reads it.
@@ -1145,6 +1161,7 @@ fn creation_accepted(
         preimage,
         genesis_root,
         terms,
+        owner_statement: None,
     })
 }
 
@@ -1199,6 +1216,8 @@ mod tests {
     const G: D32 = [0x11; 32];
     use crate::sofi::validation::fixtures::dev;
     const P_POS: u64 = 5;
+    /// The entry digest of `K_root(q)`'s value the stated facts carry.
+    const HELD_ENTRY: D32 = [0x7C; 32];
     const SIG_ALG: u16 = crate::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F;
 
     fn d(byte: u8) -> D32 {
@@ -1254,6 +1273,7 @@ mod tests {
                 economic_position: P_POS,
                 economic_root: root,
                 claim_ref: d(0x66),
+                claim_entry: crate::economic::lineage::activation_parent(),
             },
         )
         .expect("an ordinary admitted position")
@@ -1315,6 +1335,7 @@ mod tests {
             .collect();
         Established::Facts(Box::new(EstablishedFacts {
             fulfillment_id: derive::fulfillment_id(f),
+            claim_entry: HELD_ENTRY,
             external_commitment: e,
             pair: PairStanding::Registered,
             conformance: Validation::Valid,
@@ -1363,6 +1384,63 @@ mod tests {
         (fx, receiver)
     }
 
+    /// DSM Amendment A48: a `P` on a conditional parent names the exact value
+    /// that parent's root cell holds, `F` under its one signature and `P`.
+    /// The predecessor's claim entry is that value's digest; a `P` naming the
+    /// same fulfillment under any other value is refused, and the one naming
+    /// it exactly advances.
+    #[test]
+    fn a_p_on_a_conditional_parent_names_its_exact_signed_value() {
+        let (fx, receiver) = realized_rig();
+        let base = &fx.precommit;
+        let held_entry = d(0x91);
+        let on_conditional = |claim_entry| {
+            TraderPrecommitBody::new(
+                *base.genesis(),
+                *base.device_id(),
+                base.position(),
+                ParentClaimRef::Conditional {
+                    fulfillment_id: d(0x90),
+                    claim_entry,
+                },
+                *base.external_commitment(),
+                base.legs().to_vec(),
+                *base.realize_root(),
+                *base.void_root(),
+                *base.storage_set_id(),
+                base.signature_alg(),
+                base.claimant_public_key(),
+            )
+            .unwrap()
+        };
+        let previous = ValidatedEconomicRoot::from_resolved_sofi_position(
+            base.position(),
+            *base.void_root(),
+            held_entry,
+        );
+        let advance = |p: &TraderPrecommitBody| {
+            let f = fulfillment(p);
+            advance_resolved(
+                &previous,
+                p,
+                &f,
+                p.parent_claim_ref(),
+                &established(p, &f, &fx.preimage, &fx.evidence, Shape::Realized),
+                &receiver,
+            )
+        };
+        assert_eq!(
+            advance(&on_conditional(d(0x92))).map(|a| a.resolution),
+            Err(AdvanceError::ParentClaimMismatch),
+            "the same fulfillment under another value is another parent"
+        );
+        assert_eq!(
+            advance(&on_conditional(held_entry)).map(|a| a.resolution),
+            Ok(Resolution::Realized),
+            "the exact value the parent's cell holds"
+        );
+    }
+
     #[test]
     fn a_realized_position_installs_the_realize_root() {
         let (fx, receiver) = realized_rig();
@@ -1381,6 +1459,9 @@ mod tests {
         assert_eq!(advanced.effect, PositionEffect::InstallRealizeRoot);
         assert_eq!(advanced.root.economic_position(), P_POS + 1);
         assert_eq!(advanced.root.economic_root(), *p.realize_root());
+        // The claim at q + 1 names K_root(q)'s exact value, the one the facts
+        // were established over (DSM Amendment A48).
+        assert_eq!(advanced.root.claim_entry(), HELD_ENTRY);
         // The claim accepted at q is C_q, derived from (P, F).
         assert_eq!(
             (
@@ -1511,6 +1592,7 @@ mod tests {
         let refuted = |pair| {
             Established::RefutedInHand(RefutedPosition {
                 fulfillment_id: derive::fulfillment_id(&f),
+                claim_entry: HELD_ENTRY,
                 external_commitment: *p.external_commitment(),
                 refuted: RefutedInHand::Conformance,
                 pair,
@@ -1759,74 +1841,6 @@ mod tests {
         assert_eq!(installed.rows(), expected.as_slice());
     }
 
-    /// A WALLET RESTORED FROM ITS PHRASE REBUILDS EXACTLY WHAT ITS DEVICE
-    /// ADMITTED (DSM Amendment A40). Over the same `P`, `F` and facts, the
-    /// replay of the trader's own position derives the same verdict, root,
-    /// claim, balances, leaves and vault states as the advance its device ran,
-    /// realized or void. A restored device holds no adoption yet and needs
-    /// none: its leaves still recompute the realize root over the cache the
-    /// position was taken on, and over any other cache they are refused.
-    /// MUTATION CONTROL: a replay that leaves out the leaves a realized
-    /// position writes turns this red.
-    #[test]
-    fn a_replayed_own_position_derives_exactly_what_its_device_admitted() {
-        use crate::sofi::validation::fixtures::balance;
-        let (fx, receiver) = realized_rig();
-        let p = fx.precommit.clone();
-        let f = fulfillment(&p);
-        for shape in [Shape::Realized, Shape::Void] {
-            let facts = established(&p, &f, &fx.preimage, &fx.evidence, shape);
-            let admitted = advance_resolved(
-                &previous(*p.void_root()),
-                &p,
-                &f,
-                p.parent_claim_ref(),
-                &facts,
-                &receiver,
-            )
-            .unwrap();
-            let replayed = advance_own_replayed(
-                &previous(*p.void_root()),
-                &p,
-                &f,
-                p.parent_claim_ref(),
-                &facts,
-            )
-            .unwrap();
-            assert_eq!(replayed, admitted);
-        }
-
-        let facts = established(&p, &f, &fx.preimage, &fx.evidence, Shape::Realized);
-        assert!(matches!(
-            advance_resolved(
-                &previous(*p.void_root()),
-                &p,
-                &f,
-                p.parent_claim_ref(),
-                &facts,
-                &bare_receiver(),
-            ),
-            Err(AdvanceError::TokenNotAdopted { .. })
-        ));
-        let replayed = advance_own_replayed(
-            &previous(*p.void_root()),
-            &p,
-            &f,
-            p.parent_claim_ref(),
-            &facts,
-        )
-        .unwrap();
-        let installed = replayed.installed_leaves(rig_rows(&fx)).unwrap();
-        assert_eq!(root_of(installed.rows()), *p.realize_root());
-        let mut other = rig_rows(&fx);
-        other.push(row_of(&EconomicLeafState::Balance(balance(d(0x7C), 3))));
-        assert!(matches!(
-            replayed.installed_leaves(other),
-            Err(LeafCacheError::DoesNotRecomputeTheRoot { root, .. })
-                if root == *p.realize_root()
-        ));
-    }
-
     /// A CACHE THAT IS NOT THE PREDECESSOR'S INSTALLS NOTHING. A realized
     /// trade over a cache holding a leaf `P.void_root` does not, and a void
     /// over a cache missing one, give rows that do not recompute the root the
@@ -2031,6 +2045,7 @@ mod tests {
                         economic_position: P_POS + 3,
                         economic_root: pre,
                         claim_ref: d(0x66),
+                        claim_entry: crate::economic::lineage::activation_parent(),
                     },
                 )
                 .expect("an ordinary admitted position"),
@@ -2090,6 +2105,7 @@ mod tests {
                 &f,
                 &ParentClaimRef::Conditional {
                     fulfillment_id: d(0x77),
+                    claim_entry: d(0x78),
                 },
                 &facts,
                 &bare_receiver()
@@ -2336,12 +2352,14 @@ mod tests {
                 economic_position: 4,
                 economic_root: d(0xA0),
                 claim_ref: d(0x66),
+                claim_entry: crate::economic::lineage::activation_parent(),
             },
             AdmittedEconomicPosition::ResolvedSofi {
                 economic_position: 4,
                 selected_root: d(0xA0),
                 fulfillment_id: d(0xF1),
                 claim_ref: d(0x66),
+                claim_entry: crate::economic::lineage::activation_parent(),
             },
             AdmittedEconomicPosition::UnresolvedSofi {
                 economic_position: 4,
@@ -2652,7 +2670,7 @@ pub(crate) mod genesis_acceptance {
 
     /// A creation as the owner signed it, with what a verifier fetched.
     pub(crate) struct Creation {
-        preimage_bytes: Vec<u8>,
+        pub(crate) preimage_bytes: Vec<u8>,
         operation: Operation,
         token_policies: BTreeMap<D32, Vec<u8>>,
     }
@@ -2811,12 +2829,16 @@ pub(crate) mod genesis_acceptance {
             device_id: dev(),
             position: P_CREATE,
             operation: c.operation.clone(),
+            statement: [0x7A; 32],
         };
         let accepted = kept_genesis_accepted(NETWORK, &c.preimage_bytes, &kept, &c.token_policies)
             .expect("the kept genesis re-accepts");
+        // The owner carry's statement T kept with the creation comes back
+        // with the acceptance, and decides nothing else of it.
+        assert_eq!(accepted.owner_statement(), Some(&[0x7A; 32]));
         assert_eq!(
             accepted,
-            accept(&c).unwrap(),
+            accept(&c).unwrap().with_owner_statement([0x7A; 32]),
             "the same acceptance as the walk's"
         );
 

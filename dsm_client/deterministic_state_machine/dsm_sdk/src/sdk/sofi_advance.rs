@@ -533,7 +533,7 @@ pub(crate) async fn own_closure_objects(
                 position,
                 ..
             } => {
-                let Some(built_on) = own_root_before(*position)? else {
+                let Some(built_on) = own_root_before(genesis, device_id, *position).await? else {
                     continue;
                 };
                 if let Some(bytes) =
@@ -549,25 +549,40 @@ pub(crate) async fn own_closure_objects(
 }
 
 /// The root this device's position `position` was built on — the root its
-/// admitted position `position - 1` selected — which routes the cells of
+/// position `position - 1` selected — which routes the cells of
 /// `position` (`s(q)` from the parent root, as [`crate::sdk::sofi_register::cells_of`] routes `F.q` by
-/// `P.void_root`). `None` when this device admitted no position there that
-/// selected a root.
-fn own_root_before(position: u64) -> Result<Option<D32>, DsmError> {
+/// `P.void_root`). `None` when position `position - 1` selected no root or
+/// was not admitted. The admitted head is read as this device admitted it; a
+/// position before it is read one hop, Core's check of it from its own parent
+/// (DSM Amendment A49).
+async fn own_root_before(
+    genesis: &D32,
+    device_id: &D32,
+    position: u64,
+) -> Result<Option<D32>, DsmError> {
     let Some(before) = position.checked_sub(1) else {
         return Ok(None);
     };
-    Ok(
-        match economic_lineage::get_admitted_at(before)
-            .map_err(|e| storage("admitted history", e))?
-        {
-            Some(AdmittedEconomicPosition::SingleRoot { economic_root, .. }) => Some(economic_root),
-            Some(AdmittedEconomicPosition::ResolvedSofi { selected_root, .. }) => {
-                Some(selected_root)
-            }
-            Some(AdmittedEconomicPosition::UnresolvedSofi { .. }) | None => None,
+    if before == 0 {
+        return Ok(None);
+    }
+    Ok(match crate::sdk::head_rows::own_position(before)? {
+        crate::sdk::head_rows::OwnPosition::Head(admitted) => match admitted {
+            AdmittedEconomicPosition::SingleRoot { economic_root, .. } => Some(economic_root),
+            AdmittedEconomicPosition::ResolvedSofi { selected_root, .. } => Some(selected_root),
+            AdmittedEconomicPosition::UnresolvedSofi { .. } => None,
         },
-    )
+        crate::sdk::head_rows::OwnPosition::NotAdmitted => None,
+        crate::sdk::head_rows::OwnPosition::BeforeHead => {
+            match crate::sdk::economic_registers::own_root_one_hop(*genesis, *device_id, before)
+                .await
+            {
+                Ok((root, _)) => Some(root.economic_root()),
+                Err(dsm::economic::provenance::PeerLineageFailure::Unresolved(_)) => None,
+                Err(e) => return Err(storage("the register at the position before", e)),
+            }
+        }
+    })
 }
 
 /// The bytes final at `K_root(position)` of `(genesis, device_id)`, routed
@@ -669,6 +684,7 @@ pub async fn complete_pending_fulfillment(
     accepted: &AcceptedGeneses,
 ) -> Result<Completion, DsmError> {
     let (position, fulfillment_id, standing) = pending_fenced(core)?;
+    parent_published(core, set, position).await?;
     let not_taken = |why: NotTaken| Ok(Completion::NotTaken { position, why });
     let (fulfillment, precommit, preimage) = match pending_objects(set, &fulfillment_id).await? {
         Ok(objects) => objects,
@@ -716,6 +732,7 @@ pub(crate) async fn complete_fulfillment(
     proofs: Option<LegProofs>,
 ) -> Result<Completion, DsmError> {
     let (position, fulfillment_id, standing) = pending_fenced(core)?;
+    parent_published(core, set, position).await?;
     if derive::fulfillment_id(request.fulfillment) != fulfillment_id {
         return Err(refuse(
             "the fulfillment in hand is not the pending position's",
@@ -732,6 +749,19 @@ pub(crate) async fn complete_fulfillment(
         fulfillment_id,
     )
     .await
+}
+
+/// No claim at `q` is submitted before the carry, the history witness and the
+/// head rows at `q - 1` are published and read back (`econ_proof::gate`):
+/// `K_root(q)` takes `C_q` at the install, the trade's claim.
+async fn parent_published(core: &CoreSDK, set: &StorageSet, position: u64) -> Result<(), DsmError> {
+    #[cfg(feature = "econ-proof")]
+    crate::sdk::econ_proof::gate::parent_published(core, set, position)
+        .await
+        .map_err(|why| storage("the parent's carry", why))?;
+    #[cfg(not(feature = "econ-proof"))]
+    log::debug!("[sofi advance] no prover in this build: position {position} of {:?} on set {:?} is not gated", core.device_head().map(|h| h.devid()), set.id());
+    Ok(())
 }
 
 /// The pending position, its fulfillment and this device's standing as its
@@ -844,11 +874,14 @@ pub(crate) fn own_parent_claim(
                 claim_ref: derive::claim_ref(&bytes),
             })
         }
-        AdmittedEconomicPosition::ResolvedSofi { fulfillment_id, .. } => {
-            Ok(ParentClaimRef::Conditional {
-                fulfillment_id: *fulfillment_id,
-            })
-        }
+        AdmittedEconomicPosition::ResolvedSofi {
+            fulfillment_id,
+            claim_entry,
+            ..
+        } => Ok(ParentClaimRef::Conditional {
+            fulfillment_id: *fulfillment_id,
+            claim_entry: *claim_entry,
+        }),
         AdmittedEconomicPosition::UnresolvedSofi {
             economic_position, ..
         } => Err(refuse(format!(
@@ -1169,13 +1202,30 @@ pub async fn resolve_pending_position(
     // Each vault generation this position makes is this device's trade, and
     // its proof went out inside the exercise (SoFi Amendment S36): the admit
     // commits inside the turn of the operation that answers for it.
+    // C_q, the claim K_root(q) holds (SoFi Amendment S40): F in its signed
+    // envelope and the P it names, admitted with the position.
+    let held = dsm::sofi::wire::AuthorizedSofiResolutionClaim::new(
+        Publication::Fulfillment {
+            body: &fulfillment.body,
+            signature: &fulfillment.signature,
+        }
+        .object_bytes()
+        .map_err(|e| refuse(format!("F's envelope: {e:?}")))?,
+        precommit.encode(),
+    )
+    .map_err(|e| refuse(format!("C_q: {e:?}")))?
+    .encode();
     core.admit_resolved_sofi_position(
         &advanced,
         fulfillment_id,
         &pending.operation_digest,
         &leaves,
         &set.id(),
+        &held,
     )?;
+    // The position is admitted: its carry is proven in one proof over the parent's, from what the admission recorded.
+    #[cfg(feature = "econ-proof")]
+    crate::sdk::econ_proof::resolved(core, q);
     // The position is admitted: the pointers are published now. A leader
     // that does not answer leaves its pointer owed, which is no error; an
     // error here is this device's own store or set, after the admit.

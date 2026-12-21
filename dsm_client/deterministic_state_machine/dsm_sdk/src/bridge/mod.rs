@@ -529,39 +529,6 @@ pub fn get_all_balances_strict() -> Result<Vec<crate::generated::BalanceGetRespo
     }
 }
 
-/// Fetch wallet history as WalletHistoryResponse (strict, protobuf-encoded)
-pub fn get_wallet_history_strict() -> Result<crate::generated::WalletHistoryResponse, String> {
-    // Use the app router to query wallet.history
-    let app_router = app_router().ok_or_else(|| "App router not available".to_string())?;
-
-    // Create query for wallet.history with no limit/offset (empty params)
-    let query = AppQuery {
-        path: "wallet.history".to_string(),
-        params: vec![], // Empty params means no limit/offset
-    };
-
-    // Query synchronously
-    let result = futures::executor::block_on(app_router.query(query));
-
-    if !result.success {
-        return Err(result
-            .error_message
-            .unwrap_or_else(|| "Query failed".to_string()));
-    }
-
-    // app_router.query returns an ArgPack (codec=PROTO) where the body is the WalletHistoryResponse bytes.
-    let arg = crate::generated::ArgPack::decode(&*result.data)
-        .map_err(|e| format!("Failed to decode ArgPack for wallet.history: {e}"))?;
-
-    if arg.body.is_empty() {
-        return Ok(crate::generated::WalletHistoryResponse {
-            transactions: vec![],
-        });
-    }
-
-    crate::generated::WalletHistoryResponse::decode(&*arg.body)
-        .map_err(|e| format!("Failed to decode WalletHistoryResponse from ArgPack body: {e}"))
-}
 // ---------- The BLE runtime (offline) ----------
 
 /// The slots the offline session engine's BLE carrier is injected into. Not

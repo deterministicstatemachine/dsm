@@ -52,7 +52,7 @@ noncomputable def atomAll (p : V → Bool) (a : Atom) : Bool :=
     (fun d a b => p d && p a && p b) (fun d s => p d && p s) (fun d q _ => p d && p q)
     (fun a b => p a && p b) (fun x i q => p x && p i && p q) (fun x y _ _ k => p x && p y && p k)
     (fun a b => p a && p b) (fun ins outs _ _ => vsAll p ins && vsAll p outs)
-    (fun q run => p q && vsAll p run) (fun h => vsAll p (hintUses h)) (fun _ q => p q) a
+    (fun ins outs => vsAll p ins && vsAll p outs) (fun q run => p q && vsAll p run) (fun h => vsAll p (hintUses h)) (fun _ q => p q) a
 
 theorem atomAll_eq (p : V → Bool) (a : Atom) : atomAll p a = (atomUses a).all p := by
   cases a <;> simp [atomAll, atomUses, vsAll_eq, Bool.and_assoc]
@@ -227,7 +227,7 @@ noncomputable def atomTmpsR (a : Atom) : List ℕ :=
   Atom.rec (motive := fun _ => List ℕ) (fun _ _ => []) (fun _ _ _ => []) (fun _ _ _ => [])
     (fun _ _ => []) (fun _ _ _ => []) (fun _ _ => []) (fun _ _ _ => [])
     (fun _ _ t1 t2 _ => [t1.idx, t2.idx]) (fun _ _ => []) (fun _ _ _ _ => []) (fun _ _ => [])
-    (fun _ => []) (fun t _ => [t.idx]) a
+    (fun _ _ => []) (fun _ => []) (fun t _ => [t.idx]) a
 
 /-- A block's temporaries' indices (`Stmt.tmpsList`), by the recursor. -/
 noncomputable def tmpsR (ss : List Stmt) : List ℕ :=

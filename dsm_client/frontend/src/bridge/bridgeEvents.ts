@@ -24,6 +24,8 @@ export type BridgeEventMap = {
   'contact.tokens': void;
   // The connected applications or the requests waiting for the player changed.
   'connect.changed': void;
+  // Whether a proof job is running on this device.
+  'proof.busy': { busy: boolean };
   'visibility.change': { state: DocumentVisibilityState };
   'ble.permission.error': { message: string };
   'ble.deviceFound': { address: string; name: string; rssi: number };

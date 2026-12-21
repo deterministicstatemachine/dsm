@@ -397,6 +397,12 @@ impl VerdictCellRead {
         self.held.as_ref().map(|(verdict, _)| verdict)
     }
 
+    /// The exact bytes of the verdict holding the cell, if any: what a relay
+    /// carries.
+    pub fn value(&self) -> Option<&[u8]> {
+        self.held.as_ref().map(|(_, value)| value.as_slice())
+    }
+
     /// Why each value the leader holds ahead of the one deciding the cell
     /// counts as nothing there, in the leader's arrival order: a verdict for
     /// another cell, under signers its table does not assign, or with a

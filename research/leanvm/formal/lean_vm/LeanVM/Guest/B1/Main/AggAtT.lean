@@ -43,11 +43,11 @@ def aggQ (m : ℕ) (σ : Val) : Prop :=
 /-- `aggregate_claims`' calls, in order. -/
 def aggCallList : List Call :=
   [⟨name% «aggregate_claims_loop0», [.n (val% «aggregate_claims» "s12#2"), .n (val% «aggregate_claims» "n_children_g"), .n (val% «aggregate_claims» "absorb"), .n (val% «aggregate_claims» "child_fresh"), .n (val% «aggregate_claims» "fresh_row"), .n (val% «aggregate_claims» "child_carried"), .n (val% «aggregate_claims» "carried_row"), .n (val% «aggregate_claims» "child_pi")], [], true⟩,
-    ⟨"grind_check__L2", [.n (val% «aggregate_claims» "fs_perm.nxt[1]"), .n (val% «aggregate_claims» "tabs")], [], true⟩,
-    ⟨name% «aggregate_claims_loop1», [.n (val% «aggregate_claims» "s22#2"), .n (val% «aggregate_claims» "n_children_g"), .n (val% «aggregate_claims» "bc_chain"), .n (val% «aggregate_claims» "fresh_row"), .n (val% «aggregate_claims» "carried_row"), .n (val% «aggregate_claims» "lam_sq"), .n (val% «aggregate_claims» "fs_perm.nxt[0]")], [], true⟩,
-    ⟨"batch_sumcheck__L23", [.n (val% «aggregate_claims» "fs_perm.nxt[8]"), .n (val% «aggregate_claims» "fs_perm.nxt[9]"), .n (val% «aggregate_claims» "fs_perm.nxt[10]"), .n (val% «aggregate_claims» "fs_perm.nxt[11]"), .n (val% «aggregate_claims» "fs_perm.nxt[12]"), .n (val% «aggregate_claims» "fs0~7"), .n (val% «aggregate_claims» "bc_running@1"), .n (val% «aggregate_claims» "bc_point"), .n (val% «aggregate_claims» "tabs")],
-      [.n (val% «aggregate_claims» "fs0"), .n (val% «aggregate_claims» "fs1"), .n (val% «aggregate_claims» "fs2"), .n (val% «aggregate_claims» "fs3"), .n (val% «aggregate_claims» "fs4"), .n (val% «aggregate_claims» "bc_running@2")], true⟩,
-    ⟨name% «aggregate_claims_loop2», [.n (val% «aggregate_claims» "s31#2"), .n (val% «aggregate_claims» "n_children_g"), .n (val% «aggregate_claims» "fresh_row"), .n (val% «aggregate_claims» "carried_row"), .n (val% «aggregate_claims» "bc_point1"), .n (val% «aggregate_claims» "bc_chain"), .n (val% «aggregate_claims» "bc_wsum"), .n (val% «aggregate_claims» "fs_perm.nxt[0]")], [],
+    ⟨"grind_check__L2", [.n (val% «aggregate_claims» "nxt[1]@2"), .n (val% «aggregate_claims» "tabs")], [], true⟩,
+    ⟨name% «aggregate_claims_loop1», [.n (val% «aggregate_claims» "s22#2"), .n (val% «aggregate_claims» "n_children_g"), .n (val% «aggregate_claims» "bc_chain"), .n (val% «aggregate_claims» "fresh_row"), .n (val% «aggregate_claims» "carried_row"), .n (val% «aggregate_claims» "lam_sq"), .n (val% «aggregate_claims» "nxt[0]@2")], [], true⟩,
+    ⟨"batch_sumcheck__L23", [.n (val% «aggregate_claims» "nxt[8]@2"), .n (val% «aggregate_claims» "nxt[9]@2"), .n (val% «aggregate_claims» "nxt[10]@2"), .n (val% «aggregate_claims» "nxt[11]@2"), .n (val% «aggregate_claims» "nxt[12]@2"), .n (val% «aggregate_claims» "fs0@1~7"), .n (val% «aggregate_claims» "bc_running@1"), .n (val% «aggregate_claims» "bc_point"), .n (val% «aggregate_claims» "tabs")],
+      [.n (val% «aggregate_claims» "fs0@1"), .n (val% «aggregate_claims» "fs1@1"), .n (val% «aggregate_claims» "fs2@1"), .n (val% «aggregate_claims» "fs3@1"), .n (val% «aggregate_claims» "fs4@1"), .n (val% «aggregate_claims» "bc_running@2")], true⟩,
+    ⟨name% «aggregate_claims_loop2», [.n (val% «aggregate_claims» "s31#2"), .n (val% «aggregate_claims» "n_children_g"), .n (val% «aggregate_claims» "fresh_row"), .n (val% «aggregate_claims» "carried_row"), .n (val% «aggregate_claims» "bc_point1"), .n (val% «aggregate_claims» "bc_chain"), .n (val% «aggregate_claims» "bc_wsum"), .n (val% «aggregate_claims» "nxt[0]@2")], [],
         true⟩]
 
 /-- No predicate on `aggregate_claims`' callees' trees. -/
@@ -228,13 +228,13 @@ theorem aggregate_claims_completeAtT (fs : String → ℕ) (cert : String → V 
       · rw [(h1 rfl).1]; rfl
       · exact hV.grArgs
       · rw [(h2 rfl).1]; rfl
-      · show [σ (.n (val% «aggregate_claims» "s22#2")), σ (.n (val% «aggregate_claims» "n_children_g")), σ (.n (val% «aggregate_claims» "bc_chain")), σ (.n (val% «aggregate_claims» "fresh_row")), σ (.n (val% «aggregate_claims» "carried_row")), σ (.n (val% «aggregate_claims» "lam_sq")), σ (.n (val% «aggregate_claims» "fs_perm.nxt[0]"))] = _
+      · show [σ (.n (val% «aggregate_claims» "s22#2")), σ (.n (val% «aggregate_claims» "n_children_g")), σ (.n (val% «aggregate_claims» "bc_chain")), σ (.n (val% «aggregate_claims» "fresh_row")), σ (.n (val% «aggregate_claims» "carried_row")), σ (.n (val% «aggregate_claims» "lam_sq")), σ (.n (val% «aggregate_claims» "nxt[0]@2"))] = _
         rw [hV.g103, hV.e0, hV.v98, hV.v8, hV.v9, hV.v94, hV.v81]
       · rw [(h3 rfl).1]; rfl
       · exact hV.bsArgs
       · rw [(h4 rfl).1]; exact hV.bsRets
       · show [σ (.n (val% «aggregate_claims» "s31#2")), σ (.n (val% «aggregate_claims» "n_children_g")), σ (.n (val% «aggregate_claims» "fresh_row")), σ (.n (val% «aggregate_claims» "carried_row")), σ (.n (val% «aggregate_claims» "bc_point1")), σ (.n (val% «aggregate_claims» "bc_chain")), σ (.n (val% «aggregate_claims» "bc_wsum")),
-          σ (.n (val% «aggregate_claims» "fs_perm.nxt[0]"))] = _
+          σ (.n (val% «aggregate_claims» "nxt[0]@2"))] = _
         rw [hV.g192, hV.e0, hV.v8, hV.v9, hV.v116, hV.v98, hV.v188, hV.v81]
       · rw [(h5 rfl).1]; rfl
     · intro q hq

@@ -11,6 +11,7 @@ module
 public import LeanVM.Protocol.Verifier.Claims
 public import LeanVM.Protocol.EndToEnd.Sound.Front
 public import LeanVM.Protocol.EndToEnd.Sound.Runs
+public import LeanVM.Protocol.EndToEnd.Sound.Reads
 public import LeanVM.Protocol.EndToEnd.Front.LayoutSizes
 public import LeanVM.Protocol.Whir.Complete.Opening
 public import LeanVM.Protocol.EndToEnd.Execution
@@ -99,12 +100,6 @@ theorem good_of_readSizes {l : List Ev} {a : Verifier.Layout × ℕ}
   obtain ⟨s, hs, -, hl, hreads⟩ := readSizes_ret_sizes prog h
   obtain ⟨xs, -, -, -, hρ1, hρ2, -, -, hμ1, hμ2⟩ := readSizes_ret h
   exact ⟨s, ⟨hl, hs, ⟨hμ1, hμ2, hρ1, hρ2⟩⟩, hreads⟩
-
-/-- The commitments of reads. -/
-theorem commits_map_read (xs : List E) : commits (xs.map Ev.read) = [] := by
-  induction xs with
-  | nil => rfl
-  | cons x xs ih => simpa [commits] using ih
 
 /-! ## The doom after the stack's root -/
 

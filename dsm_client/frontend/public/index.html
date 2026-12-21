@@ -583,6 +583,12 @@ input:checked + .toggle-slider:before { transform: translateX(20px); }
   filter: brightness(0.9) contrast(1.15) !important;
   animation: brickPulse 1.6s ease-in-out infinite !important;
 }
+/* While a proof runs on this device the glow holds still: an endless repaint
+   competes with the prover for the CPU (proof.busy, from the SDK). */
+html[data-proof-busy] .dsm-content--home .dsm-menu .dsm-menu-item.home-brick.focused,
+html[data-proof-busy] .dsm-content--home .dsm-menu .dsm-menu-item.home-brick:hover {
+  animation-play-state: paused !important;
+}
 .dsm-content--home .dsm-menu .dsm-menu-item.home-brick:active {
   transform: translateY(1px) !important;
   filter: brightness(0.75) !important;

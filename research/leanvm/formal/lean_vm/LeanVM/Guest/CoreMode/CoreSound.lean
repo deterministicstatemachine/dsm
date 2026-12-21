@@ -693,7 +693,7 @@ theorem frameSpec_core {K : Mode.Cert} {Cf : CFun} (hok : CoreOk K Cf) {adv : Pr
         -- the call's pairing (a `call`, a `callIf` entered, or a `dispatch`), its callee the same for
         -- every honest valuation of the frame, entered at `t`, its mode signature there `G`
         obtain ⟨f, args, rets, st, t, o, pos', hsite, hfo, hat', as, hpairs, hkC, hpe, hout, ht30, G, hG, hr30,
-            hentf, hfit⟩ : ∃ f args rets st t o pos', Cf.X.siteAt of args rets = some st ∧ Cf.X.fwdOff i st.r = some o ∧
+            hentf, hfit⟩ : ∃ f args rets st t o pos', Cf.X.siteAt of f args rets = some st ∧ Cf.X.fwdOff i st.r = some o ∧
             pairAt Cf.P Cf.fn.body K.code Cf.d o = some pos' ∧ ∃ as : List Atom,
             List.Forall₂ (Pairs Cf.X) (as.filter flowAtom)
               (((Cf.d.2.2.lookup (Cf.X.entry + i)).getD []).filter isaFlowHint) ∧
@@ -761,7 +761,7 @@ theorem frameSpec_core {K : Mode.Cert} {Cf : CFun} (hok : CoreOk K Cf) {adv : Pr
               obtain ⟨t, ht, hte⟩ := hfs f hf
               refine ⟨t, ht, hte, ?_⟩
               rw [← htg]
-              exact honF_dsp hσ (pre := pre ++ evs) (by rw [hb', hes, List.append_assoc]) hsite (by omega) hte
+              exact honF_dsp hσ (pre := pre ++ evs) (by rw [hb', hes, List.append_assoc]) (AlignCtx.siteAt_dsp hsite) (by omega) hte
             obtain ⟨f0, hf0, evs0, cs0, es0, hes0, -⟩ := hkD hwp (hrwOf σ0 pre es vs rd hb hh0 (hσ0.res hxw) (hrd ▸ hσ0.gw.ok) hM0)
             obtain ⟨t, ht, hte, hrdt⟩ := hpick hσ0 hb hes0 hf0
             have hpt := hpcs t ht
@@ -781,7 +781,7 @@ theorem frameSpec_core {K : Mode.Cert} {Cf : CFun} (hok : CoreOk K Cf) {adv : Pr
             swap
             · cases hpt
             rename_i G hG
-            refine ⟨f1, args, rets, st, t, o, pos', hsite, hfo, hat', as, hpairs, ?_, ?_,
+            refine ⟨f1, args, rets, st, t, o, pos', AlignCtx.siteAt_dsp hsite, hfo, hat', as, hpairs, ?_, ?_,
               fun ⟨h1, h2⟩ ↦ by simp [h1, h2] at hout, ht30, G, hG, hr30, hf1, hpt⟩
             · intro σ pre es vs rd hσ hb' hwp' hrw
               obtain ⟨f', hf', evs, cs, es', hes, hrest⟩ := hkD hwp' hrw
@@ -806,7 +806,7 @@ theorem frameSpec_core {K : Mode.Cert} {Cf : CFun} (hok : CoreOk K Cf) {adv : Pr
             · have := rd_get hκ hm.fine sod (by rw [hm.fp]; exact hrdt) h0
               exact gpow_inj (by omega) (by omega) (pow_of_ofK this)
         rw [hhd i] at hpairs
-        obtain ⟨hst'', hna, hnr'⟩ := siteAt_spec hsite
+        obtain ⟨hst'', hna, hnr', -⟩ := siteAt_spec hsite
         rw [hna, hnr'] at hfit
         obtain ⟨hG0, hG1⟩ : 0 ∈ G.entry ∧ 1 ∈ G.entry := by
           unfold callOkC at hfit

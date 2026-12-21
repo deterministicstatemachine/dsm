@@ -13,16 +13,7 @@
 /// helper and used `state.hash[0] as u64` reads that broke after §4.3
 /// state_number deletion. The canonical primitives — generate_seed and
 /// generate_positions — remain and are demonstrated by the unit tests.)
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Coordinate(pub Vec<i32>);
-
-impl Default for Coordinate {
-    fn default() -> Self {
-        Self(vec![0; 3])
-    }
-}
-
+//
 // Implementation of random walk verification algorithms as described in the whitepaper
 pub mod algorithms {
     use crate::types::error::DsmError;
@@ -172,84 +163,6 @@ pub mod algorithms {
         Ok(positions)
     }
 
-    /// Verify if two position sequences match exactly
-    ///
-    /// As described in the whitepaper section 3.1, verification occurs when multiple parties
-    /// independently generate position sequences that match exactly: PositionsA = PositionsB ⇔ InputsA = InputsB
-    ///
-    /// # Arguments
-    ///
-    /// * `positions_a` - First position sequence
-    /// * `positions_b` - Second position sequence
-    ///
-    /// # Returns
-    ///
-    /// * `bool` - True if positions match, false otherwise
-    pub fn verify_positions(positions_a: &[Position], positions_b: &[Position]) -> bool {
-        if positions_a.len() != positions_b.len() {
-            return false;
-        }
-
-        for (pos_a, pos_b) in positions_a.iter().zip(positions_b.iter()) {
-            if pos_a.0.len() != pos_b.0.len() {
-                return false;
-            }
-
-            for (coord_a, coord_b) in pos_a.0.iter().zip(pos_b.0.iter()) {
-                if coord_a != coord_b {
-                    return false;
-                }
-            }
-        }
-
-        true
-    }
-
-    /// Generate random walk coordinates from a hash
-    ///
-    /// This is a convenience function that combines seed generation and position generation
-    ///
-    /// # Arguments
-    ///
-    /// * `hash` - Hash to generate coordinates from
-    /// * `external_data` - External data to include in the seed
-    /// * `config` - Optional configuration parameters
-    ///
-    /// # Returns
-    ///
-    /// * `Result<Vec<Position>, DsmError>` - The resulting position sequence or error
-    pub fn generate_random_walk_coordinates(
-        hash: &Hash,
-        external_data: &[u8],
-        config: Option<RandomWalkConfig>,
-    ) -> Result<Vec<Position>, DsmError> {
-        let seed = generate_seed(hash, external_data, None);
-        generate_positions(&seed, config)
-    }
-
-    /// Verify random walk coordinates against a hash and external data
-    ///
-    /// # Arguments
-    ///
-    /// * `hash` - Hash to verify against
-    /// * `external_data` - External data used in seed generation
-    /// * `positions` - Positions to verify
-    /// * `config` - Optional configuration parameters
-    ///
-    /// # Returns
-    ///
-    /// * `Result<bool, DsmError>` - True if verification succeeds, false otherwise
-    pub fn verify_random_walk_coordinates(
-        hash: &Hash,
-        external_data: &[u8],
-        positions: &[Position],
-        config: Option<RandomWalkConfig>,
-    ) -> Result<bool, DsmError> {
-        let seed = generate_seed(hash, external_data, None);
-        let expected_positions = generate_positions(&seed, config)?;
-        Ok(verify_positions(positions, &expected_positions))
-    }
-
     /// Generate random walk verification for a forward commitment
     ///
     #[cfg(test)]
@@ -368,45 +281,6 @@ pub mod algorithms {
                     assert!(*coordinate >= -100 && *coordinate <= 100);
                 }
             }
-        }
-
-        #[test]
-        fn test_verify_positions() {
-            let positions1 = vec![Position(vec![1, 2, 3]), Position(vec![4, 5, 6])];
-
-            let positions2 = vec![Position(vec![1, 2, 3]), Position(vec![4, 5, 6])];
-
-            let positions3 = vec![
-                Position(vec![1, 2, 3]),
-                Position(vec![4, 5, 7]), // Different
-            ];
-
-            assert!(verify_positions(&positions1, &positions2));
-            assert!(!verify_positions(&positions1, &positions3));
-        }
-
-        #[test]
-        fn test_generate_and_verify_random_walk() {
-            let hash = blake3::hash(b"test_hash");
-            let external_data = b"test_data";
-
-            let positions = generate_random_walk_coordinates(&hash, external_data, None)
-                .map_err(|_| DsmError::internal(0.to_string(), None::<std::convert::Infallible>))
-                .unwrap();
-            let result = verify_random_walk_coordinates(&hash, external_data, &positions, None)
-                .map_err(|_| DsmError::internal(0.to_string(), None::<std::convert::Infallible>))
-                .unwrap();
-
-            assert!(result);
-
-            // Different external data should fail verification
-            let result2 =
-                verify_random_walk_coordinates(&hash, b"different_data", &positions, None)
-                    .map_err(|_| {
-                        DsmError::internal(0.to_string(), None::<std::convert::Infallible>)
-                    })
-                    .unwrap();
-            assert!(!result2);
         }
     }
 }

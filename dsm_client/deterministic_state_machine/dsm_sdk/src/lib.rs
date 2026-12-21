@@ -124,7 +124,6 @@ pub mod network;
 pub mod sdk;
 pub mod security;
 pub mod storage_utils;
-pub mod vault;
 pub mod wire;
 
 // Expose the file-based storage module (storage/mod.rs) so that `crate::storage::*`
@@ -157,8 +156,6 @@ mod device_id_tests;
 mod envelope_tests;
 #[cfg(test)]
 mod integration_tests;
-#[cfg(test)]
-mod tests;
 
 // Generated protobuf types
 #[cfg(any(test, feature = "test-utils"))]

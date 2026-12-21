@@ -119,11 +119,9 @@ mod tests {
     // ─── REGISTRY COMPLETENESS ──────────────────────────────────────────────
     //
     // Every check above traverses `all_tags()`. None of them can see a tag that
-    // was declared and never added to a `TAGS` array — and 21 were, including
-    // the two production signing domains `DSM/add-device-admission` and
-    // `DSM/add-device-self-attest`. The uniqueness and prefix-freedom tests were
-    // blind to them, so "the domain tags are pairwise distinct" was a weaker
-    // claim than its name.
+    // was declared and never added to a `TAGS` array — and 21 were. The
+    // uniqueness and prefix-freedom tests were blind to them, so "the domain
+    // tags are pairwise distinct" was a weaker claim than its name.
     //
     // Three checks below, proving three different things:
     //
@@ -245,7 +243,7 @@ mod tests {
     // its seed.
     // +1 with a value in parts (storage spec §6 rule 8, SoFi Amendment S45):
     // the address a shared run of a cell's value is kept at.
-    const EXPECTED_TAG_COUNT: usize = 462;
+    const EXPECTED_TAG_COUNT: usize = 457;
 
     /// Scan the crate source for every declared domain-tag constant.
     ///
@@ -444,9 +442,8 @@ mod tests {
     /// The economic-SMT separation proof (lean4/DSMEconomicSmtSeparation.lean)
     /// reduces its cross-domain non-aliasing obligations to "these tags are
     /// pairwise distinct". That premise is only as strong as the registry the
-    /// distinctness test traverses, so these eight are asserted present by name
-    /// rather than left to the count. The two add-device signing domains are
-    /// here because they are exactly what the registry was missing.
+    /// distinctness test traverses, so these six are asserted present by name
+    /// rather than left to the count.
     #[test]
     fn the_domains_a_proof_depends_on_are_registered() {
         let registered: HashSet<Vec<u8>> = all_tags()
@@ -464,9 +461,6 @@ mod tests {
             b"DSM/economic-smt-node/v1",
             b"DSM/economic-leaf-state/v1",
             b"DSM/trader-economic-root-register-key/v1",
-            // The two production signing domains the registry omitted.
-            b"DSM/add-device-admission",
-            b"DSM/add-device-self-attest",
         ];
 
         for tag in required {

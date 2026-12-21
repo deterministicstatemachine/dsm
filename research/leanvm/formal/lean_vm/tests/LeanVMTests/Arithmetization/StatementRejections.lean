@@ -94,16 +94,16 @@ theorem zero_count_witness :
     Caps (walkW kLout 0 1 zeroCnt) ∧ IndexColumnsAreRowIndices (walkW kLout 0 1 zeroCnt) ∧
     SeedRowsAreTheImage (walkW kLout 0 1 zeroCnt) ∧
     BytecodeRowsAreTheProgram walkProg (walkW kLout 0 1 zeroCnt) ∧
-    KeccakRowsValid (walkW kLout 0 1 zeroCnt) ∧
+    KeccakRowsValid (walkW kLout 0 1 zeroCnt) ∧ Blake3RowsValid (walkW kLout 0 1 zeroCnt) ∧
     (imageOf (walkW kLout 0 1 zeroCnt).data).2.read (addressOfIndex 0) = some mulInput.word0 ∧
     (imageOf (walkW kLout 0 1 zeroCnt).data).2.read (addressOfIndex 1) = some mulInput.word1 ∧
     ¬ CountsNonzero (walkW kLout 0 1 zeroCnt) :=
   ⟨rfl, walk_constraints kLout 0 1 zeroCnt, zero_state_balanced, zero_mem_balanced,
     zero_bytecode_balanced, walk_caps kLout 0 1 zeroCnt, walk_indexColumns kLout 0 1 zeroCnt,
     walk_seedRows kLout 0 1 zeroCnt, walk_bytecodeRows kLout 0 1 zeroCnt,
-    walk_keccakValid 0 1 zeroCnt, walk_word0 kLout 0 1 zeroCnt, walk_word1 kLout 0 1 zeroCnt,
+    walk_keccakValid 0 1 zeroCnt, walk_blake3Valid kLout 0 1 zeroCnt, walk_word0 kLout 0 1 zeroCnt, walk_word1 kLout 0 1 zeroCnt,
     fun h ↦ by
-      have hmem : tableAt (walkW kLout 0 1 zeroCnt) 2 ∈ (walkW kLout 0 1 zeroCnt).tables.take 6 := by
+      have hmem : tableAt (walkW kLout 0 1 zeroCnt) 2 ∈ (walkW kLout 0 1 zeroCnt).tables.take 7 := by
         rw [List.mem_take_iff_getElem]
         exact ⟨2, by rw [← (walkW kLout 0 1 zeroCnt).same_length]; decide, rfl⟩
       have h2 := h _ hmem
@@ -240,7 +240,7 @@ def setT3 : Air.Flat.Table K :=
   opT setTable ([setRow0 1, setRow1, setRow1].map rawRow) (rawRows_size [setRow0 1, setRow1, setRow1])
 
 def heightW : EnsembleWitness (leanIsaEnsemble walkProg 16) :=
-  mkW [xorT, mulT g, setT3, derefT, jumpT, kT kLout, memT kLout memCnt, bcT]
+  mkW [xorT, mulT g, setT3, derefT, jumpT, kT kLout, blT, memT kLout memCnt, bcT]
 
 /-- A row count that is not a power of two is within the caps (`crates/verifier/src/layout.rs`,
 `build_layout`, at `3a37fb6e1`: a table's height is the least power of two holding its rows):
@@ -248,7 +248,8 @@ def heightW : EnsembleWitness (leanIsaEnsemble walkProg 16) :=
 example : Caps heightW := by
   refine mkW_caps _ _ fun t ht ↦ ?_
   simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
-  rcases ht with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases ht with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · decide
   · decide
   · decide
   · decide
@@ -264,13 +265,14 @@ def kT4 : Air.Flat.Table K :=
     (rawRows_size (List.replicate 4 (kRow kLout)))
 
 def floorW : EnsembleWitness (leanIsaEnsemble walkProg 16) :=
-  mkW [xorT, mulT g, setT 1, derefT, jumpT, kT4, memT kLout memCnt, bcT]
+  mkW [xorT, mulT g, setT 1, derefT, jumpT, kT4, blT, memT kLout memCnt, bcT]
 
 /-- There is no `KECCAK` floor: four rows are within the caps. -/
 example : Caps floorW := by
   refine mkW_caps _ _ fun t ht ↦ ?_
   simp only [List.mem_cons, List.not_mem_nil, or_false] at ht
-  rcases ht with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  rcases ht with rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl | rfl
+  · decide
   · decide
   · decide
   · decide
