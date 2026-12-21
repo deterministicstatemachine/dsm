@@ -488,8 +488,7 @@ fn cell_list(c: &[F128]) -> String {
 }
 
 /// The program's constants and functions for another program to take in (the aggregation guest): that program has
-/// the bundle segment program's, the SPX256f program's, the successor segment program's and the authority segment
-/// program's already.
+/// the bundle segment program's stream functions, the SPX256f program's and the successor segment program's already.
 pub fn parts() -> (String, String) {
     let (_, own) = SOURCE.split_once(CONSTANTS).expect("this program's constants");
     let (consts, defs) = own.split_once(FUNCTIONS).expect("this program's functions");
@@ -528,10 +527,10 @@ pub fn placeholders() -> BTreeMap<String, String> {
 }
 
 /// The source of a program of this file's functions with `main`, and the placeholders it is parsed with: the
-/// authority segment program's source (the successor program's streams, the SPX256f check, `as_take` and `as_at`)
-/// with this file's constants and functions after its own.
+/// successor segment program's source (its streams, decode helpers, the SPX256f check) with this file's constants
+/// and functions after its own.
 pub fn source_with(main: &str) -> (String, BTreeMap<String, String>) {
-    let (base, mut map) = crate::authority_seg_program::source_with(main);
+    let (base, mut map) = crate::successor_seg_program::source_with(main, crate::successor_stream::SLOTS);
     let (consts, defs) = parts();
     let main_at = base.find("\ndef main():").expect("the main");
     let fn_at = base.find("# ======================================================================== spx256f: functions").expect("the functions");
@@ -672,7 +671,7 @@ pub struct Budget {
     pub plain: u64,
 }
 
-/// The planner's budgets, the authority segments' (`authority_seg_program::BUDGET`): a segment verifying a signature
+/// The planner's budgets, the authority segments' (as the successor segments' were): a segment verifying a signature
 /// holds `sig` more and its node verifies no child; any other's node also verifies the run before it.
 pub const BUDGET: Budget = Budget { sig: 120_000, plain: 400_000 };
 

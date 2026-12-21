@@ -1,8 +1,7 @@
-//! Proving cost of one program on the machine this runs on: `measure <spx|step|fact|hpn> [runs] [bytes]`.
+//! Proving cost of one program on the machine this runs on: `measure <spx|step|hpn> [runs] [bytes]`.
 //!
 //! `spx` is one SPX256f signature check (`guests/spx256f.py`) over a real `dsm-sphincs` signature; `step` is the bare
-//! vault step (`guests/vault_step.py`), the figure earlier measurements are in; `fact` is one storage fact opened
-//! under a ByteCommit (`guests/fact_open.py`), Core's pinned vector; `hpn` is the hash of a proof's bytes
+//! vault step (`guests/vault_step.py`), the figure earlier measurements are in; `hpn` is the hash of a proof's bytes
 //! (`guests/hpn.py`) over `bytes` bytes, 266,240 unless given. One program a process, so the peak resident memory
 //! printed at the end is that program's.
 use dsm_sphincs::{SphincsVariant, generate_keypair_from_seed, sphincs_sign};
@@ -52,17 +51,6 @@ fn step() -> (Program, Witness, [F128; 2]) {
     let f = vault_step::fixture::fixture(1, true, 3, 0);
     let (witness, public) = vault_step::program::hints(&f.witness, &f.r_prev, &f.public);
     (vault_step::program::program(), witness, public)
-}
-
-fn fact() -> (Program, Witness, [F128; 2]) {
-    let f = vault_step::fact::vector();
-    assert!(f.holds());
-    let (witness, public) = vault_step::fact::hints(&f);
-    (
-        vault_step::fact::program(&f.namespace, f.commit.member_id.len()),
-        witness,
-        public,
-    )
 }
 
 /// The hash of `len` bytes: the cost does not depend on what they are.
@@ -154,11 +142,10 @@ fn main() {
     let (program, witness, public) = match which.as_str() {
         "spx" => spx(),
         "step" => step(),
-        "fact" => fact(),
         "hpn" => hpn(bytes),
         "history-mmr" => history(vault_step::history::Kind::Mmr, bytes as u64),
         "history-fixed" => history(vault_step::history::Kind::Fixed, bytes as u64),
-        other => panic!("measure <spx|step|fact|hpn|history-mmr|history-fixed> [runs] [bytes or position], got `{other}`"),
+        other => panic!("measure <spx|step|hpn|history-mmr|history-fixed> [runs] [bytes or position], got `{other}`"),
     };
     println!(
         "{which}: threads={} code={} setup_ms={:.0}",

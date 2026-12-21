@@ -1,11 +1,10 @@
-//! One storage fact opened under a member's ByteCommit (`guests/fact_open.py`): the reference, the program and its
-//! hints.
+//! One storage fact opened under a member's ByteCommit: the reference (the endpoint's reading of a cell,
+//! `econ_final`, uses it), and the placeholders of the hashing helpers the merge takes in from `guests/fact_open.py`.
 //!
 //! The hashes are Core's (`dsm/src/storage_cell.rs`, `dsm/src/merkle/sparse_merkle_tree.rs`), restated here over the
 //! `blake3` crate. Core pins the same inputs to the same bytes in
 //! `storage_cell::tests::the_fact_opening_vector_is_pinned`; `tests/fact.rs` holds this reference to that vector.
-use crate::program::{Witness, cell, cells};
-use isa::Program;
+use crate::program::cell;
 use primitives::field::F128;
 use std::collections::BTreeMap;
 use verifier::blake3::IV;
@@ -18,8 +17,6 @@ pub type D32 = [u8; 32];
 pub const ENTRY_BYTES: usize = 390;
 /// The depth of a member's tree: one sibling a bit of the leaf key.
 pub const DEPTH: usize = 256;
-/// The longest member id the program takes: one cell.
-pub const MAX_MEMBER_LEN: usize = 16;
 
 const TAG_ENTRY: &[u8] = b"DSM/storage/cell-entry/v1";
 const TAG_RUN_INIT: &[u8] = b"DSM/storage/cell-run-init/v1";
@@ -198,7 +195,7 @@ impl Fact {
     }
 }
 
-// ----------------------------------------------------------------------------------------------- the program
+// ----------------------------------------------------------------------------------------------- the merge's
 
 fn literal(c: F128) -> String {
     (u128::from(c.c0) | u128::from(c.c1) << 64).to_string()
@@ -209,114 +206,19 @@ fn list<T: ToString>(v: impl IntoIterator<Item = T>) -> String {
     format!("[{}]", v.join(", "))
 }
 
-/// Up to 16 bytes as one cell, the rest of it zero.
-fn part(bytes: &[u8]) -> F128 {
-    let mut padded = [0u8; 16];
-    padded[..bytes.len()].copy_from_slice(bytes);
-    cell(&padded)
-}
-
-/// A tag and its zero byte.
-fn tagged(tag: &[u8]) -> Vec<u8> {
-    [tag, &[0]].concat()
-}
-
-pub fn placeholders(namespace: &[u8], member_len: usize) -> BTreeMap<String, String> {
-    assert!((1..=MAX_MEMBER_LEN).contains(&member_len), "a member id of one cell");
-    assert!(
-        TAG_LEAF_KEY.len() + 1 + namespace.len() + 32 <= 128,
-        "a leaf-key message of two blocks"
-    );
+/// The placeholders of the helpers the merge takes in from `guests/fact_open.py`: the BLAKE3 IV and the namespace.
+pub fn placeholders(namespace: &[u8]) -> BTreeMap<String, String> {
     let iv: Vec<u8> = IV.iter().flat_map(|w| w.to_le_bytes()).collect();
-    let (entry, run, leaf) = (tagged(TAG_ENTRY), tagged(TAG_RUN), tagged(TAG_LEAF));
-    assert_eq!((entry.len(), run.len(), leaf.len()), (26, 24, 25));
-    assert_eq!((tagged(TAG_SMT_LEAF).len(), tagged(TAG_SMT_NODE).len()), (13, 13));
     [
         ("B3_IV0_PLACEHOLDER", literal(cell(&iv[..16]))),
         ("B3_IV1_PLACEHOLDER", literal(cell(&iv[16..]))),
-        ("FO_ENTRY_C0_PLACEHOLDER", literal(part(&entry[..16]))),
-        ("FO_ENTRY_C1_PLACEHOLDER", literal(part(&entry[16..]))),
-        ("FO_RUN_C0_PLACEHOLDER", literal(part(&run[..16]))),
-        ("FO_RUN_C1_PLACEHOLDER", literal(part(&run[16..]))),
-        ("FO_LEAF_C0_PLACEHOLDER", literal(part(&leaf[..16]))),
-        ("FO_LEAF_C1_PLACEHOLDER", literal(part(&leaf[16..]))),
-        ("FO_SMT_LEAF_C0_PLACEHOLDER", literal(part(&tagged(TAG_SMT_LEAF)))),
-        ("FO_SMT_NODE_C0_PLACEHOLDER", literal(part(&tagged(TAG_SMT_NODE)))),
-        ("FO_TAG_LEAF_KEY_PLACEHOLDER", list(tagged(TAG_LEAF_KEY))),
-        ("FO_TAG_COMMIT_PLACEHOLDER", list(tagged(TAG_COMMIT))),
         ("FO_NS_PLACEHOLDER", list(namespace.iter())),
-        ("FO_MEMBER_LEN_PLACEHOLDER", member_len.to_string()),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_string(), v))
     .collect()
 }
 
-/// The program for cells of `namespace` and member ids of `member_len` bytes.
-pub fn program(namespace: &[u8], member_len: usize) -> Program {
-    let ast = zkdsl_compiler::parse_with_replacements(SOURCE, &placeholders(namespace, member_len))
-        .expect("the fact-opening program parses");
-    Program::from(zkdsl_compiler::compile(&ast))
-}
-
-/// The statement: BLAKE3 of the ByteCommit's digest, the cell's leaf key, the entry's digest and the index (8
-/// big-endian bytes, then 24 zero bytes).
-pub fn statement(commit_digest: &D32, leaf_key: &D32, entry_digest: &D32, index: u64) -> [F128; 2] {
-    let mut h = blake3::Hasher::new();
-    h.update(commit_digest);
-    h.update(leaf_key);
-    h.update(entry_digest);
-    h.update(&index.to_be_bytes());
-    h.update(&[0; 24]);
-    cells(h.finalize().as_bytes())
-}
-
-/// A fact's hint streams, each in the order the program pops it, and the statement of what the fact's own values
-/// say: the ByteCommit's digest, the cell, the entry's digest, the index.
-pub fn hints(f: &Fact) -> (Witness, [F128; 2]) {
-    assert_eq!(f.entry.len(), ENTRY_BYTES, "the entry size the program is written for");
-    assert_eq!(f.siblings.len(), DEPTH);
-    assert!((1..=MAX_MEMBER_LEN).contains(&f.commit.member_id.len()));
-    let limbs = |v: &D32| v.chunks(8).map(part).collect::<Vec<_>>();
-    let sibling = |s: &D32| vec![part(&s[..3]), part(&s[3..19]), part(&s[19..27]), part(&s[27..])];
-    let witness = vec![
-        (
-            "fo_entry".to_string(),
-            vec![f.entry[6..].chunks(16).map(part).collect()],
-        ),
-        ("fo_entry_head".to_string(), vec![vec![part(&f.entry[..6])]]),
-        ("fo_before".to_string(), vec![limbs(&f.before)]),
-        ("fo_index".to_string(), vec![vec![part(&f.index.to_be_bytes())]]),
-        ("fo_key".to_string(), vec![cells(&f.key).to_vec()]),
-        ("fo_sibling".to_string(), f.siblings.iter().map(sibling).collect()),
-        (
-            "fo_commit".to_string(),
-            vec![vec![
-                part(&f.commit.member_id),
-                part(&f.commit.cycle_index.to_be_bytes()),
-                part(&f.commit.bytes_used.to_be_bytes()),
-            ]],
-        ),
-        ("fo_parent".to_string(), vec![cells(&f.commit.parent_digest).to_vec()]),
-    ];
-    let o = f.opened();
-    // The program hashes the root it folded, not the one the ByteCommit names: a fact that does not hold proves a
-    // statement about another ByteCommit, never about this one.
-    let folded = Commit {
-        smt_root: o.root,
-        ..f.commit.clone()
-    };
-    (
-        witness,
-        statement(&folded.digest(), &o.leaf_key, &o.entry_digest, f.index),
-    )
-}
-
-/// The statement a verifier holds for a fact it expects: this ByteCommit, this cell, this entry, this index.
-pub fn public(f: &Fact) -> [F128; 2] {
-    let o = f.opened();
-    statement(&f.commit.digest(), &o.leaf_key, &o.entry_digest, f.index)
-}
 
 /// Core's vector (`storage_cell::tests::the_fact_opening_vector_is_pinned`): the second entry of one cell, committed
 /// beside two other cells under one ByteCommit.

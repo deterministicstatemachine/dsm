@@ -56,7 +56,7 @@ fn require(holds: bool, what: &'static str) -> Checked<()> {
 
 // ── BLAKE3, with its state explicit, the slot count a parameter ────────────────────────────────────────────────
 
-/// A BLAKE3 hash in progress, as `bundle_stream::Stream` holds one, with `S` subtree slots: enough for a message of
+/// A BLAKE3 hash in progress, its state explicit, with `S` subtree slots: enough for a message of
 /// `2^S - 1` whole chunks and one more.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Stream<const S: usize> {

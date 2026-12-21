@@ -3,8 +3,8 @@
 # entry checks of release_constructible but the parent's and the entry's authority evidence's, its image the state
 # this program holds); this file is its program, built from this file's constants and functions, the SPX256f
 # program's, the stream functions of guests/bundle_seg.py, the successor segment program's (guests/succ_seg.py:
-# ss_run, ss_final, ss_head, ss_bytes, ss_le, ss_flush, ss_hash) and the authority segment program's
-# (guests/auth_seg.py: as_take, as_at; read, not changed).
+# ss_run, ss_final, ss_head, ss_bytes, ss_le, ss_flush, ss_hash, ss_cell) and its own as_take and as_at (realigned
+# reads of the release's bytes).
 #
 # Core decodes the release strictly (prost, then re-encode equality) and the claimant's directory entry the same way,
 # so the bytes are one canonical layout, every field in order and each required field present:
@@ -117,6 +117,22 @@ RS_KREL1 = RS_KREL1_PLACEHOLDER
 RS_OUT = RS_OUT_PLACEHOLDER
 
 # ======================================================================== release segments: functions
+
+
+def as_take(src, x, jn):
+    # J realigned cells (jn = g^J) of the bytes from byte x of src: cell j holds bytes x + 16 j .. x + 16 j + 16.
+    sg, cg = ss_cell(x)
+    o = HeapBuf(jn)
+    oc = match(log(sg), range(0, 16), lambda s: bs_realign_ro(src * cg, o, jn, s))
+    return oc
+
+
+@inline
+def as_at(src, x):
+    # The 16 bytes from byte x of src: g^(byte k) at w[k], its pattern at w[16 + k] (ss_bytes).
+    o = as_take(src, x, GEN)
+    w = ss_bytes(o[1])
+    return w
 
 
 def rr_vk(c, w: Const):

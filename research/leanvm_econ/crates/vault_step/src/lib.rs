@@ -17,6 +17,6 @@ pub mod reference;
 pub mod release_seg_program;
 pub mod reserve;
 pub mod spx;
-pub mod authority_seg_program;
+pub mod authority;
 pub mod successor_seg_program;
 pub mod successor_stream;

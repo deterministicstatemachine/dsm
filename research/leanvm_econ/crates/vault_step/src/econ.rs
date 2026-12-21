@@ -530,7 +530,7 @@ pub struct Authority {
 }
 
 /// `verify_authority_evidence` at `position`, for authority evidence of any layout Core accepts
-/// (`authority_seg_program::resolve`: the bag of delegations consulted lazily, the transitions folded by predecessor
+/// (`authority::resolve`: the bag of delegations consulted lazily, the transitions folded by predecessor
 /// edge to the position, the inclusion proof in either order). Every signature the resolver checks is checked; the
 /// two the fact names, the delegation's of the delegation the position's transition binds (by the root key) and
 /// that transition's (by the delegated key), are also returned, in that order.
@@ -540,7 +540,7 @@ pub fn authority<'a>(
     device: &D32,
     position: &D32,
 ) -> Checked<(Authority, [&'a [u8]; 2])> {
-    let r = crate::authority_seg_program::resolve(evidence, genesis, device, position).map_err(Refused)?;
+    let r = crate::authority::resolve(evidence, genesis, device, position).map_err(Refused)?;
     let m = r.walk.transitions.last().expect("a transition");
     let d = &r.walk.delegations[m.delegation as usize];
     let at = |(o, n): (u64, u64)| &evidence[o as usize..(o + n) as usize];
@@ -1056,8 +1056,8 @@ pub fn release_succeeds(parent: &ReserveState, r: &Release) -> Checked<ReserveSt
 
 /// Research build: what `release_constructible` checks of a release that is not about its parent: the claimant's
 /// device id, its entry naming the recipient and its key (`claimant_entitled` but the entry's evidence and
-/// signature), the payout. What the release leaf (`fx_release`) states a fact for, with the network's reserve id its
-/// template fixes; which state it succeeds is the reserve step's (`crate::reserve::reserve_step`).
+/// signature), the payout. What the release read (`guests/rel_seg.py`) states a fact for, with the network's reserve id it
+/// fixes; which state it succeeds is the reserve step's (`crate::reserve::reserve_step`).
 pub fn release_entitled(r: &Release) -> Checked<()> {
     require(r.amount != 0, "release of zero")?;
     require(

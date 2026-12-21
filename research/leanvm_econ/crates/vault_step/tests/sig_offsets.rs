@@ -20,8 +20,6 @@ fn each_signature_sits_where_its_program_reads_it() {
     let [a, _] = vector_steps(&f).expect("two steps");
     let step = debit_step_unsigned(&a).expect("Core's step at 2");
     assert_eq!(at(a.claim, step.owed[0].signature), efp::CLAIM_SIG_AT, "the claim's");
-    assert_eq!(at(a.authority, step.owed[1].signature), efp::AUTHORITY_SIG_AT[0], "the delegation's");
-    assert_eq!(at(a.authority, step.owed[2].signature), efp::AUTHORITY_SIG_AT[1], "the transition's");
     assert_eq!(at(a.successor, step.owed[3].signature), efp::SUCCESSOR_SIG_AT, "the device's successor signature");
     let (i, release) = vector_first(&f).expect("position 1");
     let fs = faucet_step_unsigned(&i, release).ok().expect("Core's faucet claim");

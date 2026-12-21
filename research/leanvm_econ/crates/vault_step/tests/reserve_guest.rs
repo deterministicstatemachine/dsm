@@ -1,26 +1,17 @@
-//! Research build: the reserve-lineage carry's guest functions run alone (`guests/econ_final.py`, no node), on Core's
-//! releases of the reserve's lineage (`research/reserve_vectors`):
+//! Research build: the reserve step's guest functions run alone (`guests/econ_final.py`, no node):
 //!
-//! - the release leaf (`fx_release`) states F_rel' of the releases at generations 1, 2 and 3 and positions 1 and 2,
-//!   the fact the reference states, which names the parent root, generation and position it read; it reads every
-//!   varint width Core's encoding gives the generation and the position, one byte to ten (1, 127, 128, 16,383,
-//!   16,384, 2^64 − 1), in every one of its hundred layouts; it refuses a generation or position of zero, a varint that is not minimal or past 2^64, and
-//!   a layout the prover names that is not the bytes';
 //! - `rs_bound`: n is a generation the reserve has exactly when n ≤ 800,000,000, and the remaining supply it writes
 //!   is S − 10,000 n;
 //! - `fx_reserve_fact`: the facts node's F_res names each field of a claim one by one, and a carry differing in any
-//!   one of them has another fact;
-//! - `efp::release_fact`: a release without a fact says why (a bad signature, in no layout of the leaf's, not a
-//!   release).
+//!   one of them has another fact.
+//!
+//! The release itself is read in the reserve step's one proof by `guests/rel_seg.py` (tests/release_segments.rs).
 
 use lean_vm_core::cpu::execute;
 use primitives::field::F128;
 use std::sync::OnceLock;
-use vault_step::econ::vector_fields;
 use vault_step::econ_final_program as efp;
 use vault_step::program::{Witness, cells};
-
-const VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/reserve_lineage.bin");
 
 fn program_with(main: &str) -> isa::Program {
     let all = efp::source();
@@ -36,13 +27,6 @@ fn run(p: &isa::Program, w: &Witness, public: [F128; 2]) -> Result<usize, String
     execute(p, w, public).map(|e| e.unconstrained_reads.len()).map_err(|e| {
         let e = format!("{e:?}");
         e[..e.len().min(200)].to_string()
-    })
-}
-
-fn release_program() -> &'static isa::Program {
-    static P: OnceLock<isa::Program> = OnceLock::new();
-    P.get_or_init(|| {
-        program_with(&format!("def main():\n{TABS}    f = fx_release()\n    pub = GEN ** 0\n    pub[1] = f[0]\n    pub[GEN] = f[1]\n    return\n"))
     })
 }
 
@@ -87,186 +71,6 @@ fn rs_bound_holds_exactly_the_generations_the_reserve_has() {
             assert!(run(p, &bound_hints(n, t, r), [F128::new(n, 0), F128::new(r, 0)]).is_err(), "n = {n}, t = {t}");
         }
     }
-}
-
-/// The releases of the lineage vector at generations 1, 2 and 3 (positions 1, 1, 1 and 2): Core decodes and verifies
-/// each, the reference states its fact, and the leaf states the same fact, reading no unwritten cell.
-#[test]
-fn the_release_leaf_states_the_fact_of_every_generation() {
-    let f = vector_fields(VECTOR).expect("named fields");
-    for row in ["g1", "g2", "g3c", "g3"] {
-        let e = f[format!("{row}_release").as_str()];
-        let fact = efp::release_fact_of(e).unwrap_or_else(|| panic!("{row}: Core's release has a fact"));
-        assert_eq!(fact, efp::release_fact_unchecked(e), "{row}");
-        let read = vault_step::reserve::release_read(e).expect("a release");
-        assert_eq!(fact, vault_step::facts::release(&read), "{row}: the fact names what the release holds");
-        assert_eq!(run(release_program(), &efp::release_hints(e), cells(&fact)), Ok(0), "{row}");
-        let mut other = fact;
-        other[0] ^= 1;
-        assert!(run(release_program(), &efp::release_hints(e), cells(&other)).is_err(), "{row}: another fact");
-    }
-}
-
-/// Core's varint of a `uint64` (as `prost` writes it).
-fn varint(mut v: u64) -> Vec<u8> {
-    let mut out = Vec::new();
-    loop {
-        let b = (v & 0x7f) as u8;
-        v >>= 7;
-        if v == 0 {
-            out.push(b);
-            return out;
-        }
-        out.push(b | 0x80);
-    }
-}
-
-/// `e`, a release of one-byte varints, with the bytes `generation` and `position` written in place of its
-/// generation's and position's, every later byte moved and the body's length written again, then signed again under
-/// a test key: the claimant's key and the entry's AK replaced by it, the recipient device recomputed, both signatures
-/// made again over the moved bytes, where the new layout places them.
-fn relaid(e: &[u8], seed: u8, generation: &[u8], position: &[u8]) -> Vec<u8> {
-    use dsm_sphincs::{SphincsVariant, generate_keypair_from_seed, sphincs_sign};
-    use vault_step::econ::{TAG_DEVID, TAG_DIRECTORY_ENTRY, TAG_RELEASE_SIGN};
-    use vault_step::reference::h;
-    assert_eq!(efp::ReleaseLayout::of(e), Some(efp::ReleaseLayout::NARROWEST), "a release of one-byte varints");
-    let kp = generate_keypair_from_seed(SphincsVariant::SPX256f, &[seed; 32]).expect("a key pair");
-    let pk: [u8; vault_step::spx::PK_BYTES] = kp.public_key.clone().try_into().expect("64 bytes");
-    let mut n = e.to_vec();
-    n[221..285].copy_from_slice(&pk);
-    n[397..461].copy_from_slice(&pk);
-    let device = h(TAG_DEVID, &[&pk, &n[287..319]]);
-    n[113..145].copy_from_slice(&device);
-    n[363..395].copy_from_slice(&device);
-    let body = [&n[4..73], generation, &n[74..146], position, &n[147..152_008]].concat();
-    assert_eq!((varint(152_004), varint(body.len() as u64).len()), (n[1..4].to_vec(), 3), "the body's length, three bytes");
-    let mut out = [&n[..1], &varint(body.len() as u64), &body, &n[152_008..]].concat();
-    let k = generation.len() + position.len() - 2;
-    let sig = vault_step::spx::SIG_BYTES;
-    let entry_sig = sphincs_sign(&kp.secret_key, &h(TAG_DIRECTORY_ENTRY, &[&out[327 + k..102_148 + k]])).expect("a signature");
-    out[102_152 + k..102_152 + k + sig].copy_from_slice(&entry_sig);
-    let release_sig = sphincs_sign(&kp.secret_key, &h(TAG_RELEASE_SIGN, &[&out[4..152_008 + k]])).expect("a signature");
-    out[152_012 + k..152_012 + k + sig].copy_from_slice(&release_sig);
-    out
-}
-
-/// The leaf reads every width Core's encoding gives a generation and a position, one byte to ten: releases at
-/// generation and position 1, 127, 128, 16,383, 16,384 and 2^64 − 1 (the ten-byte varint), and with the two widths
-/// apart (one byte and ten, ten and one, two and nine). Each is in the layout of its widths, Core's checks accept it,
-/// the reference's fact names the values it holds, and the leaf states that fact, reading no unwritten cell; another
-/// fact is refused.
-#[test]
-fn the_release_leaf_reads_every_varint_width() {
-    let f = vector_fields(VECTOR).expect("named fields");
-    let e = f["g2_release"];
-    let mut pairs: Vec<(u64, u64)> = [1u64, 127, 128, 16_383, 16_384, u64::MAX].into_iter().map(|v| (v, v)).collect();
-    pairs.extend([(1, u64::MAX), (u64::MAX, 1), (200, 1 << 62)]);
-    for (i, (g, p)) in pairs.into_iter().enumerate() {
-        let x = relaid(e, 20 + i as u8, &varint(g), &varint(p));
-        let layout = efp::ReleaseLayout::of(&x).expect("a layout");
-        assert_eq!(layout, efp::ReleaseLayout::of_values(g, p), "generation {g}, position {p}");
-        let fact = efp::release_fact_of(&x).unwrap_or_else(|| panic!("generation {g}, position {p}: Core's checks accept it"));
-        assert_eq!(fact, efp::release_fact_unchecked(&x), "generation {g}, position {p}");
-        let read = vault_step::reserve::release_read(&x).expect("a release");
-        assert_eq!((read.generation, read.position), (g, p));
-        assert_eq!(fact, vault_step::facts::release(&read), "generation {g}, position {p}: the fact names what it holds");
-        let w = efp::release_hints(&x);
-        assert_eq!(run(release_program(), &w, cells(&fact)), Ok(0), "generation {g}, position {p} ({layout:?})");
-        let mut other = fact;
-        other[0] ^= 1;
-        assert!(run(release_program(), &w, cells(&other)).is_err(), "generation {g}, position {p}: another fact");
-    }
-}
-
-/// Every layout the leaf has (one for each pair of widths, ten by ten, and so every shift of the tail from 0 to 18):
-/// a release whose generation is the least value of its width (1, 128, 16,384, ..., 2^63) and whose position is the
-/// greatest of its (127, 16,383, ..., 2^64 − 1), signed again under a test key. Core's checks accept each, the leaf
-/// states the reference's fact reading no unwritten cell, and refuses another.
-#[test]
-fn the_release_leaf_reads_every_layout() {
-    let f = vector_fields(VECTOR).expect("named fields");
-    let e = f["g2_release"];
-    let least = |w: usize| 1u64 << (7 * (w - 1));
-    let greatest = |w: usize| if w == efp::VARINT_WIDTH_MAX { u64::MAX } else { (1u64 << (7 * w)) - 1 };
-    let mut shifts = std::collections::BTreeSet::new();
-    for layout in efp::ReleaseLayout::all() {
-        let (g, p) = (least(layout.generation_width), greatest(layout.position_width));
-        let x = relaid(e, 60 + (layout.index() % 7) as u8, &varint(g), &varint(p));
-        assert_eq!(efp::ReleaseLayout::of(&x), Some(layout), "generation {g}, position {p}");
-        let fact = efp::release_fact_of(&x).unwrap_or_else(|| panic!("{layout:?}: Core's checks accept it"));
-        assert_eq!(fact, efp::release_fact_unchecked(&x), "{layout:?}");
-        let w = efp::release_hints(&x);
-        assert_eq!(run(release_program(), &w, cells(&fact)), Ok(0), "{layout:?}");
-        let mut other = fact;
-        other[31] ^= 1;
-        assert!(run(release_program(), &w, cells(&other)).is_err(), "{layout:?}: another fact");
-        shifts.insert(layout.shift());
-    }
-    assert_eq!(shifts.len(), efp::ReleaseLayout::SHIFT_MAX + 1, "every shift");
-}
-
-/// What the leaf refuses of the varints, each signed again under a test key so both signatures verify: a zero
-/// generation or position written out (Core's decoding refuses it); a varint that is not minimal (5 as two bytes,
-/// the last zero), which Core's re-encoding refuses; a ten-byte varint whose last byte is 2 (past 2^64), which
-/// `prost` refuses; and a layout the prover names that is not the bytes' (a two-byte generation and one-byte position
-/// read as a one-byte generation and a two-byte position, and the other way round: the same length). The reference
-/// has no fact for the first three, and the leaf refuses each, whatever it is asked to state.
-#[test]
-fn the_release_leaf_refuses_a_zero_long_or_misread_varint() {
-    let f = vector_fields(VECTOR).expect("named fields");
-    let e = f["g2_release"];
-    let mut past = varint(u64::MAX);
-    past[9] = 2;
-    for (what, g, p) in [
-        ("generation 0", vec![0u8], vec![1u8]),
-        ("position 0", vec![2], vec![0]),
-        ("generation 5 as two bytes", vec![0x85, 0x00], vec![1]),
-        ("position 5 as two bytes", vec![2], vec![0x85, 0x00]),
-        ("a generation past 2^64", past.clone(), vec![1]),
-        ("a position past 2^64", vec![2], past.clone()),
-    ] {
-        let x = relaid(e, 30, &g, &p);
-        assert_eq!(efp::release_fact_of(&x), None, "{what}");
-        let fact = efp::release_fact_unchecked(&x);
-        assert!(run(release_program(), &efp::release_hints(&x), cells(&fact)).is_err(), "{what}");
-    }
-    for (g, p, lie) in [(300u64, 2u64, (1usize, 2usize)), (2, 300, (2, 1))] {
-        let x = relaid(e, 31, &varint(g), &varint(p));
-        let fact = efp::release_fact_of(&x).expect("Core's checks accept it");
-        assert_eq!(run(release_program(), &efp::release_hints(&x), cells(&fact)), Ok(0), "generation {g}, position {p}");
-        let lie = efp::ReleaseLayout { generation_width: lie.0, position_width: lie.1 };
-        assert!(run(release_program(), &efp::release_hints_as(&x, lie), cells(&fact)).is_err(), "{g}, {p} read as {lie:?}");
-    }
-}
-
-/// Why a release has no fact, each check its own reason (`efp::release_fact`): a flipped byte in either signature is
-/// a bad signature, not a layout; a ten-byte generation whose last byte is 2 (which Core refuses, and the reference
-/// with it) and bytes Core does not decode are not a release. The release at generation 800,000,000 (a five-byte varint) has a fact, and the leaf states it.
-#[test]
-fn a_release_without_a_fact_says_why() {
-    let f = vector_fields(VECTOR).expect("named fields");
-    let e = f["g1_release"];
-    assert_eq!(efp::release_fact(e).ok(), efp::release_fact_of(e), "the same fact");
-    assert!(efp::release_fact(e).is_ok(), "Core's release at generation 1");
-    for (what, at) in [("the release's", efp::RELEASE_SIG_AT + 100), ("the entry's", efp::RELEASE_ENTRY_SIG_AT + 100)] {
-        let mut x = e.to_vec();
-        x[at] ^= 1;
-        assert!(vault_step::econ::release(&x).is_ok(), "{what} signature flipped: it still decodes");
-        assert_eq!(efp::release_fact(&x), Err(efp::ReleaseRefused::SignatureInvalid), "{what} signature flipped");
-        assert_eq!(efp::release_fact_of(&x), None, "{what} signature flipped");
-    }
-    let mut past = varint(u64::MAX);
-    past[9] = 2;
-    let x = relaid(e, 32, &past, &[1]);
-    // The reference refuses a tenth byte above 1, as prost does (`econ::varint`), so it is not a release at all.
-    assert!(vault_step::econ::release(&x).is_err(), "the reference refuses a tenth byte of 2, as Core does");
-    assert_eq!(efp::release_fact(&x), Err(efp::ReleaseRefused::NotARelease), "a generation past 2^64");
-    let long = f["at_800m_release"];
-    assert_eq!(efp::ReleaseLayout::of(long), Some(efp::ReleaseLayout { generation_width: 5, position_width: 1 }));
-    let fact = efp::release_fact(long).expect("the release at 800,000,000 has a fact");
-    assert_eq!(fact, efp::release_fact_unchecked(long));
-    assert_eq!(run(release_program(), &efp::release_hints(long), cells(&fact)), Ok(0), "generation 800,000,000");
-    assert_eq!(efp::release_fact(&e[..1000]), Err(efp::ReleaseRefused::NotARelease), "the first 1,000 bytes");
 }
 
 /// fx_reserve_fact over the hinted cells of a statement, publishing the fact it states.

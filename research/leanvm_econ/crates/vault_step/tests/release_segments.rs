@@ -186,7 +186,7 @@ fn the_reference_agrees_with_core_on_every_row() {
             // Core refuses it for the entry's evidence alone, which the authority leaf proves or refuses.
             let x = got.expect("evbad's release reads");
             let (er, parts) = vault_step::econ::release(r.release).expect("decodes");
-            let auth = vault_step::authority_seg_program::resolve(
+            let auth = vault_step::authority::resolve(
                 parts.entry_evidence,
                 &er.entry.genesis,
                 &er.entry.device,

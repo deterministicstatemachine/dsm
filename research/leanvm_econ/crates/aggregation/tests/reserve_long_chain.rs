@@ -11,10 +11,14 @@ use aggregation::reserve;
 use isa::Prover;
 use lean_vm_core::StableProver;
 use vault_step::econ;
-use vault_step::econ_final_program as efp;
 use vault_step::history::Fixed;
 
 type D32 = [u8; 32];
+
+/// The bytes of Core's varint of v: the release's generation and its recipient's position are both g here.
+fn varint_width(v: u64) -> u32 {
+    (64 - v.leading_zeros()).div_ceil(7).max(1)
+}
 
 fn d32(b: &[u8]) -> D32 {
     b.try_into().expect("32 bytes")
@@ -35,7 +39,6 @@ fn the_reserve_carry_proves_a_long_lineage_across_varint_widths() {
     for g in 1..=n {
         let row = format!("g{g}");
         let envelope = f[format!("{row}_release").as_str()];
-        let layout = efp::ReleaseLayout::of(envelope).expect("a layout");
         let t = std::time::Instant::now();
         let x = reserve::extend::<StableProver>(parent.as_ref().map(|(p, _)| p), envelope, &h.siblings(g))
             .unwrap_or_else(|e| panic!("RC_{g}: {e:?}"));
@@ -57,7 +60,7 @@ fn the_reserve_carry_proves_a_long_lineage_across_varint_widths() {
         if g <= 2 || (126..=130).contains(&g) || g % 50 == 0 || g == n {
             eprintln!(
                 "CHAIN generation {g}: widths ({}, {}) extend_ms={ms} carry_bytes={size} verify_us={vms}",
-                layout.generation_width, layout.position_width
+                varint_width(g), varint_width(g)
             );
         }
         extend_ms.push(ms);

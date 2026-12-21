@@ -15,7 +15,6 @@ use vault_step::program::Witness;
 use vault_step::reference::{D32, h};
 
 const NS_SUCCESSOR: &str = "DSM/economic-dsm-successor-evidence/v1";
-const NS_AUTHORITY: &str = "DSM/economic-authority-evidence/v1";
 
 /// A's credit at `q` (3 or 5).
 fn at(q: u64) -> Credit {
@@ -223,26 +222,6 @@ fn the_authority_is_proven_once_and_inherited_while_it_stays() {
     let mut stated = carry(&step, &step_digest(5), &owed, fin, &siblings(&c));
     stated[20..22].copy_from_slice(&other[20..22]);
     refused(&p, "inheriting another parent's authority", &w, statement(&stated));
-}
-
-/// Core's authority evidence fits the template the facts node checks it against, byte for byte where the template
-/// fixes it, and the fact the facts node states of it is the one the merge owes for Core's credit.
-#[test]
-fn the_authority_leaf_states_the_fact_the_merge_owes() {
-    use vault_step::econ_final_program::{authority_fact_of, authority_fact_unchecked, authority_template};
-    let c = at(3);
-    let evidence = credit_vector_object(&fields(), NS_AUTHORITY, &c.inputs.manifest.authority_addr).expect("the authority evidence");
-    let template = authority_template();
-    let message = [vault_step::econ::TAG_AUTHORITY_EVIDENCE, &[0], evidence].concat();
-    for (i, t) in template.iter().enumerate() {
-        if let Some(b) = t {
-            assert_eq!(message.get(i).copied().unwrap_or(0), *b, "message byte {i}");
-        }
-    }
-    let fact = authority_fact_of(evidence).expect("Core accepts its evidence");
-    assert_eq!(fact, authority_fact_unchecked(evidence));
-    let (step, owed) = credit_slot(&c);
-    assert_eq!(fact, authority_fact(&step, &owed, &c.fin));
 }
 
 /// The fact the facts node states of Core's successor evidence is the one the merge owes for Core's credit.

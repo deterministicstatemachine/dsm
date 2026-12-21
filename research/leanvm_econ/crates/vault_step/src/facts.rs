@@ -195,7 +195,7 @@ pub fn value32(v: u64) -> D32 {
     out
 }
 
-/// Research build: what a reserve release's fact states (the release leaf, `fx_release`). The release at `addr`
+/// Research build: what a reserve release's fact states (the release read, `guests/rel_seg.py`). The release at `addr`
 /// names `parent_root` as the reserve state it succeeds and `generation` as its own, and releases the payout of ERA
 /// of the network's reserve under `storage_set_id` to (`genesis`, `device`) at `position` for the operation of digest
 /// `operation_digest`, its claimant `key` (the device's: its device id is `key` and the AttA the release carries),
