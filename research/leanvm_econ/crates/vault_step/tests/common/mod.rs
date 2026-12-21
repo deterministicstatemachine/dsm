@@ -1,6 +1,7 @@
 //! What the program tests share: an honest run, and the two ways a lie must fail.
 #![allow(dead_code)]
 pub mod credits;
+pub mod read;
 use isa::Program;
 use lean_vm_core::cpu::{Tactic, prove, prove_forging, verify};
 use primitives::field::F128;

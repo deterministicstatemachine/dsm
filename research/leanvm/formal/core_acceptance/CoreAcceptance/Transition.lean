@@ -4,8 +4,9 @@ import CoreAcceptance.Theorems
 /-!
 # One proof per transition: the economic program's `EconomicTransition`
 
-Pinned: `research/leanvm_econ` on branch `feat/evidence-read-only-needed` (after 4843837b2), the
-second program (`GuestVersion::V2`), program IV `7ce551108bb7…961b`, pinned in
+Pinned: `research/leanvm_econ` on branch `feat/evidence-read-only-needed` (after the proof programs no
+transition runs were removed, 2026-12-21), the second program (`GuestVersion::V2`), program IV
+`6031763766a9…a79d`, pinned in
 `crates/aggregation/src/tests.rs` (`SECOND_PROGRAM_IV`), the SDK's `econ_proof/engine.rs`
 (`ECON_PROGRAM_IV`) and Core's `economic/payer_carry.rs` (`ECON_PROGRAM_IV`, checked by
 `engine_pinned`). Paths below are under `research/leanvm_econ/` unless they name Core.
@@ -22,22 +23,22 @@ natively on the current claim (`NativeChecks`, `Model.lean`).
 This module models, at the pinned commit:
 
 1. **The witness streams** (`nodePushes`, `guestRead`): what `aggregate_node`'s transition block
-   pushes (`crates/aggregation/src/node.rs`, l.643-649 and l.725-835), and the order the guest pops them
-   (`crates/aggregation/src/guest.rs`, `ECON_SLOT` l.189-210 and `ec_transition` l.234-351). The step
+   pushes (`crates/aggregation/src/node.rs`, l.643-649 and l.724-834), and the order the guest pops them
+   (`crates/aggregation/src/guest.rs`, `ECON_SLOT` l.189-210 and `ec_transition` l.233-348). The step
    program's, the merge's and the successor segment's own streams are each one opaque run here
    (`Run`); their names are disjoint from each other's and from the node's own (`es_`/`cr_`/`sf_`;
    `ef_`/`fx_`/`hx_`/`au_`; `ss_` without `ss_sig`, which the node pushes itself), so only the
    runs' order is read. Results: `guest_reads_node_pushes`, `creation_or_sofi_needs_a_parent`,
    `admitted_flags_name_one_kind`.
-2. **The refusals before proving** (`refusal`, node.rs l.758, 791, 816-818; messages l.886-892): `PARENT_MISSING`,
+2. **The refusals before proving** (`refusal`, node.rs l.757, 790, 815-817; messages l.885-891): `PARENT_MISSING`,
    `AUTHORITY_NOT_INHERITED`, `SOURCE_MISSING`. There is no second path: a refused transition gets
    no proof. Successor evidence of every length the store holds is read in the one segment (runs
    no step reads enter its digests as their chunks' chaining values, `succ_seg.py` `ss_skip`), so
    no refusal names its length. (The reserve step, `reserve::extend`, is taken as given here:
    `Proved.reserve`.)
 3. **The statement relation** (`Transition`): the cells `ec_transition` and `ef_carry_of`
-   (`guests/econ_final.py`, l.276) write and check, and the second fact
-   (`fx_source_fact` l.1872, `fx_reserve_fact` l.1891). Results: `second_fact_forced`,
+   (`guests/econ_final.py`, l.199) write and check, and the second fact
+   (`fx_source_fact` l.786, `fx_reserve_fact` l.805). Results: `second_fact_forced`,
    `parent_pick_passes_guest`.
 4. **What a verified carry gives a receiver** (`proved_carry_chain`, `chain_steps`,
    `proved_carry_carried`, `receiver_valid`): under the two assumptions named below, a carry
@@ -49,7 +50,7 @@ This module models, at the pinned commit:
 * **Ideal hashes.** A digest is its preimage, as in `Model.lean`: a fact list's digest
   (`fx_append`) is the list, a fact's digest is the fact.
 * **Sound recursion.** A statement whose proof `verify_economic` accepts (`proof.rs` l.118;
-  Core's `verified_carry`, `payer_carry.rs` l.317) is `Proved`: its node's relation holds with every
+  Core's `verified_carry`, `payer_carry.rs` l.322) is `Proved`: its node's relation holds with every
   child's statement itself `Proved`. One node's knowledge soundness is `formal/Statement`'s; across
   recursion levels it is not proved in `formal/` (`formal/README.md`), so it is this hypothesis.
 * **The step programs' statements** (`StepPrograms`): the facts about `es_debit`, `es_credit`,
@@ -79,8 +80,8 @@ inductive StepKind where
   | sofi
   deriving DecidableEq, Repr
 
-/-- The step programs `ec_transition` runs (guest.rs l.247-256; `es_step`, `guests/econ_step.py`
-l.1542, picks `es_credit` or `es_faucet` on its stream `es_credit`). -/
+/-- The step programs `ec_transition` runs (guest.rs l.246-255; `es_step`, `guests/econ_step.py`
+l.1530, picks `es_credit` or `es_faucet` on its stream `es_credit`). -/
 inductive StepProgram where
   | esDebit
   | esFaucet
@@ -97,7 +98,7 @@ def StepKind.program : StepKind → StepProgram
   | .create => .esCreate
   | .sofi => .esSofi
 
-/-- The node's three kind flags `ec_create`, `ec_sofi`, `ec_debit` (node.rs l.739-741). -/
+/-- The node's three kind flags `ec_create`, `ec_sofi`, `ec_debit` (node.rs l.738-740). -/
 def StepKind.flags : StepKind → Bool × Bool × Bool
   | .create => (true, false, false)
   | .sofi => (false, true, false)
@@ -113,19 +114,19 @@ def StepKind.act (k : StepKind) (first : Bool) : Bool :=
   | .create | .sofi => false
   | _ => first
 
-/-- The node's `ec_second` (node.rs l.811-817): a credit's payer carry 1, a faucet claim's RC_n 2,
+/-- The node's `ec_second` (node.rs l.810-816): a credit's payer carry 1, a faucet claim's RC_n 2,
 none 0. -/
 def StepKind.second : StepKind → Nat
   | .credit => 1
   | .faucet => 2
   | _ => 0
 
-/-- `ec_transition`'s checks on the flags (guest.rs l.236-246): each a bit, `tc * tf == 0`,
+/-- `ec_transition`'s checks on the flags (guest.rs l.235-245): each a bit, `tc * tf == 0`,
 `(tc + tf) * td == 0`; in the binary field `GF(2^128)` the sum of two bits is their XOR. -/
 def flagsAdmitted (tc tf td : Bool) : Bool :=
   !(tc && tf) && !(xor tc tf && td)
 
-/-- The step programs the guest's branch on the flags can run (guest.rs l.247-256): `es_create`,
+/-- The step programs the guest's branch on the flags can run (guest.rs l.246-255): `es_create`,
 `es_sofi`, `es_debit`, else `es_step`, which is `es_credit` or `es_faucet` by its own stream. -/
 def allowed (tc tf td : Bool) (p : StepProgram) : Bool :=
   if tc then p == .esCreate
@@ -135,7 +136,7 @@ def allowed (tc tf td : Bool) (p : StepProgram) : Bool :=
 
 /-! ## The witness streams -/
 
-/-- The streams the transition's own code pushes and pops (node.rs l.647-823, guest.rs), and
+/-- The streams the transition's own code pushes and pops (node.rs l.647-822, guest.rs), and
 `run`, which stands for the three opaque runs below in their order. -/
 inductive Name where
   | ec_rstep
@@ -154,20 +155,20 @@ inductive Name where
 * `step p act`: the step program `p`'s streams (`EconomicStepKind::hints`, node.rs l.144-160:
   `debit_hints`, `faucet_hints`, `credit_hints`, `create_hints`, `sofi_hints`), its activation
   flag `act` among them (`StepKind.act`);
-* `merge`: `econ_final_program::witness` (`vault_step/src/econ_final_program.rs` l.1640) without
+* `merge`: `econ_final_program::witness` (`vault_step/src/econ_final_program.rs` l.829) without
   `ef_step`, `ef_step_digest`, `ef_act` (the standalone program's), `ss_sig` (pushed by the node)
-  and any `sx_*` (no signature is verified) (node.rs l.795-797, `ss_sig` l.798);
+  and any `sx_*` (no signature is verified) (node.rs l.794-796, `ss_sig` l.797);
 * `successor`: the one segment's streams (`successor_seg_program::Plan::transition`, `hints`)
-  without any `sx_*` (node.rs l.803-809, its `ss_sig` l.810). -/
+  without any `sx_*` (node.rs l.802-808, its `ss_sig` l.809). -/
 inductive Run where
   | step (p : StepProgram) (act : Bool)
   | merge
   | successor
   deriving DecidableEq, Repr
 
-/-- Whose signature an `ss_sig` entry is: its 3,116 cells (`sig_cells`, node.rs l.728-735),
-hinted to the cells a check would write, verified by no proof (node.rs l.729-736, 798, 810; `ss_sig_cells`,
-`guests/succ_seg.py` l.2885). -/
+/-- Whose signature an `ss_sig` entry is: its 3,116 cells (`sig_cells`, node.rs l.727-734),
+hinted to the cells a check would write, verified by no proof (node.rs l.728-735, 797, 809; `ss_sig_cells`,
+`guests/succ_seg.py` l.2393). -/
 inductive SigOf where
   | claim
   | successor
@@ -205,8 +206,8 @@ def pop : Streams → Name → Option (Entry × Streams)
     else (pop st n).map fun (e, st') => (e, (m, es) :: st')
 
 /-- What the node chooses for a transition: its kind; whether it is the register's first step
-(`first = position_prev == 0`, node.rs l.743); the parent carry's child index (`ec_extends`,
-l.761) and the source's (`ec_source`, l.823). -/
+(`first = position_prev == 0`, node.rs l.742); the parent carry's child index (`ec_extends`,
+l.760) and the source's (`ec_source`, l.822). -/
 structure Choice where
   kind : StepKind
   first : Bool
@@ -214,7 +215,7 @@ structure Choice where
   source : Nat
 
 /-- **Every push of a transition's node**, in the order `aggregate_node` makes them
-(node.rs l.647-648, 739-741, 742, 761, 795-810, 817, 823): the economic slot's two flags (`ec_rstep` 0, `ec_pay` 1), the kind's three,
+(node.rs l.647-648, 738-740, 741, 760, 794-809, 816, 822): the economic slot's two flags (`ec_rstep` 0, `ec_pay` 1), the kind's three,
 the step program's run, the parent carry's index unless the step is the first, the merge's run,
 the claim's signature cells, the successor segment's run, the successor's signature cells, the
 second fact's source kind and, for a credit or a faucet claim, the source's index. -/
@@ -239,11 +240,11 @@ structure Reading where
   rest : Streams
 
 /-- **The guest's pops on a transition**, in its order: `ECON_SLOT` (guest.rs l.189-210: `ec_rstep`,
-`ec_pay`, each a bit, not both; `ec_pay` runs `ec_transition`), then `ec_transition` (l.234-351):
+`ec_pay`, each a bit, not both; `ec_pay` runs `ec_transition`), then `ec_transition` (l.233-348):
 the flags and their checks, the step program the flags allow, `ec_extends` when the step's
 activation flag is 0 (`assert ncg != 1`, `log(xc) < log(ncg)`: a child below `nkids`), the merge
-(`ef_carry_of`, which pops the claim's `ss_sig`, `econ_final.py` l.361), the successor segment
-(`ss_segment_of(1)`, whose `ss_end` pops the successor's `ss_sig`, `succ_seg.py` l.2769),
+(`ef_carry_of`, which pops the claim's `ss_sig`, `econ_final.py` l.283), the successor segment
+(`ss_read`, whose `ss_end` pops the successor's `ss_sig`, `succ_seg.py` l.2184),
 `ec_second` (`sk * (sk + 1) * (sk + 2) == 0`), and `ec_source` when it is not 0. `none`: an
 assertion fails or a stream runs dry, and there is no proof. -/
 def guestRead (nkids : Nat) (st : Streams) : Option Reading := do
@@ -334,19 +335,19 @@ theorem admitted_flags_name_one_kind (tc tf td : Bool) (p : StepProgram)
 
 /-! ## The refusals before proving -/
 
-/-- A transition's refusals, before proving, with no second path (node.rs l.886-892). -/
+/-- A transition's refusals, before proving, with no second path (node.rs l.885-891). -/
 inductive Refusal where
-  /-- `PARENT_MISSING` (l.758): a step after the first with no parent carry among the children. -/
+  /-- `PARENT_MISSING` (l.757): a step after the first with no parent carry among the children. -/
   | parentMissing
-  /-- `AUTHORITY_NOT_INHERITED` (l.791): a step after the first whose parent carry's authority fact
-  is not its own (`econ_final_program::inherits`, l.324). -/
+  /-- `AUTHORITY_NOT_INHERITED` (l.790): a step after the first whose parent carry's authority fact
+  is not its own (`econ_final_program::inherits`, `econ_final_program.rs` l.316). -/
   | authorityNotInherited
-  /-- `SOURCE_MISSING` (l.816-818): a credit or a faucet claim with no source child. -/
+  /-- `SOURCE_MISSING` (l.815-817): a credit or a faucet claim with no source child. -/
   | sourceMissing
   deriving DecidableEq, Repr
 
-/-- The node's refusal, in its order (node.rs l.743-819): `parent` the child the node found
-(`find_map`, l.750-758), `inherits` the authority check, `source` the source child named, `nkids`
+/-- The node's refusal, in its order (node.rs l.742-818): `parent` the child the node found
+(`find_map`, l.749-757), `inherits` the authority check, `source` the source child named, `nkids`
 the children. -/
 def refusal (k : StepKind) (first : Bool) (parent : Option Nat) (inherits : Bool)
     (source : Option Nat) (nkids : Nat) : Option Refusal :=
@@ -394,12 +395,12 @@ structure Stmt (R : Type) where
   history : Nat
 
 /-- A child as the node sees it: its statement, and the statement digest the node rebuilt for it
-(`child_pi`, the `cpi` `ec_transition` reads, guest.rs l.302-304). -/
+(`child_pi`, the `cpi` `ec_transition` reads, guest.rs l.301-303). -/
 structure Kid (R : Type) where
   stmt : Stmt R
   digest : Nat
 
-/-- A step program's statement, its `out` cells (`econ_step.py` l.332-336): 0 genesis, 2 device,
+/-- A step program's statement, its `out` cells (`econ_step.py` l.321-325): 0 genesis, 2 device,
 4 root before, 6 root after, 8 and 9 positions before and after, 20 network, 22 `c_0`, 24 the
 activation flag. -/
 structure StepOut (R : Type) where
@@ -420,13 +421,13 @@ structure StepPrograms (R : Type) where
   /-- The activation root (`ES_EMPTY_ROOT`, Core's `empty_economic_root`). -/
   emptyRoot : R
   /-- The position after is the one before plus one, with no carry out of its top digit
-  (`add_digits`, `econ_step.py` l.388-391, and each step program's own). -/
+  (`add_digits`, `econ_step.py` l.377-380, and each step program's own). -/
   succ : ∀ p o, rel p o → o.position = o.positionPrev + 1
-  /-- The activation flag means position 0 and the empty root (`econ_step.py` l.372-376 in
-  `es_debit`, l.708 in `es_faucet`, l.1275 in `es_credit`; 0 in `es_create`, `es_sofi`). -/
+  /-- The activation flag means position 0 and the empty root (`econ_step.py` l.361-365 in
+  `es_debit`, l.696 in `es_faucet`, l.1263 in `es_credit`; 0 in `es_create`, `es_sofi`). -/
   first : ∀ p o, rel p o → o.act = true → o.positionPrev = 0 ∧ o.rootPrev = emptyRoot
 
-/-- `ec_transition`'s checks on the parent carry it extends (guest.rs l.289-302): mark 3 (a carry),
+/-- `ec_transition`'s checks on the parent carry it extends (guest.rs l.288-301): mark 3 (a carry),
 at the step's position before, of the step's network, genesis and device, at the step's root
 before, owing nothing. -/
 def ParentOk {R : Type} (o : StepOut R) (pv : Stmt R) : Prop :=
@@ -434,9 +435,9 @@ def ParentOk {R : Type} (o : StepOut R) (pv : Stmt R) : Prop :=
     pv.device = o.device ∧ pv.root = o.rootPrev ∧ pv.owed = 0
 
 /-- A fact the merge's list holds (ideal: a fact is its digest's preimage): the successor
-evidence's (`ss_segment_of(1)`'s); a credit's source, the payer's network, genesis, device,
-position and terms (`F_src`, `econ_final.py` l.537-550); a faucet claim's reserve fact, here by
-its set and generation (`F_res`, l.476-499; its other cells, the release's address, recipient,
+evidence's (`ss_read`'s); a credit's source, the payer's network, genesis, device,
+position and terms (`F_src`, `econ_final.py` l.469-482); a faucet claim's reserve fact, here by
+its set and generation (`F_res`, l.408-431; its other cells, the release's address, recipient,
 position, operation digest and claimant key, are compared the same way). -/
 inductive Fact where
   | succ
@@ -444,7 +445,7 @@ inductive Fact where
   | res (network generation : Nat)
   deriving DecidableEq, Repr
 
-/-- The list the merge computes (`ef_carry_of`, `econ_final_program::owed_facts` l.338): the
+/-- The list the merge computes (`ef_carry_of`, `econ_final_program::owed_facts`, `econ_final_program.rs` l.330): the
 successor's fact, then a credit's source fact or a faucet claim's reserve fact, from the step's
 own statement (`payer`: the credit's payer cells; `reserve`: the faucet claim's). -/
 def mergeFacts (p : StepProgram) (payer : Nat × Nat × Nat × Nat × Nat) (reserve : Nat × Nat) :
@@ -455,9 +456,9 @@ def mergeFacts (p : StepProgram) (payer : Nat × Nat × Nat × Nat × Nat) (rese
   | _ => [.succ]
 
 /-- The list `ec_transition` closes from the second fact's kind `sk` and the source child
-(guest.rs l.317-350): `fx_source_fact` (mark 3, owing nothing; its network, genesis, device,
-position and terms, l.1872-1889) or `fx_reserve_fact` (mark 8, owing nothing; its set and
-generation, l.1891-1916); any other `sk` fails `sk * (sk + 1) * (sk + 2) == 0` (l.325).
+(guest.rs l.316-347): `fx_source_fact` (mark 3, owing nothing; its network, genesis, device,
+position and terms, `econ_final.py` l.786-803) or `fx_reserve_fact` (mark 8, owing nothing; its set and
+generation, l.805-830); any other `sk` fails `sk * (sk + 1) * (sk + 2) == 0` (l.322).
 `none`: an assertion fails. -/
 def transitionFacts {R : Type} (sk : Nat) (src : Option (Stmt R)) : Option (List Fact) :=
   if sk = 0 then some [.succ]
@@ -472,7 +473,7 @@ def transitionFacts {R : Type} (sk : Nat) (src : Option (Stmt R)) : Option (List
       else none
 
 /-- **The second fact is the kind's.** The prover names `sk` freely, but the list it closes must be
-the merge's (`assert lt[0] == o0`, guest.rs l.349-350): a credit's is the payer's carry owing
+the merge's (`assert lt[0] == o0`, guest.rs l.346-347): a credit's is the payer's carry owing
 nothing, at the payer's position, holding the credit's payer terms; a faucet claim's is a
 reserve-lineage carry owing nothing of the claim's set and generation; any other kind's is none. -/
 theorem second_fact_forced {R : Type} {p : StepProgram} {payer : Nat × Nat × Nat × Nat × Nat}
@@ -504,14 +505,14 @@ theorem second_fact_forced {R : Type} {p : StepProgram} {payer : Nat × Nat × N
           · simp_all
         · simp_all
 
-/-- **One transition's node** (`ec_transition`, guest.rs l.234-351, and `ef_carry_of`,
-`econ_final.py` l.276): a step program run `S.rel p o`; the carry it states: mark 3, owing
-nothing (`EconomicKind::Carry`, `owed: [0; 32]`, node.rs l.825-834), the step's position,
+/-- **One transition's node** (`ec_transition`, guest.rs l.233-348, and `ef_carry_of`,
+`econ_final.py` l.199): a step program run `S.rel p o`; the carry it states: mark 3, owing
+nothing (`EconomicKind::Carry`, `owed: [0; 32]`, node.rs l.824-833), the step's position,
 register and roots. At the first step (`act`): its claim before Core's activation parent
 (`EF_ACT_PARENT`, field 10 of a claim at position 1), its proof before and parent `c_0`. After it:
 a child carry passing `ParentOk`, whose claim and proof it takes as its claim and proof before,
 whose rebuilt digest is its parent, and whose authority fact is its own (`fa == step[20..21]`,
-`econ_final.py` l.433-435; the node states it as the carry's, l.828). The authority fact at the
+`econ_final.py` l.365-367; the node states it as the carry's, node.rs l.827). The authority fact at the
 first step is the one its hinted values hash to: no authority evidence is read. The merge's fact
 list closed by the second fact (`second_fact_forced`). Not modelled: the claim's cells the merge
 compares with the step (network, genesis, device, position, root, manifest, field 10), its id, and
@@ -529,7 +530,7 @@ def Transition {R : Type} (S : StepPrograms R) (actParent : Nat) (kids : List (K
     ∃ sk src payer reserve, (src = none ∨ ∃ (j : Nat) (kid : Kid R), kids[j]? = some kid ∧ src = some kid.stmt) ∧
       transitionFacts sk src = some (mergeFacts p payer reserve)
 
-/-- The node's parent pick (node.rs l.750-759: kind `Carry`, the step's network, genesis and
+/-- The node's parent pick (node.rs l.749-758: kind `Carry`, the step's network, genesis and
 device, root `root_prev`, position `position_prev`), with every carry owing nothing (each carry
 the program states owes nothing: `Transition`), passes the guest's `ParentOk`; the node does not
 check `owed` itself, and need not. -/
@@ -542,7 +543,7 @@ theorem parent_pick_passes_guest {R : Type} (o : StepOut R) (pv : Stmt R) (hmark
 /-! ## What a verified carry gives a receiver -/
 
 /-- **Sound recursion** (an assumption; see the module docstring): the statements whose proofs
-verify. A reserve-lineage carry (`rs_step`, `econ_final.py` l.1963; `reserve::extend`,
+verify. A reserve-lineage carry (`rs_step`, `econ_final.py` l.877; `reserve::extend`,
 `crates/aggregation/src/reserve.rs` l.81) is taken as given by `ReserveRel`, its mark 8; a
 transition's statement holds its relation with every child verified. -/
 inductive Proved {R : Type} (S : StepPrograms R) (actParent : Nat) (ReserveRel : Stmt R → Prop) :
@@ -624,7 +625,7 @@ theorem proved_carry_carried {S : StepPrograms State} {actParent : Nat}
     Valid env G D s.position s.root :=
   carried_gives_valid (steps_carried hempty hstep (chain_steps (proved_carry_chain h hmark)))
 
-/-- `verified_carry` (`payer_carry.rs` l.317-361): the pinned engine and program, kind `Carry`,
+/-- `verified_carry` (`payer_carry.rs` l.322-366): the pinned engine and program, kind `Carry`,
 owing nothing, the payer's genesis, device and position, and `verify_economic`. -/
 def VerifiedCarry {R : Type} (S : StepPrograms R) (actParent : Nat) (ReserveRel : Stmt R → Prop)
     (s : Stmt R) (g d q : Nat) : Prop :=

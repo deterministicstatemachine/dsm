@@ -76,23 +76,23 @@ Rust: `with_nothing_kept_the_predecessor_root_is_the_carrys` (the last three row
 ## The proof: one per transition (`Transition.lean`)
 
 Pinned separately: `research/leanvm_econ` and Core's `payer_carry.rs` on `feat/evidence-read-only-needed`
-(the receiver-path rows above stay pinned at 6d3f76175). Program IV `7ce55110…961b`, the same in
-`crates/aggregation/src/tests.rs:334`, `dsm_sdk/src/sdk/econ_proof/engine.rs:49` and
-`dsm/src/economic/payer_carry.rs:81`.
+(the receiver-path rows above stay pinned at 6d3f76175). Program IV `60317637…a79d`, the same in
+`crates/aggregation/src/tests.rs:340`, `dsm_sdk/src/sdk/econ_proof/engine.rs:50` and
+`dsm/src/economic/payer_carry.rs:83`.
 
 | What | Source | Model |
 |---|---|---|
 | Kinds: debit/burn, faucet, credit, create, SoFi | `node.rs:75-88` (`EconomicStepKind`) | `StepKind` (resolved SoFi position: pending, named place in its docstring) |
 | The node's pushes | `node.rs:647-648`, `725-835` | `nodePushes` |
-| The guest's pops | `guest.rs:189-210` (`ECON_SLOT`), `234-351` (`ec_transition`); `econ_final.py:361`, `succ_seg.py:2769` (`ss_sig`) | `guestRead`; `guest_reads_node_pushes` |
+| The guest's pops | `guest.rs:189-210` (`ECON_SLOT`), `234-351` (`ec_transition`); `econ_final.py:283`, `succ_seg.py:2184` (`ss_sig`) | `guestRead`; `guest_reads_node_pushes` |
 | Step flag 24 (`act`) | `econ_program.rs:238,294,423`; `econ_create.py:394`; `econ_sofi.py:572` | `StepKind.act`; `creation_or_sofi_needs_a_parent` |
-| Flag checks, branch | `guest.rs:236-256`; `econ_step.py:1542` | `flagsAdmitted`, `allowed`; `admitted_flags_name_one_kind` |
-| Refusals, no second path | `node.rs:758,791,816,818` (`PARENT_MISSING`, `AUTHORITY_NOT_INHERITED`, `SOURCE_MISSING`); no refusal by evidence length (`succ_seg.py` `ss_skip`) | `refusal`; `unrefused_names_its_children` |
-| Parent carry checks | `guest.rs:289-302`; node's pick `node.rs:750-759` | `ParentOk`; `parent_pick_passes_guest` |
-| Authority: stated at the first step, inherited after | `econ_final.py:433-435`; `econ_final_program.rs:324` (`inherits`) | `Transition`, `Chain`; `proved_carry_chain` |
-| Second fact (credit: payer carry; faucet: RC_n) | `guest.rs:324-350`; `econ_final.py:1872` (`fx_source_fact`), `1891` (`fx_reserve_fact`), `537-550`, `476-499` | `transitionFacts`, `mergeFacts`; `second_fact_forced` |
-| Step programs' position and activation | `econ_step.py:372-376`, `388-391`, `708`, `1275` | `StepPrograms.succ`, `.first` (transcribed, not proved from the zkDSL) |
-| Receiver | `payer_carry.rs:317` (`verified_carry`), `348` (`verify_economic`), `226` (`engine_pinned`) | `VerifiedCarry`; `receiver_valid` |
+| Flag checks, branch | `guest.rs:235-255`; `econ_step.py:1530` | `flagsAdmitted`, `allowed`; `admitted_flags_name_one_kind` |
+| Refusals, no second path | `node.rs:757,790,815,817` (`PARENT_MISSING`, `AUTHORITY_NOT_INHERITED`, `SOURCE_MISSING`); no refusal by evidence length (`succ_seg.py` `ss_skip`) | `refusal`; `unrefused_names_its_children` |
+| Parent carry checks | `guest.rs:288-301`; node's pick `node.rs:749-758` | `ParentOk`; `parent_pick_passes_guest` |
+| Authority: stated at the first step, inherited after | `econ_final.py:365-367`; `econ_final_program.rs:316` (`inherits`) | `Transition`, `Chain`; `proved_carry_chain` |
+| Second fact (credit: payer carry; faucet: RC_n) | `guest.rs:321-347`; `econ_final.py:786` (`fx_source_fact`), `805` (`fx_reserve_fact`), `469-482`, `408-431` | `transitionFacts`, `mergeFacts`; `second_fact_forced` |
+| Step programs' position and activation | `econ_step.py:361-365`, `388-391`, `708`, `1275` | `StepPrograms.succ`, `.first` (transcribed, not proved from the zkDSL) |
+| Receiver | `payer_carry.rs:322` (`verified_carry`), `348` (`verify_economic`), `226` (`engine_pinned`) | `VerifiedCarry`; `receiver_valid` |
 
 Not in any proof, so not in `Transition`: the device's own two signatures (`ss_sig` cells hinted,
 not verified), authority evidence, token policy parsing (`SR_PAID`), encodings. Core checks them

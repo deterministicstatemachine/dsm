@@ -77,8 +77,10 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// device signature in any proof; then from 0d2d2b70... for every run no
 /// read takes (and the claim's S1 in the claim id) entering its digests as
 /// its whole chunks' chaining values, so evidence of every length the store
-/// holds is one proof.
-pub const ECON_PROGRAM_IV: &str = "7ce551108bb7865548ad5c80e4895c76424e0e00b55e55c6a0b63d5ed004961b";
+/// holds is one proof; then from 7ce55110... for the proof programs no
+/// transition runs removed (the successor and release reads one segment
+/// each, no carried policy's parse).
+pub const ECON_PROGRAM_IV: &str = "6031763766a9134f16716fd54beab1487a6d2a9b2e308e52b25e5451ac2da79d";
 /// Why a payer's carry is refused. Each is a refusal: the step is not
 /// accepted through that carry, and nothing accepts it without one.
 #[derive(Debug, Clone, PartialEq, Eq)]

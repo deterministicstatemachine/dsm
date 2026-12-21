@@ -1,4 +1,4 @@
-# Research build: a faucet claimant's reserve release read as a stream, in segments (DSM no-walk acceptance). The
+# Research build: a faucet claimant's reserve release read as a stream, whole, in the reserve step's proof (rr_read). The
 # reference is crates/vault_step/src/release_seg_program.rs (its reader is Core's decode_and_verify_release and the
 # entry checks of release_constructible but the parent's and the entry's authority evidence's, its image the state
 # this program holds); this file is its program, built from this file's constants and functions, the SPX256f
@@ -26,8 +26,7 @@
 # Four hashes run over the same bytes at four alignments: the release's address (BLAKE3 of M = tag || 0 ||
 # envelope, from M's byte 30), the body's signing digest (the body's bytes, after its tag), the entry's (the entry
 # body's) and the entry's authority evidence's address (the evidence's). Each is a lazy stream: a pointer to where
-# its bytes not yet taken begin (1 when it is not taking bytes), the bytes taken when a step needs the stream or the
-# segment ends. The two signatures, the entry's (its AK over the entry's digest) and the release's (the claimant's
+# its bytes not yet taken begin (1 when it is not taking bytes), the bytes taken when a step needs the stream. The two signatures, the entry's (its AK over the entry's digest) and the release's (the claimant's
 # key over the body's), are each verified in the step that holds their bytes: the check writes the signature's cells,
 # and every stream that holds those bytes takes them from those cells in place (the address and the body's digest
 # the entry's, the address the release's), so the bytes verified are the bytes hashed.
@@ -101,13 +100,6 @@ RS_BODY0 = RS_BODY0_PLACEHOLDER
 RS_ENT0 = RS_ENT0_PLACEHOLDER
 RS_EVD0 = RS_EVD0_PLACEHOLDER
 RS_DEV0 = RS_DEV0_PLACEHOLDER
-# A state's digest: BLAKE3 of the tag's two cells, the state's cells (its four stream pointers as zero) and the four
-# streams' cells.
-RS_DW = 2 + RS_STW + 4 * SS_SW
-RS_STATE0 = RS_STATE0_PLACEHOLDER
-RS_STATE1 = RS_STATE1_PLACEHOLDER
-RS_START0 = RS_START0_PLACEHOLDER
-RS_START1 = RS_START1_PLACEHOLDER
 # The network's reserve id (era_reserve_id), the fact's key (facts.rs, release: H(tag || 0)), and the address's
 # outer message before the payload's digest (TAG_STORAGE_OBJECT || 0 || TAG_RELEASE: 48 bytes, three cells).
 RS_RES0 = RS_RES0_PLACEHOLDER
@@ -512,50 +504,14 @@ def rr_consts():
     return kb
 
 
-def rr_digest(kb, s):
-    # The digest of the state s: its cells (the four stream pointers as zero) and the four streams' cells.
-    b = HeapBuf(RS_DW + 2)
-    b[1] = 0
-    b[GEN] = RS_STATE0
-    b[GEN ** 2] = RS_STATE1
-    for i in unroll(0, RS_STW):
-        if const(i == RQ_AD):
-            b[GEN ** (3 + i)] = 0
-        elif const(i == RQ_BD):
-            b[GEN ** (3 + i)] = 0
-        elif const(i == RQ_CD):
-            b[GEN ** (3 + i)] = 0
-        elif const(i == RQ_DD):
-            b[GEN ** (3 + i)] = 0
-        else:
-            b[GEN ** (3 + i)] = s[GEN ** i]
-    sa = s[GEN ** RQ_AD]
-    sb = s[GEN ** RQ_BD]
-    sc = s[GEN ** RQ_CD]
-    sd = s[GEN ** RQ_DD]
-    for i in unroll(0, SS_SW):
-        b[GEN ** (3 + RS_STW + i)] = sa[GEN ** i]
-        b[GEN ** (3 + RS_STW + SS_SW + i)] = sb[GEN ** i]
-        b[GEN ** (3 + RS_STW + 2 * SS_SW + i)] = sc[GEN ** i]
-        b[GEN ** (3 + RS_STW + 3 * SS_SW + i)] = sd[GEN ** i]
-    b[GEN ** (RS_DW + 1)] = 0
-    d0, d1 = ss_hash(kb, b, GEN ** (16 * RS_DW))
-    return d0, d1
-
-
-def rr_segment():
-    # One segment proof's work: the read from the state the previous segment's digest names (or the envelope's
-    # start) over M's bytes from that state's position, and the digest of the state it ends at or, the last, the
-    # release's fact (facts::release). The envelope's bytes are one hinted copy of M's cells (src): every check and
-    # every stream reads those cells and no other copy. The cells' place in the buffer (c0) and their count are the
-    # prover's: they give no byte a second value.
-    fi = hint_witness("rr_first")
-    la = hint_witness("rr_last")
+def rr_read():
+    # The reserve step's read of its release, whole (ec_reserve): from the envelope's start over M's bytes to the
+    # release's end, and the release's fact (facts::release). The envelope's bytes are one hinted copy of M's cells
+    # (src): every check and every stream reads those cells and no other copy. The cells' place in the buffer (c0)
+    # and their count are the prover's: they give no byte a second value.
     c0 = hint_witness("rr_c0")
     nch = hint_witness("rr_nch")
     n = hint_witness("rr_steps")
-    assert fi * fi == fi
-    assert la * la == la
     assert log(nch) < 8192
     assert log(n) < 8192
     q2 = nch * nch
@@ -569,16 +525,8 @@ def rr_segment():
     n32 = n16 * n16
     n64 = n32 * n32
     sts = HeapBuf(n64 * GEN ** 64)
-    raw = HeapBuf(RS_STW)
-    sa = HeapBuf(SS_SW)
-    sb = HeapBuf(SS_SW)
-    sc = HeapBuf(SS_SW)
-    sd = HeapBuf(SS_SW)
-    fs = HeapBuf(RS_STW)
     om = HeapBuf(7)
     fb = HeapBuf(30)
-    io = StackBuf(2)
-    oo = StackBuf(2)
     kb = rr_consts()
     for cg in mul_range(1, nch):
         g2 = cg * cg
@@ -587,126 +535,64 @@ def rr_segment():
         g16 = g8 * g8
         hint_witness(buf[g16 : g16 + 16], "rr_src")
     src = buf / c0
-    if fi == 1:
-        for i in unroll(0, RS_STW):
-            if const(i == RQ_P):
-                sts[GEN ** i] = GEN ** RS_M_OFF
-            elif const(i == RQ_AT):
-                sts[GEN ** i] = GEN ** RT_HEAD
-            elif const(i == RQ_RUN):
-                sts[GEN ** i] = 1
-            elif const(i == RQ_AF):
-                sts[GEN ** i] = GEN ** RS_M_OFF
-            elif const(i == RQ_AD):
-                sts[GEN ** i] = kb * GEN ** RK_ADDR0
-            elif const(i == RQ_BF):
-                sts[GEN ** i] = 1
-            elif const(i == RQ_BD):
-                sts[GEN ** i] = kb * GEN ** RK_BODY0
-            elif const(i == RQ_CF):
-                sts[GEN ** i] = 1
-            elif const(i == RQ_CD):
-                sts[GEN ** i] = kb * GEN ** RK_ENT0
-            elif const(i == RQ_DF):
-                sts[GEN ** i] = 1
-            elif const(i == RQ_DD):
-                sts[GEN ** i] = kb * GEN ** RK_EVD0
-            else:
-                sts[GEN ** i] = 0
-        io[0] = RS_START0
-        io[1] = RS_START1
-    else:
-        hint_witness(raw[0:RS_STW], "rr_s0")
-        hint_witness(sa[0:SS_SW], "rr_sa")
-        hint_witness(sb[0:SS_SW], "rr_sb")
-        hint_witness(sc[0:SS_SW], "rr_sc")
-        hint_witness(sd[0:SS_SW], "rr_sd")
-        for i in unroll(0, RS_STW):
-            if const(i == RQ_AD):
-                sts[GEN ** i] = sa
-            elif const(i == RQ_BD):
-                sts[GEN ** i] = sb
-            elif const(i == RQ_CD):
-                sts[GEN ** i] = sc
-            elif const(i == RQ_DD):
-                sts[GEN ** i] = sd
-            else:
-                sts[GEN ** i] = raw[GEN ** i]
-        d0, d1 = rr_digest(kb, sts)
-        io[0] = d0
-        io[1] = d1
-    p0 = sts[1]
-    done = rr_steps(src, kb, sts, n)
+    for i in unroll(0, RS_STW):
+        if const(i == RQ_P):
+            sts[GEN ** i] = GEN ** RS_M_OFF
+        elif const(i == RQ_AT):
+            sts[GEN ** i] = GEN ** RT_HEAD
+        elif const(i == RQ_RUN):
+            sts[GEN ** i] = 1
+        elif const(i == RQ_AF):
+            sts[GEN ** i] = GEN ** RS_M_OFF
+        elif const(i == RQ_AD):
+            sts[GEN ** i] = kb * GEN ** RK_ADDR0
+        elif const(i == RQ_BF):
+            sts[GEN ** i] = 1
+        elif const(i == RQ_BD):
+            sts[GEN ** i] = kb * GEN ** RK_BODY0
+        elif const(i == RQ_CF):
+            sts[GEN ** i] = 1
+        elif const(i == RQ_CD):
+            sts[GEN ** i] = kb * GEN ** RK_ENT0
+        elif const(i == RQ_DF):
+            sts[GEN ** i] = 1
+        elif const(i == RQ_DD):
+            sts[GEN ** i] = kb * GEN ** RK_EVD0
+        else:
+            sts[GEN ** i] = 0
+    rr_steps(src, kb, sts, n)
     f = sts * n64
-    x1 = f[1]
-    assert x1 != p0
-    if la == 1:
-        # The release's end: its address, immutable_addr over the namespace and the envelope's digest, and the fact.
-        assert f[GEN ** RQ_AT] == GEN ** RT_DONE
-        a = ss_final(f[GEN ** RQ_AD])
-        om[1] = 0
-        om[GEN] = RS_OUT[0]
-        om[GEN ** 2] = RS_OUT[1]
-        om[GEN ** 3] = RS_OUT[2]
-        om[GEN ** 4] = a[0]
-        om[GEN ** 5] = a[1]
-        om[GEN ** 6] = 0
-        r0, r1 = ss_hash(kb, om, GEN ** 80)
-        fb[1] = 0
-        fb[GEN] = RS_KREL0
-        fb[GEN ** 2] = RS_KREL1
-        fb[GEN ** 3] = r0
-        fb[GEN ** 4] = r1
-        # F_rel's cells after its address (facts.rs, release): the parent root, the generation and the position, the
-        # recipient, its operation digest, the set, the key, the entry's evidence's address and authority position,
-        # the body's and the entry's signing digests.
-        for i in unroll(0, 8):
-            fb[GEN ** (5 + i)] = f[GEN ** (RQ_PAR + i)]
-        for i in unroll(0, 8):
-            fb[GEN ** (13 + i)] = f[GEN ** (RQ_OPD + i)]
-        fb[GEN ** 21] = f[GEN ** RQ_EADDR]
-        fb[GEN ** 22] = f[GEN ** (RQ_EADDR + 1)]
-        fb[GEN ** 23] = f[GEN ** RQ_APOS]
-        fb[GEN ** 24] = f[GEN ** (RQ_APOS + 1)]
-        fb[GEN ** 25] = f[GEN ** RQ_RSD]
-        fb[GEN ** 26] = f[GEN ** (RQ_RSD + 1)]
-        fb[GEN ** 27] = f[GEN ** RQ_ESD]
-        fb[GEN ** 28] = f[GEN ** (RQ_ESD + 1)]
-        fb[GEN ** 29] = 0
-        e0, e1 = ss_hash(kb, fb, GEN ** (16 * 28))
-        oo[0] = e0
-        oo[1] = e1
-    else:
-        # Every stream taking bytes takes them to the segment's end, and from there in the next.
-        for k in unroll(0, 4):
-            fr = f[GEN ** (RQ_AF + 2 * k)]
-            st = f[GEN ** (RQ_AD + 2 * k)]
-            if fr == 1:
-                fs[GEN ** (RQ_AF + 2 * k)] = 1
-                fs[GEN ** (RQ_AD + 2 * k)] = st
-            else:
-                nf = ss_flush(st, src, fr, x1)
-                fs[GEN ** (RQ_AF + 2 * k)] = x1
-                fs[GEN ** (RQ_AD + 2 * k)] = nf
-        for i in unroll(0, RS_STW):
-            if const(((i + 256 - RQ_AF) // 256) * (1 - (i + 256 - RQ_PAR) // 256) == 0):
-                fs[GEN ** i] = f[GEN ** i]
-        o0, o1 = rr_digest(kb, fs)
-        oo[0] = o0
-        oo[1] = o1
-    return fi, la, io[0], io[1], oo[0], oo[1]
-
-
-def rr_statement(o):
-    # A segment's statement cells at o (eight): 11, the mark of a release segment; 0; the digest it starts from; the
-    # digest it ends at or, the last, the fact; first; last.
-    fi, la, i0, i1, o0, o1 = rr_segment()
-    o[1] = 11
-    o[GEN] = 0
-    o[GEN ** 2] = i0
-    o[GEN ** 3] = i1
-    o[GEN ** 4] = o0
-    o[GEN ** 5] = o1
-    o[GEN ** 6] = fi
-    o[GEN ** 7] = la
-    return
+    # The release's end: its address, immutable_addr over the namespace and the envelope's digest, and the fact.
+    assert f[GEN ** RQ_AT] == GEN ** RT_DONE
+    a = ss_final(f[GEN ** RQ_AD])
+    om[1] = 0
+    om[GEN] = RS_OUT[0]
+    om[GEN ** 2] = RS_OUT[1]
+    om[GEN ** 3] = RS_OUT[2]
+    om[GEN ** 4] = a[0]
+    om[GEN ** 5] = a[1]
+    om[GEN ** 6] = 0
+    r0, r1 = ss_hash(kb, om, GEN ** 80)
+    fb[1] = 0
+    fb[GEN] = RS_KREL0
+    fb[GEN ** 2] = RS_KREL1
+    fb[GEN ** 3] = r0
+    fb[GEN ** 4] = r1
+    # F_rel's cells after its address (facts.rs, release): the parent root, the generation and the position, the
+    # recipient, its operation digest, the set, the key, the entry's evidence's address and authority position, the
+    # body's and the entry's signing digests.
+    for i in unroll(0, 8):
+        fb[GEN ** (5 + i)] = f[GEN ** (RQ_PAR + i)]
+    for i in unroll(0, 8):
+        fb[GEN ** (13 + i)] = f[GEN ** (RQ_OPD + i)]
+    fb[GEN ** 21] = f[GEN ** RQ_EADDR]
+    fb[GEN ** 22] = f[GEN ** (RQ_EADDR + 1)]
+    fb[GEN ** 23] = f[GEN ** RQ_APOS]
+    fb[GEN ** 24] = f[GEN ** (RQ_APOS + 1)]
+    fb[GEN ** 25] = f[GEN ** RQ_RSD]
+    fb[GEN ** 26] = f[GEN ** (RQ_RSD + 1)]
+    fb[GEN ** 27] = f[GEN ** RQ_ESD]
+    fb[GEN ** 28] = f[GEN ** (RQ_ESD + 1)]
+    fb[GEN ** 29] = 0
+    e0, e1 = ss_hash(kb, fb, GEN ** (16 * 28))
+    return e0, e1

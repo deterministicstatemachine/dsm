@@ -1,5 +1,5 @@
-//! The release segment program (`guests/rel_seg.py`, research build): a faucet claimant's reserve release of any
-//! layout Core accepts, read in segments, each signature verified in the proof that holds its bytes.
+//! The release read (`guests/rel_seg.py`, research build): a faucet claimant's reserve release of any layout Core
+//! accepts, read whole in the reserve step's proof, each signature verified where its bytes are.
 //!
 //! Core reads a release with `decode_and_verify_release` (prost, re-encode equality, the release's signature) and,
 //! in `release_constructible`, decodes the claimant's directory entry (`DirectoryEntry::decode`, the same strictness)
@@ -8,8 +8,11 @@
 //! authority leaf, decides it), and the entry at most `MAX_DIRECTORY_ENTRY_BYTES`. Three parts:
 //! - the reference: [`resolve`], what Core checks of a release that is not about its parent and not the entry's
 //!   evidence, giving the fact (`facts::release`);
-//! - the program's side: the state between two steps ([`Image`]) and its digest, the steps ([`Image::step`]);
-//! - a plan of segments ([`Plan`], [`planned_cuts`]), a segment's hints ([`Plan::hints`]) and its statement.
+//! - the program's side: the state between two steps ([`Image`]), the steps ([`Image::step`]);
+//! - the read ([`Plan`]) and its hints ([`Plan::hints`]).
+//!
+//! Until 2026-12-21 the read could also be cut into segments handed on by a state's digest (a planner, its budgets,
+//! a segment's statement); no proof took them, and they are gone.
 //!
 //! [`Image::step`] is the program's step, not the reference's: it moves as the program's arms move and checks
 //! nothing, so it also lays out releases the program refuses (the refusal is the program's own).
@@ -33,10 +36,6 @@ pub const SOURCE: &str = include_str!("../../../guests/rel_seg.py");
 pub const M_OFF: u64 = TAG_RELEASE.len() as u64 + 1;
 /// `native_reserve::MAX_DIRECTORY_ENTRY_BYTES`: the longest claimant directory entry Core takes.
 pub const MAX_ENTRY_BYTES: u64 = 262_144;
-/// The state's cells (`guests/rel_seg.py`, RS_STW).
-pub const STATE_CELLS: usize = 39;
-/// The tag of a state's digest.
-pub const TAG_STATE: &[u8] = b"DSM/economic-proof/release-stream/state/v1";
 
 const CONSTANTS: &str =
     "# ======================================================================== release segments: constants";
@@ -123,15 +122,14 @@ pub const AT_ESIG: u8 = 4;
 pub const AT_RSIG: u8 = 5;
 pub const AT_DONE: u8 = 6;
 
-/// The four streams, in the state's order: the address, the body's digest, the entry's digest, the evidence's
+/// The four streams, in the state's order: the address (0), the body's digest, the entry's digest, the evidence's
 /// address.
-const A: usize = 0;
 const B: usize = 1;
 const C: usize = 2;
 const D: usize = 3;
 
-/// The state between two steps (`guests/rel_seg.py`, RQ_*), as the program holds it at a segment's end: every stream
-/// taking bytes has taken them to the position. Offsets are the envelope's; 0 for an end not yet read.
+/// The state between two steps (`guests/rel_seg.py`, RQ_*): every stream taking bytes has taken them to the
+/// position. Offsets are the envelope's; 0 for an end not yet read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Image {
     pub p: u64,
@@ -202,13 +200,6 @@ fn varint(e: &[u8], at: u64) -> (u64, u64) {
     (v, 10)
 }
 
-fn cell_bytes(c: &F128) -> [u8; 16] {
-    let mut b = [0u8; 16];
-    b[..8].copy_from_slice(&c.c0.to_le_bytes());
-    b[8..].copy_from_slice(&c.c1.to_le_bytes());
-    b
-}
-
 impl Image {
     /// The state before the envelope's first byte: the address's stream after its tag, the other three before their
     /// bytes begin, after their tags.
@@ -243,58 +234,6 @@ impl Image {
         }
     }
 
-    /// The state's cells (`guests/rel_seg.py`, RQ_*), its stream pointers as zero.
-    pub fn cells(&self) -> Vec<F128> {
-        let z = F128::new(0, 0);
-        let m = |x: u64| gp(M_OFF + x);
-        let end = |x: u64| if x == 0 { z } else { m(x) };
-        let from = |k: usize| if self.taking[k] { m(self.p) } else { F128::new(1, 0) };
-        let value = |v: u64| F128::new(v, 0);
-        let mut out = vec![m(self.p), gp(u64::from(self.at)), gp(self.run)];
-        for k in 0..4 {
-            out.push(from(k));
-            out.push(z);
-        }
-        out.extend(cells(&self.parent_root));
-        out.push(value(self.generation));
-        out.push(value(self.position));
-        out.extend(cells(&self.genesis));
-        out.extend(cells(&self.device));
-        out.push(end(self.body_end));
-        out.extend(cells(&self.operation_digest));
-        out.extend(cells(&self.set));
-        out.extend(byte_cells(&self.key));
-        out.extend(cells(&self.authority_position));
-        out.push(end(self.claimant_end));
-        out.push(end(self.entry_end));
-        out.push(end(self.entry_body_end));
-        out.extend(cells(&self.evidence_addr));
-        out.extend(cells(&self.entry_sign_digest));
-        out.extend(cells(&self.sign_digest));
-        debug_assert_eq!(out.len(), STATE_CELLS);
-        out
-    }
-
-    /// The four streams' cells, in the state's order.
-    pub fn stream_cells(&self) -> [Vec<F128>; 4] {
-        [
-            stream_cells(&self.streams[A]),
-            stream_cells(&self.streams[B]),
-            stream_cells(&self.streams[C]),
-            stream_cells(&self.streams[D]),
-        ]
-    }
-
-    /// The state's digest, as `rr_digest` hashes it.
-    pub fn digest(&self) -> D32 {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(&h(TAG_STATE, &[]));
-        for c in self.cells().iter().chain(self.stream_cells().iter().flatten()) {
-            hasher.update(&cell_bytes(c));
-        }
-        *hasher.finalize().as_bytes()
-    }
-
     /// The bytes [from, to) taken by every stream taking bytes.
     fn take(&mut self, e: &[u8], from: u64, to: u64) {
         if to > from {
@@ -307,10 +246,9 @@ impl Image {
         }
     }
 
-    /// The program's next step of the envelope `e`: the arm the bytes name, and the state after it; a run stops at
-    /// `until` (a cut). With `hints`, the step's hints as the program pops them. `None` at the release's end. It
-    /// checks nothing.
-    pub fn step(&mut self, e: &[u8], until: Option<u64>, hints: Option<&mut Streams>) -> Option<Step> {
+    /// The program's next step of the envelope `e`: the arm the bytes name, and the state after it. With `hints`,
+    /// the step's hints as the program pops them. `None` at the release's end. It checks nothing.
+    pub fn step(&mut self, e: &[u8], hints: Option<&mut Streams>) -> Option<Step> {
         let from = self.p;
         let want = hints.is_some();
         let mut out: Vec<(String, Vec<F128>)> = Vec::new();
@@ -387,9 +325,6 @@ impl Image {
             }
             AT_RUN => {
                 take = self.run;
-                if let Some(u) = until {
-                    take = take.min(u.saturating_sub(from).max(1));
-                }
                 push("rr_take", one(gp(take)));
                 self.take(e, from, from + take);
                 self.p = from + take;
@@ -495,11 +430,6 @@ pub fn parts() -> (String, String) {
     (format!("{CONSTANTS}{consts}"), format!("{FUNCTIONS}{defs}"))
 }
 
-/// The digest the first segment states it starts from: the start state's.
-pub fn start_digest() -> D32 {
-    Image::start().digest()
-}
-
 /// The program's own placeholders.
 pub fn placeholders() -> BTreeMap<String, String> {
     let pair = |name: &str, v: &D32| {
@@ -516,8 +446,6 @@ pub fn placeholders() -> BTreeMap<String, String> {
     ] {
         out.insert(format!("{name}_PLACEHOLDER"), cell_list(&stream_cells(&Hash::tagged(tag))));
     }
-    out.extend(pair("RS_STATE", &h(TAG_STATE, &[])));
-    out.extend(pair("RS_START", &start_digest()));
     out.extend(pair("RS_RES", &crate::econ::era_reserve_id(crate::facts::NETWORK)));
     out.extend(pair("RS_KREL", &h(crate::facts::TAG_RELEASE_FACT, &[])));
     let outer = [TAG_STORAGE_OBJECT, &[0], TAG_RELEASE].concat();
@@ -545,78 +473,36 @@ pub fn program_with(main: &str) -> Program {
     Program::from(zkdsl_compiler::compile(&ast))
 }
 
-// ── plans ───────────────────────────────────────────────────────────────────────────────────────────────────────
+// ── the read ────────────────────────────────────────────────────────────────────────────────────────────────────
 
-/// One segment of a plan: the state it starts from, its steps, the state after them.
+/// The release's read, whole (`rr_read`): the start, its steps, the state after them.
 #[derive(Clone, Debug)]
-pub struct Segment {
+pub struct Plan {
     pub from: Image,
     pub steps: Vec<Step>,
     pub to: Image,
 }
 
-/// The release's read in segments.
-#[derive(Clone, Debug)]
-pub struct Plan {
-    pub segments: Vec<Segment>,
-}
-
 impl Plan {
-    /// The read of `e` cut at the envelope offsets `cuts` (ascending): a cut inside the evidence's run falls there,
-    /// any other at the end of the step it falls in.
-    pub fn new(e: &[u8], cuts: &[u64]) -> Plan {
-        let mut s = Image::start();
-        let mut segments = Vec::new();
-        for &cut in cuts {
-            if s.at == AT_DONE || cut <= s.p {
-                continue;
-            }
-            let from = s.clone();
-            let mut steps = Vec::new();
-            while s.p < cut {
-                match s.step(e, Some(cut), None) {
-                    Some(step) => steps.push(step),
-                    None => break,
-                }
-            }
-            segments.push(Segment { from, steps, to: s.clone() });
+    /// The read of `e`.
+    pub fn new(e: &[u8]) -> Plan {
+        let from = Image::start();
+        let mut to = from.clone();
+        let mut steps = Vec::new();
+        while let Some(step) = to.step(e, None) {
+            steps.push(step);
         }
-        if s.at != AT_DONE {
-            let from = s.clone();
-            let mut steps = Vec::new();
-            while let Some(step) = s.step(e, None, None) {
-                steps.push(step);
-            }
-            segments.push(Segment { from, steps, to: s.clone() });
-        }
-        Plan { segments }
+        Plan { from, steps, to }
     }
 
-    /// The digests segment `k` starts from and ends at: the start constant for the first, a state's digest between
-    /// two segments, and the fact for the last (`fact`, what the program states of a whole read).
-    pub fn digests(&self, k: usize, fact: &D32) -> (D32, D32) {
-        let seg = &self.segments[k];
-        let from = if k == 0 { start_digest() } else { seg.from.digest() };
-        let to = if k + 1 == self.segments.len() { *fact } else { seg.to.digest() };
-        (from, to)
-    }
-
-    /// Whether segment `k` verifies a signature.
-    pub fn signs(&self, k: usize) -> bool {
-        self.segments[k].steps.iter().any(|t| matches!(t.arm, arm::ENTRY_SIGNATURE | arm::RELEASE_SIGNATURE))
-    }
-
-    /// The hints of segment `k`, as `rr_segment` pops them.
-    pub fn hints(&self, e: &[u8], k: usize, w: &mut Streams) {
-        let seg = &self.segments[k];
-        let (first, last) = (k == 0, k + 1 == self.segments.len());
+    /// The read's hints, as `rr_read` pops them.
+    pub fn hints(&self, e: &[u8], w: &mut Streams) {
         let one = |v: F128| vec![v];
-        let bit = |x: bool| F128::new(u64::from(x), 0);
         let mut m = TAG_RELEASE.to_vec();
         m.push(0);
         m.extend_from_slice(e);
-        let c0 = (M_OFF + seg.from.p) / 16 - 1;
-        let c1 = (M_OFF + seg.to.p + 128) / 16 + 2;
+        let c0 = (M_OFF + self.from.p) / 16 - 1;
+        let c1 = (M_OFF + self.to.p + 128) / 16 + 2;
         let nch = (c1 - c0).div_ceil(16);
         let mut src = vec![F128::new(0, 0); (16 * nch) as usize];
         let lo = (16 * c0) as usize;
@@ -626,118 +512,17 @@ impl Plan {
                 src[c] = v;
             }
         }
-        w.push("rr_first", one(bit(first)));
-        w.push("rr_last", one(bit(last)));
         w.push("rr_c0", one(gp(c0)));
         w.push("rr_nch", one(gp(nch)));
-        w.push("rr_steps", one(gp(seg.steps.len() as u64)));
+        w.push("rr_steps", one(gp(self.steps.len() as u64)));
         for sixteen in src.chunks(16) {
             w.push("rr_src", sixteen.to_vec());
         }
-        if !first {
-            w.push("rr_s0", seg.from.cells());
-            let [sa, sb, sc, sd] = seg.from.stream_cells();
-            w.push("rr_sa", sa);
-            w.push("rr_sb", sb);
-            w.push("rr_sc", sc);
-            w.push("rr_sd", sd);
-        }
-        let mut s = seg.from.clone();
-        for step in &seg.steps {
+        let mut s = self.from.clone();
+        for step in &self.steps {
             w.push("rr_op", one(gp(step.arm)));
-            let until = (step.arm == arm::RUN).then_some(s.p + step.take);
-            s.step(e, until, Some(w));
+            s.step(e, Some(w));
         }
-        debug_assert_eq!(s, seg.to);
-    }
-}
-
-/// A segment's statement cells (`rr_statement`): 11, 0, the digest it starts from, the digest it ends at or, the
-/// last, the fact, first, last.
-pub fn statement(first: bool, last: bool, from: &D32, to: &D32) -> [F128; 8] {
-    let bit = |x: bool| F128::new(u64::from(x), 0);
-    let ([i0, i1], [o0, o1]) = (cells(from), cells(to));
-    [F128::new(11, 0), F128::new(0, 0), i0, i1, o0, o1, bit(first), bit(last)]
-}
-
-// ── the planner ─────────────────────────────────────────────────────────────────────────────────────────────────
-
-/// What a proof may hold, in the planner's units (bytes hashed by each stream taking them, a step's fixed work
-/// counted as the bytes it is worth): a segment that verifies a signature holds that and `sig` units; any other
-/// `plain` units.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Budget {
-    pub sig: u64,
-    pub plain: u64,
-}
-
-/// The planner's budgets, the authority segments' (as the successor segments' were): a segment verifying a signature
-/// holds `sig` more and its node verifies no child; any other's node also verifies the run before it.
-pub const BUDGET: Budget = Budget { sig: 120_000, plain: 400_000 };
-
-/// Units of a stream's bytes: about the interpreter's cycles.
-const PER_BYTE_NUM: u64 = 31;
-const PER_BYTE_DEN: u64 = 100;
-
-fn byte_units(bytes: u64) -> u64 {
-    (bytes * PER_BYTE_NUM).div_ceil(PER_BYTE_DEN)
-}
-
-fn streams_taking(s: &Image) -> u64 {
-    s.taking.iter().filter(|&&t| t).count() as u64
-}
-
-/// A step's units: its bytes, once for each stream taking them, and its fixed work. The entry's signature's second
-/// stream (the body's digest takes it as the address does) is counted against the signature segment's room.
-pub fn units(before: &Image, after: &Image, step: &Step) -> u64 {
-    let n = after.p - before.p;
-    match step.arm {
-        arm::HEAD => byte_units(2 * n) + 6_000,
-        arm::CLAIM => byte_units(3 * n) + 10_000,
-        arm::RUN => byte_units(streams_taking(before) * n) + 300,
-        arm::TAIL => byte_units(4 * n) + 6_000,
-        arm::ENTRY_SIGNATURE => byte_units(SIG_BYTES as u64),
-        _ => 0,
-    }
-}
-
-/// THE PLANNER'S RULE: segments are filled from the envelope's first byte, a step never split but the evidence's run
-/// (cut at the byte where the budget is reached); a segment holds at most one signature, and the segment that holds
-/// one holds no more than `budget.sig` other units.
-pub fn planned_cuts(e: &[u8], budget: &Budget) -> Vec<u64> {
-    let mut s = Image::start();
-    let mut cuts = Vec::new();
-    let (mut used, mut has_sig) = (0u64, false);
-    loop {
-        let before = s.clone();
-        let room = if has_sig { budget.sig } else { budget.plain };
-        let until = match before.at {
-            AT_RUN => {
-                let per = streams_taking(&before).max(1);
-                Some(before.p + (room.saturating_sub(used).saturating_sub(300) * PER_BYTE_DEN / PER_BYTE_NUM / per).max(1))
-            }
-            _ => None,
-        };
-        let Some(step) = s.step(e, until, None) else { break };
-        let u = units(&before, &s, &step);
-        let sig = matches!(step.arm, arm::ENTRY_SIGNATURE | arm::RELEASE_SIGNATURE);
-        let fits = if sig { !has_sig && used + u <= budget.sig } else { used + u <= room };
-        if !fits && used != 0 {
-            cuts.push(before.p);
-            s = before;
-            used = 0;
-            has_sig = false;
-            continue;
-        }
-        used += u;
-        has_sig |= sig;
-    }
-    cuts
-}
-
-impl Plan {
-    /// The planner's plan of `e`.
-    pub fn planned(e: &[u8]) -> Plan {
-        Plan::new(e, &planned_cuts(e, &BUDGET))
+        debug_assert_eq!(s, self.to);
     }
 }

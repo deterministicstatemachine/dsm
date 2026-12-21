@@ -197,8 +197,8 @@ fn debit(worst: &mut Worst, f: &Fields, row: &str, parent: &Proven, mut history:
     eprintln!(
         "TOKEN {row}: {} bytes of successor evidence, {} hashed, {} compressed",
         p.successor.len(),
-        vault_step::successor_seg_program::hashed(p.successor, &plan)[0],
-        vault_step::successor_seg_program::compressed(p.successor, &plan)[0]
+        vault_step::successor_seg_program::hashed(p.successor, &plan),
+        vault_step::successor_seg_program::compressed(p.successor, &plan)
     );
     let k = work(worst, &format!("{row}: the payment"), std::slice::from_ref(parent), EconomicWork::Transition(&p));
     let sk = k.0.economic.expect("the carry");

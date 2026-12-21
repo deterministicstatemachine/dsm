@@ -18,10 +18,9 @@ pub const TAG_RELEASE_FACT: &[u8] = b"DSM/economic-proof/fact/reserve-release/v2
 /// A faucet claim's reserve fact (`reserve_claim`), proven from the reserve-lineage carry RC_n.
 pub const TAG_RESERVE_CLAIM_FACT: &[u8] = b"DSM/economic-proof/fact/reserve-claim/v1";
 pub const TAG_CREDIT_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/credit-successor/v1";
-/// Research build: a creation's successor fact, and the anchored policy's fact a creation owes.
+/// Research build: a creation's successor fact.
 pub const TAG_CREATE_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/create-successor/v1";
 pub const TAG_SOFI_SUCCESSOR: &[u8] = b"DSM/economic-proof/fact/sofi-successor/v1";
-pub const TAG_POLICY_FACT: &[u8] = b"DSM/economic-proof/fact/anchored-policy/v1";
 pub const TAG_NETWORK: &[u8] = b"DSM/economic-proof/network/v1";
 /// The network the merge is built for (Core's vectors'): an authority fact names it by `network(NETWORK)`.
 pub const NETWORK: &[u8] = b"dsm-testnet";
@@ -175,16 +174,6 @@ pub fn create_successor(addr: &D32, c: &D32, od: &D32, key: &[u8; PK_BYTES], sig
 /// terms strict and at its slots' address; the device's signature in it, by `key` over `signed`, verifies.
 pub fn sofi_successor(addr: &D32, c: &D32, od: &D32, key: &[u8; PK_BYTES], signed: &D32, values: &D32) -> D32 {
     b3(&[&h(TAG_SOFI_SUCCESSOR, &[]), addr, c, od, key, signed, values])
-}
-
-/// Research build: the anchored policy at the commit `policy_commit` (bytes that hash to it under `DSM/policy`) parses
-/// (`parse_token_policy`), releases all of its supply at creation to the creator (`creator_genesis`,
-/// `creator_device`), admits that device to issuance (its allowlist is empty or names it), and commits a genesis
-/// supply of `supply`, which fits a `u64`: what `verify_genesis_release` reads of it.
-pub fn anchored_policy(policy_commit: &D32, creator_genesis: &D32, creator_device: &D32, supply: u64) -> D32 {
-    let mut a = [0u8; 32];
-    a[..8].copy_from_slice(&supply.to_be_bytes());
-    b3(&[&h(TAG_POLICY_FACT, &[]), policy_commit, creator_genesis, creator_device, &a])
 }
 
 /// A value a fact names in one cell, then a zero cell: its 8 bytes little-endian, then 24 zero bytes (the cell is the

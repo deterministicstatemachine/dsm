@@ -3,8 +3,7 @@
 #
 # An entry is eleven cells: the network, genesis and device (two cells each), the position cell, the claim and the
 # root after (two cells each). Its leaf is BLAKE3(tag || 0 || the entry's cells), three compressions of one chunk.
-# A node is one compression of (left || right) flagged PARENT; the MMR's root is one of (bag || count || 0) flagged
-# PARENT | ROOT.
+# A node is one compression of (left || right) flagged PARENT.
 #
 # The position's binary digits are hinted and pinned Boolean, and rebuild the position cell (sixteen hex digits, the
 # k-th times g^(4k)), so the digits are the position's own.
@@ -20,8 +19,6 @@ B3_IV0 = B3_IV0_PLACEHOLDER
 B3_IV1 = B3_IV1_PLACEHOLDER
 # The tag and its zero byte: one cell.
 HX_TAG = HX_TAG_PLACEHOLDER
-# Which accumulator: 0 the MMR, 1 the fixed tree.
-HX_KIND = HX_KIND_PLACEHOLDER
 HX_DEPTH = 32
 # The fixed tree's height from position 2^32 on: every u64.
 HX_TOP = 64
@@ -201,117 +198,6 @@ def hx_fixed32(e, h0, h1):
     return n[2 * HX_DEPTH], n[2 * HX_DEPTH + 1]
 
 
-# ======================================================================== history: benchmark
-
-
-def hx_mmr(e, h0, h1):
-    # Position q appended to the MMR over positions 1 .. q - 1 whose root is (h0, h1). With c the digits of q and t
-    # its lowest set digit: below t, q - 1 has a peak at every height, each merged into the carry (the new leaf);
-    # at t the carry is a new peak; above t the peaks are q's set digits, the same before and after. Both bags are
-    # made low to high, each higher peak the left child; the hinted peaks are the ones before, lowest first.
-    c = hx_bits(e[GEN ** 6])
-    bl = StackBuf(33)
-    cy = StackBuf(66)
-    ob = StackBuf(66)
-    ost = StackBuf(33)
-    nb = StackBuf(66)
-    nst = StackBuf(33)
-    d = StackBuf(32)
-    bl[0] = 1
-    t0, t1 = hx_leaf(e)
-    cy[0] = t0
-    cy[1] = t1
-    ob[0] = 0
-    ob[1] = 0
-    ost[0] = 0
-    nb[0] = 0
-    nb[1] = 0
-    nst[0] = 0
-    for l in unroll(0, 32):
-        if bl[l] == 1:
-            if c[GEN ** l] == 1:
-                # t: no peak before; the carry is the new peak, the lowest of the new bag.
-                d[l] = 0
-                bl[l + 1] = 0
-                ob[2 * l + 2] = ob[2 * l]
-                ob[2 * l + 3] = ob[2 * l + 1]
-                ost[l + 1] = ost[l]
-                cy[2 * l + 2] = cy[2 * l]
-                cy[2 * l + 3] = cy[2 * l + 1]
-                nb[2 * l + 2] = cy[2 * l]
-                nb[2 * l + 3] = cy[2 * l + 1]
-                nst[l + 1] = 1
-            else:
-                # Below t: the peak before is bagged into the old bag and merged into the carry.
-                pk = StackBuf(2)
-                hint_witness(pk, "hx_peak")
-                d[l] = 1
-                bl[l + 1] = 1
-                if ost[l] == 1:
-                    t0, t1 = hx_node(pk[0], pk[1], ob[2 * l], ob[2 * l + 1])
-                    ob[2 * l + 2] = t0
-                    ob[2 * l + 3] = t1
-                else:
-                    ob[2 * l + 2] = pk[0]
-                    ob[2 * l + 3] = pk[1]
-                ost[l + 1] = 1
-                t0, t1 = hx_node(pk[0], pk[1], cy[2 * l], cy[2 * l + 1])
-                cy[2 * l + 2] = t0
-                cy[2 * l + 3] = t1
-                nb[2 * l + 2] = nb[2 * l]
-                nb[2 * l + 3] = nb[2 * l + 1]
-                nst[l + 1] = nst[l]
-        else:
-            bl[l + 1] = 0
-            cy[2 * l + 2] = cy[2 * l]
-            cy[2 * l + 3] = cy[2 * l + 1]
-            if c[GEN ** l] == 1:
-                # Above t, a peak in both: bagged into each.
-                pk = StackBuf(2)
-                hint_witness(pk, "hx_peak")
-                d[l] = 1
-                if ost[l] == 1:
-                    t0, t1 = hx_node(pk[0], pk[1], ob[2 * l], ob[2 * l + 1])
-                    ob[2 * l + 2] = t0
-                    ob[2 * l + 3] = t1
-                else:
-                    ob[2 * l + 2] = pk[0]
-                    ob[2 * l + 3] = pk[1]
-                ost[l + 1] = 1
-                t0, t1 = hx_node(pk[0], pk[1], nb[2 * l], nb[2 * l + 1])
-                nb[2 * l + 2] = t0
-                nb[2 * l + 3] = t1
-                nst[l + 1] = 1
-            else:
-                d[l] = 0
-                ob[2 * l + 2] = ob[2 * l]
-                ob[2 * l + 3] = ob[2 * l + 1]
-                ost[l + 1] = ost[l]
-                nb[2 * l + 2] = nb[2 * l]
-                nb[2 * l + 3] = nb[2 * l + 1]
-                nst[l + 1] = nst[l]
-    # q >= 1: t was found.
-    assert bl[32] == 0
-    # The count before, q - 1, from its digits; the bag before is zero bytes when it is empty.
-    n = 0
-    for k in unroll(0, 8):
-        n = n + (d[4 * k] + d[4 * k + 1] * 2 + d[4 * k + 2] * 4 + d[4 * k + 3] * 8) * GEN ** (4 * k)
-    r0, r1 = hx_compress(ob[64], ob[65], n, 0, HX_MD_TOP)
-    assert r0 == h0
-    assert r1 == h1
-    a, b = hx_compress(nb[64], nb[65], e[GEN ** 6], 0, HX_MD_TOP)
-    return a, b
-
-
-def hx_append(e, h0, h1):
-    # The history root after appending e to the history whose root is (h0, h1).
-    if const(HX_KIND == 0):
-        a, b = hx_mmr(e, h0, h1)
-    else:
-        a, b = hx_fixed(e, h0, h1)
-    return a, b
-
-
 # ======================================================================== history: main
 
 
@@ -321,7 +207,7 @@ def main():
     hint_witness(e[0:11], "hx_entry")
     h = StackBuf(2)
     hint_witness(h, "hx_old")
-    a, b = hx_append(e, h[0], h[1])
+    a, b = hx_fixed(e, h[0], h[1])
     p0, p1 = hx_compress(h[0], h[1], a, b, HX_MD_TOP)
     pub = GEN ** 0
     pub[1] = p0

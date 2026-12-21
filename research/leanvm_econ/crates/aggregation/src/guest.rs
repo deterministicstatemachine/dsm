@@ -221,8 +221,7 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
 ///   10 the step's claim before, the authority fact stated at the first step and inherited from the parent at every
 ///   other, the step's statement opened, the carry with its history leaf written. The step's statement digest (BLAKE3
 ///   of its 38 cells) is what the carry names as its proof, there being no step proof;
-/// - the successor evidence read in one segment as Core reads it (`ss_segment_of`, ns 1, the first segment and the
-///   last), its fact the merge's first;
+/// - the successor evidence read in one segment as Core reads it (`ss_read`), its fact the merge's first;
 /// - a credit's source (`fx_source_fact`, the payer's carry at its debit, owing nothing) or a faucet claim's reserve
 ///   fact (`fx_reserve_fact`, RC_n owing nothing), from a second child: the merge's second fact.
 ///
@@ -315,9 +314,7 @@ def ec_transition(cv, ncg, cpi, own, stride: Const, off: Const):
     sd = ef_chunk(ps, 0, GEN ** 10, 32, 10)
     o0, o1 = ef_carry_of(ps, sd[0], sd[1], own, act)
     # The successor evidence, read in one segment: the merge's first fact.
-    zf, zl, zi0, zi1, zo0, zo1 = ss_segment_of(1)
-    assert zf == 1
-    assert zl == 1
+    zo0, zo1 = ss_read()
     l0, l1 = fx_append(FX_L0_0, FX_L0_1, zo0, zo1)
     # A credit's source (1: the payer's carry) or a faucet claim's reserve fact (2: RC_n), from a second child: the
     # merge's second fact. Whichever the prover names, the list is the merge's or the proof fails.

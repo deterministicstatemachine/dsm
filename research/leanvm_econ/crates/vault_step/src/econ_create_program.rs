@@ -6,7 +6,7 @@
 //! `H("DSM/economic-create-statement/v1", genesis ‖ device ‖ u64_be(position) ‖ root_prev ‖ root ‖ manifest_addr ‖
 //! operation_digest ‖ policy_commit ‖ C_dsm+ ‖ substrate_sign_digest ‖ successor_addr ‖ authority_position ‖
 //! authority_addr ‖ witness_addr ‖ u64_be(supply))`: the token created and its supply, which the creation's successor
-//! fact and its anchored policy's fact name.
+//! fact names. The anchored policy is Core's to check (`verify_genesis_release`).
 use crate::econ::{CreateRole, CreateStep, TAG_TOKEN_CREATION_KEY};
 use crate::program::{Witness, byte_list, cells, digits_u128};
 use crate::reference::{D32, h};

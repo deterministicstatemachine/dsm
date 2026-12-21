@@ -593,25 +593,6 @@ def sx_verify(s0, s1, p0, p1, m0, m1, so):
     return
 
 
-def sx_verify_x(s0, s1, p0, p1, xc, so, nblk: Const, last_len: Const):
-    # FIPS 205 Algorithm 20 over the whole message M, the cells of X = R || PK.seed || PK.root || M from xc: the
-    # caller has placed M's cells from cell 6, zero past its bytes; R, hinted, and the key are placed here. The hinted
-    # signature is the key's signature of M, or the run does not complete.
-    r = StackBuf(2)
-    hint_witness(r, "sx_r")
-    xc[1] = r[0]
-    xc[GEN] = r[1]
-    so[GEN] = r[0]
-    so[GEN ** 2] = r[1]
-    xc[GEN ** 2] = s0
-    xc[GEN ** 3] = s1
-    xc[GEN ** 4] = p0
-    xc[GEN ** 5] = p1
-    d0, d1, d2, w12 = sx_hmsg_x(xc, nblk, last_len)
-    sx_verify_digest(p0, p1, s0, s1, d0, d1, d2, w12, so)
-    return
-
-
 def sx_verify_digest(p0, p1, s0, s1, d0, d1, d2, w12, so):
     # The rest of Algorithm 20 from H_msg's digest: FORS and the hypertree end at PK.root.
     db0 = sx_bits128(d0)

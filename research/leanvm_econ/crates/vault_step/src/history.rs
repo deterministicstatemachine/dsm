@@ -3,21 +3,19 @@
 //! that kept a payer's head at position q checks it is an ancestor of a newer head q' from one witness against the
 //! newer head's history root, without walking the history between them.
 //!
-//! Two accumulators, benchmarked before one is chosen (`guests/history.py` proves an append under each):
-//! - [`Mmr`], a Merkle mountain range: the peaks of the perfect trees over the leaves so far, bagged right to left,
-//!   then bound to the leaf count. An append costs about log₂ q compressions, a witness about 2 log₂ q digests.
-//! - [`Fixed`], a tree indexed by position, of [`height`] levels: [`DEPTH`] (32) while every position it holds is
-//!   below 2^32, [`TOP`] (64, every u64: Core's economic position is a u64) from position 2^32 on. An append is
-//!   2·height compressions (and 32 more at position 2^32, which widens the tree), a witness height digests. No
-//!   position Core can name is past it; a history below 2^32 has the root it had when the tree had 32 levels only.
+//! The accumulator ([`Fixed`], `guests/history.py`'s `hx_fixed`) is a tree indexed by position, of [`height`]
+//! levels: [`DEPTH`] (32) while every position it holds is below 2^32, [`TOP`] (64, every u64: Core's economic
+//! position is a u64) from position 2^32 on. An append is 2·height compressions (and 32 more at position 2^32, which
+//! widens the tree), a witness height digests. No position Core can name is past it; a history below 2^32 has the
+//! root it had when the tree had 32 levels only. (A Merkle mountain range was benchmarked against it on 2026-12-11
+//! and not chosen; it was removed on 2026-12-21.)
 //!
 //! The hash is BLAKE3 throughout, one compression a Merkle node:
 //! - a **leaf** is BLAKE3(tag ‖ 0 ‖ N ‖ G ‖ DevID ‖ position ‖ claim ‖ root), 192 bytes, one chunk, flagged ROOT;
-//! - a **node** is the compression of (left ‖ right) flagged PARENT, as BLAKE3 hashes its own parents;
-//! - the MMR's **root** is the compression of (bag ‖ count ‖ 0) flagged PARENT | ROOT.
+//! - a **node** is the compression of (left ‖ right) flagged PARENT, as BLAKE3 hashes its own parents.
 //!
-//! The leaf, the node and the root take three different flag sets, so none of them can be read as another. The
-//! position and the count are the node's position cell ([`crate::econ_final_program::position_cell`]), 16 bytes,
+//! The leaf and the node take different flag sets, so neither can be read as the other. The position is the node's
+//! position cell ([`crate::econ_final_program::position_cell`]), 16 bytes,
 //! which is how the statement already holds a position; it is injective on u64.
 use crate::econ_final_program::position_cell;
 use crate::program::{Witness, cell, cells, literal};
@@ -103,14 +101,6 @@ pub fn node(l: &D32, r: &D32) -> D32 {
     bytes(&compress(&IV, &words(&[l.as_slice(), r.as_slice()].concat()), 0, 64, PARENT))
 }
 
-/// The MMR's root: the bagged peaks bound to the leaf count.
-pub fn top(bag: &D32, count: u64) -> D32 {
-    let mut b = [0u8; 64];
-    b[..32].copy_from_slice(bag);
-    b[32..48].copy_from_slice(&position_bytes(count));
-    bytes(&compress(&IV, &words(&b), 0, 64, PARENT | ROOT))
-}
-
 /// The empty subtree of each height: zero bytes at height 0, then a node over two of the height below.
 pub fn empty(height: usize) -> D32 {
     (0..height).fold([0u8; 32], |z, _| node(&z, &z))
@@ -146,131 +136,6 @@ impl Levels {
     fn at(&self, l: usize, i: u64) -> Option<&D32> {
         self.0.get(l).and_then(|v| v.get(i as usize))
     }
-}
-
-// ------------------------------------------------------------------------------------------------- the MMR
-
-/// A Merkle mountain range over a register's positions 1, 2, …: position q is leaf q − 1.
-#[derive(Clone, Debug, Default)]
-pub struct Mmr(Levels);
-
-/// What a step's merge is given to append position q: the peaks over positions 1 … q − 1, one for each set bit of
-/// q − 1, lowest height first.
-pub type MmrPeaks = Vec<D32>;
-
-/// An ancestry witness for position q under the root over `count` positions: the siblings from q's leaf up to its
-/// peak, lowest first, and the other peaks, lowest height first.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MmrWitness {
-    pub count: u64,
-    pub path: Vec<D32>,
-    pub peaks: Vec<D32>,
-}
-
-/// Bag peaks given lowest height first: right to left, each higher peak the left child.
-fn bag(peaks_low_first: &[D32]) -> D32 {
-    let mut it = peaks_low_first.iter();
-    match it.next() {
-        None => [0u8; 32],
-        Some(first) => it.fold(*first, |acc, p| node(p, &acc)),
-    }
-}
-
-/// The MMR root over `count` positions whose peaks, lowest height first, are `peaks`.
-pub fn mmr_root(peaks_low_first: &[D32], count: u64) -> D32 {
-    top(&bag(peaks_low_first), count)
-}
-
-impl Mmr {
-    pub fn count(&self) -> u64 {
-        self.0.count()
-    }
-
-    /// The peaks, lowest height first.
-    pub fn peaks(&self) -> MmrPeaks {
-        let n = self.count();
-        let mut out = Vec::new();
-        for l in 0..64 {
-            if n >> l & 1 == 1 {
-                let i = (n >> l) - 1;
-                out.push(*self.0.at(l, i).expect("a whole peak"));
-            }
-        }
-        out
-    }
-
-    pub fn root(&self) -> D32 {
-        top(&bag(&self.peaks()), self.count())
-    }
-
-    /// Appends position `count + 1`.
-    pub fn append(&mut self, e: &Entry) {
-        assert_eq!(e.position, self.count() + 1, "positions in order from 1");
-        self.0.push(leaf(e));
-    }
-
-    /// The ancestry witness for position q (1 ≤ q ≤ count).
-    pub fn witness(&self, q: u64) -> MmrWitness {
-        let n = self.count();
-        assert!((1..=n).contains(&q), "a position the range holds");
-        let i = q - 1;
-        // The peak holding leaf i: the highest set bit of n whose tree starts at or before i.
-        let (mut start, mut h) = (0u64, 0usize);
-        for l in (0..64).rev() {
-            if n >> l & 1 == 1 {
-                if i < start + (1 << l) {
-                    h = l;
-                    break;
-                }
-                start += 1 << l;
-            }
-        }
-        let mut path = Vec::new();
-        let mut j = i;
-        for l in 0..h {
-            path.push(*self.0.at(l, j ^ 1).expect("a sibling"));
-            j >>= 1;
-        }
-        let all = self.peaks();
-        let mine = (0..h).filter(|l| n >> l & 1 == 1).count();
-        let peaks = all.iter().enumerate().filter(|(k, _)| *k != mine).map(|(_, p)| *p).collect();
-        MmrWitness { count: n, path, peaks }
-    }
-}
-
-/// Whether `e` is position `e.position` of the history whose MMR root is `root`, by `w`. Hard-fails (false) on any
-/// mismatch: a witness of the wrong shape is no witness.
-pub fn mmr_holds(root: &D32, e: &Entry, w: &MmrWitness) -> bool {
-    let n = w.count;
-    let q = e.position;
-    if q == 0 || q > n {
-        return false;
-    }
-    let i = q - 1;
-    let (mut start, mut h) = (0u64, None);
-    for l in (0..64).rev() {
-        if n >> l & 1 == 1 {
-            if i < start + (1 << l) {
-                h = Some(l);
-                break;
-            }
-            start += 1 << l;
-        }
-    }
-    let Some(h) = h else { return false };
-    if w.path.len() != h || w.peaks.len() + 1 != n.count_ones() as usize {
-        return false;
-    }
-    let mut cur = leaf(e);
-    let mut j = i - start;
-    for s in &w.path {
-        cur = if j & 1 == 0 { node(&cur, s) } else { node(s, &cur) };
-        j >>= 1;
-    }
-    let mine = (0..h).filter(|l| n >> l & 1 == 1).count();
-    let mut peaks = w.peaks.clone();
-    peaks.insert(mine, cur);
-    top(&bag(&peaks), n) == *root
 }
 
 // ------------------------------------------------------------------------------------------------- the fixed tree
@@ -443,22 +308,7 @@ pub fn fixed_holds(root: &D32, e: &Entry, w: &FixedWitness) -> bool {
 
 // ------------------------------------------------------------------------------------------------- the program
 
-/// Which accumulator a program appends to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Mmr,
-    Fixed,
-}
-
-/// What an append is given besides the entry and the root before: the peaks before (MMR) or the leaf's siblings
-/// (fixed tree).
-#[derive(Clone, Debug)]
-pub enum AppendWitness {
-    Mmr(MmrPeaks),
-    Fixed(FixedWitness),
-}
-
-pub fn placeholders(kind: Kind) -> BTreeMap<String, String> {
+pub fn placeholders() -> BTreeMap<String, String> {
     let iv: Vec<u8> = IV.iter().flat_map(|w| w.to_le_bytes()).collect();
     let mut tag = [0u8; 16];
     tag[..15].copy_from_slice(TAG);
@@ -467,7 +317,6 @@ pub fn placeholders(kind: Kind) -> BTreeMap<String, String> {
         ("B3_IV0_PLACEHOLDER", literal(cell(&iv[..16]))),
         ("B3_IV1_PLACEHOLDER", literal(cell(&iv[16..]))),
         ("HX_TAG_PLACEHOLDER", literal(cell(&tag))),
-        ("HX_KIND_PLACEHOLDER", (kind as usize).to_string()),
         ("HX_EMPTY_PLACEHOLDER", format!("[{}]", empties.join(", "))),
     ]
     .into_iter()
@@ -476,8 +325,8 @@ pub fn placeholders(kind: Kind) -> BTreeMap<String, String> {
 }
 
 /// The standalone append program (`guests/history.py`'s main).
-pub fn program(kind: Kind) -> Program {
-    let ast = zkdsl_compiler::parse_with_replacements(SOURCE, &placeholders(kind)).expect("the history program parses");
+pub fn program() -> Program {
+    let ast = zkdsl_compiler::parse_with_replacements(SOURCE, &placeholders()).expect("the history program parses");
     Program::from(zkdsl_compiler::compile(&ast))
 }
 
@@ -493,18 +342,6 @@ pub fn entry_cells(e: &Entry) -> Vec<F128> {
     v
 }
 
-/// The hints an append of `e` takes under each accumulator: its position's binary digits, then the peaks before or
-/// the siblings. The fixed tree's are [`fixed_hints`].
-pub fn append_hints(e: &Entry, w: &AppendWitness) -> Vec<(&'static str, Vec<Vec<F128>>)> {
-    match w {
-        AppendWitness::Mmr(peaks) => vec![
-            ("hx_bits", vec![(0..32).map(|l| F128::from(u128::from((e.position >> l) & 1))).collect()]),
-            ("hx_peak", peaks.iter().map(|p| cells(p).to_vec()).collect()),
-        ],
-        AppendWitness::Fixed(sib) => fixed_hints(e.position, sib),
-    }
-}
-
 /// The hints `hx_fixed` takes to append position `q` by `siblings`: the tree's height (`hx_hi`, 1 from 2^32 on),
 /// q's 32 or 64 binary digits, and the siblings, one a level.
 pub fn fixed_hints(q: u64, siblings: &[D32]) -> Vec<(&'static str, Vec<Vec<F128>>)> {
@@ -517,13 +354,14 @@ pub fn fixed_hints(q: u64, siblings: &[D32]) -> Vec<(&'static str, Vec<Vec<F128>
     ]
 }
 
-/// The standalone program's hints and its public statement: the compression (old ‖ new) flagged PARENT | ROOT.
-pub fn hints(e: &Entry, old: &D32, new: &D32, w: &AppendWitness) -> (Witness, [F128; 2]) {
+/// The standalone program's hints, `siblings` the leaf's, and its public statement: the compression (old ‖ new)
+/// flagged PARENT | ROOT.
+pub fn hints(e: &Entry, old: &D32, new: &D32, siblings: &[D32]) -> (Witness, [F128; 2]) {
     let mut witness: Witness = vec![
         ("hx_entry".to_string(), vec![entry_cells(e)]),
         ("hx_old".to_string(), vec![cells(old).to_vec()]),
     ];
-    witness.extend(append_hints(e, w).into_iter().map(|(k, v)| (k.to_string(), v)));
+    witness.extend(fixed_hints(e.position, siblings).into_iter().map(|(k, v)| (k.to_string(), v)));
     let public = bytes(&compress(&IV, &words(&[old.as_slice(), new.as_slice()].concat()), 0, 64, PARENT | ROOT));
     (witness, cells(&public))
 }
@@ -558,28 +396,25 @@ mod tests {
     }
 
     #[test]
-    fn every_position_is_an_ancestor_of_every_later_head_under_both() {
-        let (mut m, mut f) = (Mmr::default(), Fixed::default());
+    fn every_position_is_an_ancestor_of_every_later_head() {
+        let mut f = Fixed::default();
         let mut heads = Vec::new();
         for q in 1..=70u64 {
-            m.append(&entry(q));
             f.append(&entry(q));
-            heads.push((m.clone(), f.clone()));
+            heads.push(f.clone());
         }
-        for (k, (m, f)) in heads.iter().enumerate() {
+        for (k, f) in heads.iter().enumerate() {
             let head = k as u64 + 1;
             for q in 1..=head {
-                assert!(mmr_holds(&m.root(), &entry(q), &m.witness(q)), "mmr {q} under {head}");
                 assert!(fixed_holds(&f.root(), &entry(q), &f.witness(q)), "fixed {q} under {head}");
             }
         }
     }
 
     #[test]
-    fn a_changed_entry_or_witness_fails_under_both() {
-        let (mut m, mut f) = (Mmr::default(), Fixed::default());
+    fn a_changed_entry_or_witness_fails() {
+        let mut f = Fixed::default();
         for q in 1..=37u64 {
-            m.append(&entry(q));
             f.append(&entry(q));
         }
         for q in [1u64, 2, 17, 32, 33, 37] {
@@ -591,17 +426,8 @@ mod tests {
             let mut another = e;
             another.device[31] ^= 1;
             for bad in [other, moved, another] {
-                assert!(!mmr_holds(&m.root(), &bad, &m.witness(q)), "mmr {q}");
                 assert!(!fixed_holds(&f.root(), &bad, &f.witness(q)), "fixed {q}");
             }
-            let mut w = m.witness(q);
-            if let Some(s) = w.path.first_mut().or(w.peaks.first_mut()) {
-                s[5] ^= 1;
-                assert!(!mmr_holds(&m.root(), &e, &w), "mmr witness {q}");
-            }
-            let mut w = m.witness(q);
-            w.peaks.pop();
-            assert!(!mmr_holds(&m.root(), &e, &w), "mmr short witness {q}");
             let mut w = f.witness(q);
             w[3][0] ^= 1;
             assert!(!fixed_holds(&f.root(), &e, &w), "fixed witness {q}");
@@ -610,9 +436,6 @@ mod tests {
             assert!(!fixed_holds(&f.root(), &e, &w), "fixed short witness {q}");
         }
         // A position past the head has no witness.
-        let mut w = m.witness(37);
-        w.count = 37;
-        assert!(!mmr_holds(&m.root(), &entry(38), &w));
         assert!(!fixed_holds(&f.root(), &entry(38), &f.siblings(38)));
     }
 
@@ -724,24 +547,5 @@ mod tests {
         assert!(fixed_holds(&t.root(), &entry(u64::MAX), &s));
         assert_eq!(t.last(), u64::MAX);
         assert!(std::panic::catch_unwind(|| t.siblings()).is_err(), "no position after 2^64 - 1");
-    }
-
-    #[test]
-    fn an_mmr_append_is_the_peaks_merged() {
-        let mut m = Mmr::default();
-        assert_eq!(m.root(), top(&[0u8; 32], 0));
-        for q in 1..=40u64 {
-            let before = m.peaks();
-            assert_eq!(top(&bag(&before), q - 1), m.root());
-            m.append(&entry(q));
-            let mut carry = leaf(&entry(q));
-            let merges = (q - 1).trailing_ones() as usize;
-            for p in &before[..merges] {
-                carry = node(p, &carry);
-            }
-            let mut after = vec![carry];
-            after.extend_from_slice(&before[merges..]);
-            assert_eq!(m.peaks(), after, "peaks after {q}");
-        }
     }
 }

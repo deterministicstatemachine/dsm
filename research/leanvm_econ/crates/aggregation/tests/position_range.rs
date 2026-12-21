@@ -91,10 +91,10 @@ fn register_at_1() -> (Proven, vault_step::history::Fixed, D32) {
 /// The history append program alone writing `entry` (Core's claim at its position) under the history before, given as
 /// its roots before and after and the siblings of the entry's leaf: its cycles, rows and memory used.
 fn history_run(entry: &vault_step::history::Entry, before: &D32, after: &D32, siblings: &[D32]) -> (usize, [usize; 7], usize) {
-    use vault_step::history::{AppendWitness, Kind, hints, program};
+    use vault_step::history::{hints, program};
     let q = entry.position;
-    let (w, public) = hints(entry, before, after, &AppendWitness::Fixed(siblings.to_vec()));
-    let run = execute(&program(Kind::Fixed), &w, public).unwrap_or_else(|e| panic!("the history append at {q}: {e:?}"));
+    let (w, public) = hints(entry, before, after, siblings);
+    let run = execute(&program(), &w, public).unwrap_or_else(|e| panic!("the history append at {q}: {e:?}"));
     assert!(run.unconstrained_reads.is_empty(), "cells read before anything wrote them");
     (run.cycles, run.rows(), run.mem_used)
 }

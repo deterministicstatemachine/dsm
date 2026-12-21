@@ -326,12 +326,18 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// chunks' chaining values (`ss_skip`), the address a lazy stream like the others; the claim id takes S1's chunks
 /// 1-48 as chaining values (`ef_s1cv`). No refusal by evidence length. Was
 /// 0d2d2b70551f138202d442fcb15723270d6e1da19ff5cb69ce77be7567be8292.
+///
+/// Re-pinned for the proof programs no transition runs removed (owner, 2026-12-21: "remove all obsolete proof
+/// programs"): the successor read is one segment from the evidence's start (`ss_read`, no state handed on, no policy
+/// mode, no carried policy's parse and no UTF-8 automaton), the reserve step's release read one segment
+/// (`rr_read`). 420,654 instructions (compiled for 2^20). Was
+/// 7ce551108bb7865548ad5c80e4895c76424e0e00b55e55c6a0b63d5ed004961b.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "7ce551108bb7865548ad5c80e4895c76424e0e00b55e55c6a0b63d5ed004961b";
+const SECOND_PROGRAM_IV: &str = "6031763766a9134f16716fd54beab1487a6d2a9b2e308e52b25e5451ac2da79d";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";

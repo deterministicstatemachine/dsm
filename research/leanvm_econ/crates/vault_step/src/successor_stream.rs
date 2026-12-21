@@ -1,8 +1,7 @@
 //! Successor evidence read as a stream (research build): Core's `verify_dsm_successor_evidence`
 //! (`economic/successor_evidence.rs`) and what `semantic_write_set` (`economic/write_set.rs`) requires of the
-//! operation it carries, taken one field at a time from a state that can be cut between any two steps and at any
-//! byte inside a run nothing verifies, so the read can span several proofs, each continuing from the state the
-//! previous one ended in. It stands beside `econ::successor`, `econ::faucet_successor` and `econ::successor_pair`,
+//! operation it carries, taken one field at a time, a run nothing verifies in one step or in pieces (the reference
+//! of `guests/succ_seg.py`'s read, which a transition's one proof takes whole). It stands beside `econ::successor`, `econ::faucet_successor` and `econ::successor_pair`,
 //! which read one layout each; this reads every layout Core accepts of a transfer and of a faucet claim.
 //!
 //! What Core does with the bytes, and so what a step here does:
@@ -751,7 +750,7 @@ pub enum Op {
     },
 }
 
-/// What the prover decides at a step: how much of a run to take before a cut (all of it when `None`).
+/// What the prover decides at a step: how much of a run to take (all of it when `None`).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Hint {
     pub take: Option<u64>,
@@ -1591,24 +1590,12 @@ impl State {
         })
     }
 
-    /// Steps from this state until the position is `until` (a cut) or, with none, the evidence is read. A cut is
-    /// where a step ends, or any byte inside a run; the device's signature field is one step from its key to the
-    /// evidence's end, so no cut falls in it.
-    pub fn run_to(&mut self, b: &[u8], until: Option<u64>) -> Checked<Vec<Op>> {
-        let mut ops = Vec::new();
-        loop {
-            match until {
-                Some(u) if self.p == u => return Ok(ops),
-                Some(u) => require(self.p < u && !self.done(), "no cut there")?,
-                None if self.done() => return Ok(ops),
-                None => {}
-            }
-            let take = match (until, self.at) {
-                (Some(u), At::Run) if u - self.p < self.run => Some(u - self.p),
-                _ => None,
-            };
-            ops.push(self.step(b, Hint { take })?);
+    /// Steps from this state until the evidence is read, each run taken whole.
+    pub fn run_to_end(&mut self, b: &[u8]) -> Checked<()> {
+        while !self.done() {
+            self.step(b, Hint::default())?;
         }
+        Ok(())
     }
 }
 
@@ -1617,7 +1604,7 @@ impl State {
 /// successor evidence's bytes but the device's signature, which is owed.
 pub fn read(evidence: &[u8]) -> Checked<Summary> {
     let mut s = State::start();
-    s.run_to(evidence, None)?;
+    s.run_to_end(evidence)?;
     let summary = s.finish()?;
     let at = |o: u64, n: u64| &evidence[o as usize..(o + n) as usize];
     match summary.operation {
@@ -1634,31 +1621,6 @@ pub fn read(evidence: &[u8]) -> Checked<Summary> {
 /// The device's signature in evidence [`read`] accepted.
 pub fn signature<'a>(evidence: &'a [u8], summary: &Summary) -> &'a [u8] {
     &evidence[summary.signature_at as usize..]
-}
-
-/// Where a cut may fall in evidence the read accepts: after each step, and at every byte inside the runs
-/// (`(first, end)`: the positions strictly between are cuts).
-pub struct Cuts {
-    pub steps: Vec<u64>,
-    pub runs: Vec<(Run, u64, u64)>,
-}
-
-pub fn cuts(evidence: &[u8]) -> Checked<Cuts> {
-    let mut s = State::start();
-    let mut out = Cuts {
-        steps: Vec::new(),
-        runs: Vec::new(),
-    };
-    while !s.done() {
-        let from = s.p;
-        if let Op::Run { kind, .. } = s.step(evidence, Hint::default())? {
-            out.runs.push((kind, from, s.p));
-        }
-        if !s.done() && out.steps.last() != Some(&s.p) {
-            out.steps.push(s.p);
-        }
-    }
-    Ok(out)
 }
 
 // ── the three facts, unchanged ──────────────────────────────────────────────────────────────────────────────────
@@ -1837,12 +1799,6 @@ pub fn anchored_policy(policy: &[u8], policy_commit: &D32) -> Checked<AnchoredPo
     }
     let supply = u64::try_from(supply).map_err(|_| Refused("the genesis supply exceeds what one balance can hold"))?;
     Ok(AnchoredPolicy { creator_genesis, creator_device, supply })
-}
-
-/// `facts::anchored_policy` of the bytes [`anchored_policy`] accepts for `policy_commit`.
-pub fn anchored_policy_fact(policy: &[u8], policy_commit: &D32) -> Option<D32> {
-    let a = anchored_policy(policy, policy_commit).ok()?;
-    Some(crate::facts::anchored_policy(policy_commit, &a.creator_genesis, &a.creator_device, a.supply))
 }
 
 /// The authority policy's length in a transfer's bytes.

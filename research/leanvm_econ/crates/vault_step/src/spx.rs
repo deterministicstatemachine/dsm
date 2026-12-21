@@ -135,8 +135,7 @@ fn level(key: &D32, adrs: &Adrs, node: &D32, sibling: &D32, node_is_right: bool)
 }
 
 /// FIPS 205 Algorithm 20, keeping its nodes. `sig` is `SIG_BYTES` long. Any message length, as `H_msg` takes it: the
-/// program checks 32-byte messages (`sx_verify`) and whole messages up to one chunk (`sx_verify_x`), such as a
-/// transfer request's operation bytes.
+/// programs check 32-byte messages (`sx_verify`) and the digests their messages give (`sx_verify_digest`).
 pub fn walk(pk: &[u8; PK_BYTES], m: &[u8], sig: &[u8]) -> Walk {
     assert_eq!(sig.len(), SIG_BYTES, "an SPX256f signature");
     let key = blake3::derive_key(CONTEXT_THASH, &pk[..N]);
@@ -336,18 +335,7 @@ fn streams(pk: &[u8; PK_BYTES], msg: Vec<Vec<F128>>, m: &[u8], sig: &[u8]) -> Wi
     ]
 }
 
-// ------------------------------------------------------------------------------------- a whole message
-
-/// H_msg's input X = R ‖ PK.seed ‖ PK.root ‖ M for an M of `len` bytes, as the program hashes it: its 64-byte
-/// blocks and the last one's length. One BLAKE3 chunk, so 1 ≤ len ≤ 928.
-pub fn message_blocks(len: usize) -> (usize, usize) {
-    let x = 2 * N + N + len;
-    assert!(len >= 1 && x <= 1024, "a message H_msg hashes in one chunk");
-    let n = x.div_ceil(64);
-    (n, x - 64 * (n - 1))
-}
-
-/// M's cells, its last zero past its bytes.
+/// A message's cells, its last zero past its bytes.
 pub fn message_cells(m: &[u8]) -> Vec<F128> {
     m.chunks(16)
         .map(|c| {
@@ -356,87 +344,6 @@ pub fn message_cells(m: &[u8]) -> Vec<F128> {
             cell(&b)
         })
         .collect()
-}
-
-/// One signature over a message of `len` bytes, the message whole: the public input is BLAKE3 of PK.seed, PK.root
-/// and M.
-pub fn message_program(len: usize) -> Program {
-    let functions = "# ======================================================================== spx256f: main";
-    let (defs, _) = SOURCE.split_once(functions).expect("the SPX256f program's main");
-    let (nblk, last) = message_blocks(len);
-    let mcells = len.div_ceil(16);
-    let y = PK_BYTES + len;
-    let (yblk, ylast) = (y.div_ceil(64), y - 64 * (y.div_ceil(64) - 1));
-    let main = format!(
-        r#"{defs}
-def main():
-    tabs = StackBuf(TAB_CELLS)
-    assert addr(tabs) == TAB
-    sx_tab_fill0(tabs)
-    so = HeapBuf(3118)
-    pk = StackBuf(4)
-    hint_witness(pk, "sx_pk")
-    mm = StackBuf({mcells})
-    hint_witness(mm, "sx_msg")
-    xc = HeapBuf({xcells})
-    for k in unroll(0, {mcells}):
-        xc[GEN ** (6 + k)] = mm[k]
-    for k in unroll({mcells}, {xcells} - 6):
-        xc[GEN ** (6 + k)] = 0
-    sx_verify_x(pk[0], pk[1], pk[2], pk[3], xc, so, {nblk}, {last})
-    y = StackBuf({ycells})
-    for k in unroll(0, 4):
-        y[k] = pk[k]
-    for k in unroll(0, {mcells}):
-        y[4 + k] = mm[k]
-    for k in unroll({mcells}, {ycells} - 4):
-        y[4 + k] = 0
-    iv = [B3_IV0, B3_IV1]
-    cv = StackBuf({cvcells})
-    blake3(y[0:2], y[2:4], iv, SX_MD_PUB0, cv[0:2])
-    for b in unroll(1, {yblk} - 1):
-        mb = StackBuf(4)
-        for k in unroll(0, 4):
-            mb[k] = y[4 * b + k]
-        ci = StackBuf(2)
-        ci[0] = cv[2 * b - 2]
-        ci[1] = cv[2 * b - 1]
-        co = StackBuf(2)
-        blake3(mb[0:2], mb[2:4], ci, const(64 * Y_TOWER), co)
-        cv[2 * b] = co[0]
-        cv[2 * b + 1] = co[1]
-    ml = StackBuf(4)
-    for k in unroll(0, 4):
-        ml[k] = y[4 * ({yblk} - 1) + k]
-    ci = StackBuf(2)
-    ci[0] = cv[2 * {yblk} - 4]
-    ci[1] = cv[2 * {yblk} - 3]
-    o = StackBuf(2)
-    blake3(ml[0:2], ml[2:4], ci, const(({ylast} + 10 * TWO_32) * Y_TOWER), o)
-    p = GEN ** 0
-    p[1] = o[0]
-    p[GEN] = o[1]
-    return
-"#,
-        xcells = 4 * nblk,
-        ycells = 4 * yblk,
-        cvcells = 2 * yblk,
-    );
-    let ast = zkdsl_compiler::parse_with_replacements(&main, &placeholders()).expect("the message program parses");
-    Program::from(zkdsl_compiler::compile(&ast))
-}
-
-/// The message program's public input: BLAKE3 of `PK.seed ‖ PK.root ‖ M`.
-pub fn message_public(pk: &[u8; PK_BYTES], m: &[u8]) -> [F128; 2] {
-    let mut h = blake3::Hasher::new();
-    h.update(pk);
-    h.update(m);
-    cells(h.finalize().as_bytes())
-}
-
-/// The message program's hint streams and public input.
-pub fn message_hints(pk: &[u8; PK_BYTES], m: &[u8], sig: &[u8]) -> (Witness, [F128; 2]) {
-    (streams(pk, vec![message_cells(m)], m, sig), message_public(pk, m))
 }
 
 #[cfg(test)]

@@ -44,9 +44,9 @@ pub fn source() -> String {
     let (sx_consts, sx_rest) = crate::spx::SOURCE.split_once(sx_functions).expect("the SPX256f program's functions");
     let (sx_defs, _) = sx_rest.split_once(sx_main).expect("the SPX256f program's main");
     let hx_functions = "# ======================================================================== history: functions";
-    let hx_bench = "# ======================================================================== history: benchmark";
+    let hx_main = "# ======================================================================== history: main";
     let (hx_consts, hx_rest) = crate::history::SOURCE.split_once(hx_functions).expect("the history program's functions");
-    let (hx_defs, _) = hx_rest.split_once(hx_bench).expect("the history program's benchmark");
+    let (hx_defs, _) = hx_rest.split_once(hx_main).expect("the history program's main");
     // The fact-opening program's constants come first, so its `TAB` (the window tables' cells) is the one kept.
     let shared = ["from snark_lib", "Y_TOWER =", "TWO_32 =", "B3_IV0 =", "B3_IV1 =", "TAB ="];
     let keep = |c: &str| -> String {
@@ -241,8 +241,7 @@ impl Owed {
 }
 
 impl Owed {
-    /// Research build: a token creation's: the token it creates and its supply, which its successor fact and its
-    /// anchored policy's fact name.
+    /// Research build: a token creation's: the token it creates and its supply, which its successor fact names.
     pub fn of_create(step: &crate::econ::CreateStep<'_>) -> Self {
         let a = &step.authority;
         Self {
@@ -628,7 +627,7 @@ fn require_reserve(s: &crate::econ::FaucetSuccessor) -> Option<()> {
 
 pub fn placeholders() -> BTreeMap<String, String> {
     let mut p = fact::placeholders(NAMESPACE);
-    p.extend(crate::history::placeholders(crate::history::Kind::Fixed));
+    p.extend(crate::history::placeholders());
     p.extend(crate::successor_seg_program::own_placeholders());
     p.extend(crate::release_seg_program::placeholders());
     // Where the merge reads the claim's signature: its claim copy puts the claim at byte 106.

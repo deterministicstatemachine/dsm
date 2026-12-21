@@ -45,8 +45,9 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// credit's payer carry and a faucet claim's RC_n its second child), RC_n one proof, no authority read and no device
 /// signature in any proof; then from 0d2d2b70... for every run no read takes (and the claim's S1 in the claim id)
 /// entering its digests as its whole chunks' chaining values, so evidence of every length the store holds is one
-/// proof.
-pub const ECON_PROGRAM_IV: &str = "7ce551108bb7865548ad5c80e4895c76424e0e00b55e55c6a0b63d5ed004961b";
+/// proof; then from 7ce55110... for the proof programs no transition runs removed (the successor and release reads
+/// one segment each, no carried policy's parse).
+pub const ECON_PROGRAM_IV: &str = "6031763766a9134f16716fd54beab1487a6d2a9b2e308e52b25e5451ac2da79d";
 /// Beta's vault engine: the crates Core links (research/leanvm), unchanged.
 pub const VAULT_ENGINE_TAG: &[u8] = b"leanvm-b3";
 /// Beta's vault program (the first program) under the vault engine.

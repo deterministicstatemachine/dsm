@@ -876,7 +876,7 @@ def rs_bound(n, xm):
 
 def rs_step(cv, ncg, cpi, own, stride: Const, off: Const):
     # Research build: the reserve step RS_n (crates/vault_step/src/reserve.rs, reserve_step), one proof. Release n,
-    # read whole in this trace (rr_segment: the release read as Core reads it, the faucet claimant's two signatures,
+    # read whole in this trace (rr_read: the release read as Core reads it, the faucet claimant's two signatures,
     # its entry's and its release's, verified where their bytes are, the one place they are checked), its fact F_rel'
     # the one the values below give, extends the reserve-lineage carry RC_{n-1} (a child of mark 8 owing nothing) or,
     # at n = 1, R_0 of the reserve under the release's set. As Core's release_constructible checks
@@ -905,9 +905,7 @@ def rs_step(cv, ncg, cpi, own, stride: Const, off: Const):
     for i in unroll(0, 26):
         fr[GEN ** (2 + i)] = rl[GEN ** i]
     fq = ef_chunk(fr, 0, GEN ** 7, 64, 10)
-    rf, rz, ri0, ri1, ro0, ro1 = rr_segment()
-    assert rf == 1
-    assert rz == 1
+    ro0, ro1 = rr_read()
     assert ro0 == fq[0]
     assert ro1 == fq[1]
     en = rs_bound(rl[GEN ** 4], xm)

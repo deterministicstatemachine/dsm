@@ -135,7 +135,7 @@ fn core_accepts_and_the_guest_proves_a_debit_at_the_store_cap() {
         source: None,
     };
     let plan = Plan::transition(i.successor);
-    let (h, c) = (hashed(i.successor, &plan)[0], compressed(i.successor, &plan)[0]);
+    let (h, c) = (hashed(i.successor, &plan), compressed(i.successor, &plan));
     let t = std::time::Instant::now();
     let (claims, proof, stats) =
         aggregate_economic_work::<StableProver>(std::slice::from_ref(&k1), 1, EconomicWork::Transition(&payment))
@@ -162,7 +162,7 @@ fn core_accepts_and_the_guest_proves_a_faucet_claim_at_the_store_cap() {
     let faucet = econ::faucet_step(&s.inputs, release).unwrap_or_else(|e| panic!("the step reference: {}", e.0));
     assert_eq!(faucet.owed[3].key, s.key);
     let plan = Plan::transition(s.inputs.successor);
-    let (h, c) = (hashed(s.inputs.successor, &plan)[0], compressed(s.inputs.successor, &plan)[0]);
+    let (h, c) = (hashed(s.inputs.successor, &plan), compressed(s.inputs.successor, &plan));
     let t = std::time::Instant::now();
     let (claims, proof, stats) =
         aggregate_economic_work::<StableProver>(&[rc1(release)], 1, EconomicWork::Transition(&faucet_of(&s.inputs, faucet)))
@@ -189,8 +189,7 @@ fn core_accepts_and_the_guest_proves_a_credits_own_evidence_at_the_store_cap() {
     let _key: [u8; PK_BYTES] = f["credit_ak"].try_into().expect("a key");
     let _ = (d32(f["credit_genesis"]), d32(f["credit_device"]));
     let plan = Plan::transition(evidence);
-    let (h, c) = (hashed(evidence, &plan)[0], compressed(evidence, &plan)[0]);
-    assert_eq!(plan.segments.len(), 1, "one segment");
+    let (h, c) = (hashed(evidence, &plan), compressed(evidence, &plan));
     assert!(c < 10_000, "the credit's own evidence at the cap compresses {c} bytes");
     eprintln!("LONG the credit's own evidence at the cap: {h} bytes hashed, {c} compressed, one segment");
 }

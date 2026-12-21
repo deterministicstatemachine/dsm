@@ -1,37 +1,35 @@
-//! The release segment program (`guests/rel_seg.py`), run by the interpreter on Core's own releases across the range
-//! Core accepts (`research/reserve_vectors/vectors/release_range.bin`, which
-//! `reserve_vectors/tests/release_range_vectors.rs` writes with Core's verdict beside each row).
+//! The release read (`guests/rel_seg.py`, `rr_read`, as the reserve step's proof calls it), run by the interpreter
+//! on Core's own releases across the range Core accepts (`research/reserve_vectors/vectors/release_range.bin`,
+//! which `reserve_vectors/tests/release_range_vectors.rs` writes with Core's verdict beside each row).
 //!
 //! - The reference (`release_seg_program::resolve`) agrees with Core's verdict on every row but `evbad`, whose
-//!   release Core refuses for its entry's authority evidence alone: that is the authority leaf's, and the authority
-//!   reference refuses it.
-//! - Every accepted row is read in the planner's segments, each from the digest of the state the previous one ends
-//!   in, the last stating the reference's fact; and whole-step cuts after every step of the small rows.
-//! - A changed handed-over state, a segment marked last that does not end the release, a changed byte and a
-//!   wrong hint are refused; so is every Core-refused row, under the fact the program would state were its checks
-//!   skipped.
+//!   release Core refuses for its entry's authority evidence alone, which the authority reference refuses.
+//! - Every accepted row is read whole, stating the reference's fact, under the reserve step's trace at the
+//!   signatures' bound.
+//! - A changed byte, a changed fact and a wrong hint are refused; so is every Core-refused row, under the fact the
+//!   read would state were its checks skipped.
 //!
-//! `REL_ROWS` (comma separated) restricts the rows run; `REL_PROVE` proves the planner's heaviest segments.
+//! `REL_ROWS` (comma separated) restricts the rows run; `REL_PROVE` proves each accepted row's read. Until
+//! 2026-12-21 this file also ran the read cut into segments handed on by a state's digest; no proof takes them.
 use std::sync::OnceLock;
 
 use lean_vm_core::cpu::{execute, prove, verify};
 use primitives::field::F128;
 use vault_step::econ::vector_fields;
+use vault_step::program::cells;
 use vault_step::reference::D32;
-use vault_step::release_seg_program::{
-    self as rel, AT_DONE, BUDGET, Image, Plan, Streams, arm, planned_cuts, program_with, start_digest, statement,
-};
+use vault_step::release_seg_program::{self as rel, AT_DONE, Image, Plan, Streams, arm, program_with};
 
 const VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/release_range.bin");
 
+/// The read, its fact asserted equal to the hinted `t_fact`.
 const MAIN: &str = r#"
 def main():
-    w = HeapBuf(8)
-    o = HeapBuf(8)
-    hint_witness(w[0:8], "t_io")
-    rr_statement(o)
-    for i in unroll(0, 8):
-        assert o[GEN ** i] == w[GEN ** i]
+    w = HeapBuf(2)
+    hint_witness(w[0:2], "t_fact")
+    a0, a1 = rr_read()
+    assert a0 == w[1]
+    assert a1 == w[GEN]
     return
 "#;
 
@@ -68,7 +66,8 @@ struct Cost {
 
 /// Core's SPX256f bound on a signature's WOTS chain steps: 17 layers of 990.
 const STEP_BOUND: u32 = 16_830;
-const GATE: usize = 1 << 24;
+/// The reserve step's trace (owner, 2026-12-21: one 2^25 proof): what the read alone must stay under.
+const GATE: usize = 1 << 25;
 
 /// The committed words the prover's layout gives for `rows` and `memory` in the aggregation guest's bytecode (2^19).
 fn committed_of(memory: usize, rows: [usize; 7]) -> usize {
@@ -89,45 +88,44 @@ fn steps_and_d15(key: &[u8; 64], signed: &D32, signature: &[u8]) -> (u32, u32) {
     (steps, d15)
 }
 
-/// The words of a run holding one signature at Core's signature bound (`long_successor::at_bound`): every digit 0
-/// (the most JUMP), and every message digit 15 (the most MUL), the larger.
-fn at_bound(memory: usize, rows: [usize; 7], steps: u32, d15: u32) -> usize {
-    let pad = (STEP_BOUND - steps) as usize;
+/// The words of a run holding signatures at Core's signature bound (`long_successor::at_bound`), each signature's
+/// `(steps, d15)`: every digit 0 (the most JUMP), and every message digit 15 (the most MUL), the larger.
+fn at_bound(memory: usize, rows: [usize; 7], signatures: &[(u32, u32)]) -> usize {
     let mut r = rows;
-    r[6] += pad;
-    r[4] += d15 as usize;
-    r[1] -= 2 * d15 as usize;
+    for &(steps, d15) in signatures {
+        r[6] += (STEP_BOUND - steps) as usize;
+        r[4] += d15 as usize;
+        r[1] -= 2 * d15 as usize;
+    }
     let jump = committed_of(memory, r);
-    r[1] += 2 * 1088;
+    r[1] += 2 * 1088 * signatures.len();
     jump.max(committed_of(memory, r))
 }
 
-/// The key, signed digest and signature of segment `k`'s signature, if it verifies one.
-fn signature_of(e: &[u8], plan: &Plan, k: usize) -> Option<([u8; 64], D32, Vec<u8>)> {
-    let seg = &plan.segments[k];
-    let i = seg.steps.iter().position(|t| matches!(t.arm, arm::ENTRY_SIGNATURE | arm::RELEASE_SIGNATURE))?;
-    let mut s = seg.from.clone();
-    for _ in 0..i {
-        s.step(e, None, None);
-    }
-    let digest = if seg.steps[i].arm == arm::ENTRY_SIGNATURE { s.entry_sign_digest } else { s.sign_digest };
-    Some((s.key, digest, e[s.p as usize..s.p as usize + vault_step::spx::SIG_BYTES].to_vec()))
-}
-
-/// A segment's words: at the signature bound when it verifies one.
-fn words(e: &[u8], plan: &Plan, k: usize, c: &Cost) -> usize {
-    match signature_of(e, plan, k) {
-        None => committed_of(c.memory, c.rows),
-        Some((key, digest, sig)) => {
-            let (steps, d15) = steps_and_d15(&key, &digest, &sig);
-            at_bound(c.memory, c.rows, steps, d15)
+/// The key, signed digest and signature of each signature the read verifies, in its order.
+fn signatures_of(e: &[u8], plan: &Plan) -> Vec<([u8; 64], D32, Vec<u8>)> {
+    let mut s = plan.from.clone();
+    let mut out = Vec::new();
+    for step in &plan.steps {
+        if matches!(step.arm, arm::ENTRY_SIGNATURE | arm::RELEASE_SIGNATURE) {
+            let digest = if step.arm == arm::ENTRY_SIGNATURE { s.entry_sign_digest } else { s.sign_digest };
+            out.push((s.key, digest, e[s.p as usize..s.p as usize + vault_step::spx::SIG_BYTES].to_vec()));
         }
+        s.step(e, None);
     }
+    out
 }
 
-fn run_entries(w: Streams, io: [F128; 8]) -> Result<Cost, String> {
+/// The read's words, at the bound of the signatures it verifies.
+fn words(e: &[u8], plan: &Plan, c: &Cost) -> usize {
+    let sigs: Vec<(u32, u32)> =
+        signatures_of(e, plan).iter().map(|(key, digest, sig)| steps_and_d15(key, digest, sig)).collect();
+    at_bound(c.memory, c.rows, &sigs)
+}
+
+fn run_entries(w: Streams, fact: &D32) -> Result<Cost, String> {
     let mut w = w.into_entries();
-    w.insert("t_io".to_string(), vec![io.to_vec()]);
+    w.insert("t_fact".to_string(), vec![cells(fact).to_vec()]);
     let witness: Vec<(String, Vec<Vec<F128>>)> = w.into_iter().collect();
     let run = execute(program(), &witness, [F128::new(0, 0); 2]).map_err(|e| format!("{e:?}"))?;
     if !run.unconstrained_reads.is_empty() {
@@ -136,30 +134,21 @@ fn run_entries(w: Streams, io: [F128; 8]) -> Result<Cost, String> {
     Ok(Cost { cycles: run.cycles, memory: run.mem.len(), rows: run.rows() })
 }
 
-fn hints(e: &[u8], plan: &Plan, k: usize) -> Streams {
+fn hints(e: &[u8], plan: &Plan) -> Streams {
     let mut w = Streams::default();
-    plan.hints(e, k, &mut w);
+    plan.hints(e, &mut w);
     w
 }
 
-fn run_segment(e: &[u8], plan: &Plan, k: usize, from: &D32, to: &D32) -> Result<Cost, String> {
-    let (first, last) = (k == 0, k + 1 == plan.segments.len());
-    run_entries(hints(e, plan, k), statement(first, last, from, to))
+/// The read of `e`, asserting `fact`.
+fn run_read(e: &[u8], fact: &D32) -> Result<Cost, String> {
+    run_entries(hints(e, &Plan::new(e)), fact)
 }
 
-fn run_plan(e: &[u8], plan: &Plan, fact: &D32) -> Result<Vec<Cost>, String> {
-    (0..plan.segments.len())
-        .map(|k| {
-            let (from, to) = plan.digests(k, fact);
-            run_segment(e, plan, k, &from, &to).map_err(|x| format!("segment {k}: {x}"))
-        })
-        .collect()
-}
-
-/// The fact the program states of `e` were every check to hold: the fields its read leaves in the state.
+/// The fact the read states of `e` were every check to hold: the fields its read leaves in the state.
 fn image_fact(e: &[u8]) -> D32 {
     let mut s = Image::start();
-    while s.step(e, None, None).is_some() {}
+    while s.step(e, None).is_some() {}
     assert_eq!(s.at, AT_DONE);
     vault_step::facts::release(&vault_step::facts::Release {
         addr: vault_step::econ::immutable_addr(vault_step::econ::TAG_RELEASE, e),
@@ -183,7 +172,7 @@ fn the_reference_agrees_with_core_on_every_row() {
     for r in rows() {
         let got = rel::resolve(r.release);
         if r.name == "evbad" {
-            // Core refuses it for the entry's evidence alone, which the authority leaf proves or refuses.
+            // Core refuses it for the entry's evidence alone, which the authority reference refuses.
             let x = got.expect("evbad's release reads");
             let (er, parts) = vault_step::econ::release(r.release).expect("decodes");
             let auth = vault_step::authority::resolve(
@@ -210,174 +199,104 @@ fn the_reference_agrees_with_core_on_every_row() {
     }
 }
 
-/// Every accepted row in the planner's segments: each segment runs, the statement chain closes on the fact.
+/// Every accepted row read whole: the read states the reference's fact, under the reserve step's trace at the
+/// signatures' bound.
 #[test]
-fn every_accepted_row_runs_in_the_planners_segments() {
+fn every_accepted_row_is_read_whole() {
     for r in rows().into_iter().filter(|r| r.accepted) {
         let x = rel::resolve(r.release).expect("resolves");
-        let plan = Plan::planned(r.release);
-        let costs = run_plan(r.release, &plan, &x.fact()).unwrap_or_else(|e| panic!("{}: {e}", r.name));
-        let sigs = (0..plan.segments.len()).filter(|&k| plan.signs(k)).count();
-        let worst = costs.iter().map(|c| c.cycles).max().unwrap_or(0);
-        let mem = costs.iter().map(|c| c.memory).max().unwrap_or(0);
-        let ws: Vec<usize> = costs.iter().enumerate().map(|(k, c)| words(r.release, &plan, k, c)).collect();
-        let (wk, ww) = ws.iter().enumerate().max_by_key(|x| *x.1).map(|(k, w)| (k, *w)).unwrap_or((0, 0));
+        let plan = Plan::new(r.release);
+        let cost = run_entries(hints(r.release, &plan), &x.fact()).unwrap_or_else(|e| panic!("{}: {e}", r.name));
+        let w = words(r.release, &plan, &cost);
         println!(
-            "{:12} {:>7} bytes  segments {} (with a signature {})  worst cycles {worst}  worst memory {mem}  words {ws:?}  worst {ww} (segment {wk}) margin {}",
+            "{:12} {:>7} bytes  {} steps  cycles {}  memory {}  words at the bound {w}  margin {}",
             r.name,
             r.release.len(),
-            plan.segments.len(),
-            sigs,
-            GATE as i64 - ww as i64
+            plan.steps.len(),
+            cost.cycles,
+            cost.memory,
+            GATE as i64 - w as i64
         );
-        assert!(ww < GATE, "{}: segment {wk} at {ww} words", r.name);
+        assert!(w < GATE, "{}: {w} words", r.name);
     }
 }
 
-/// The small rows cut after every step: every boundary state's digest hands over.
-#[test]
-fn small_rows_cut_after_every_step() {
-    for r in rows().into_iter().filter(|r| ["c0", "cmax", "pos0", "g16384"].contains(&r.name.as_str())) {
-        let x = rel::resolve(r.release).expect("resolves");
-        let mut s = Image::start();
-        let mut cuts = Vec::new();
-        loop {
-            let until = s.p + 70_000;
-            if s.step(r.release, Some(until), None).is_none() {
-                break;
-            }
-            cuts.push(s.p);
-        }
-        cuts.pop();
-        let plan = Plan::new(r.release, &cuts);
-        assert_eq!(plan.segments.len(), cuts.len() + 1, "{}", r.name);
-        run_plan(r.release, &plan, &x.fact()).unwrap_or_else(|e| panic!("{}: {e}", r.name));
-    }
-}
-
-fn some_segment_fails(e: &[u8], plan: &Plan, fact: &D32) -> Option<(usize, String)> {
-    (0..plan.segments.len()).find_map(|k| {
-        let (from, to) = plan.digests(k, fact);
-        run_segment(e, plan, k, &from, &to).err().map(|x| (k, x))
-    })
-}
-
-/// Tampering is refused: a changed handed-over state, a segment marked last that does not end the release, a byte
-/// changed in the evidence's run or in a field the fact names, a wrong hint.
+/// Tampering is refused: a byte changed in the evidence's run or in a field the fact names, a changed fact, a wrong
+/// hint.
 #[test]
 fn tampering_is_refused() {
     let r = rows().into_iter().find(|r| r.name == "c1").expect("c1");
     let x = rel::resolve(r.release).expect("resolves");
     let fact = x.fact();
-    let mut s = Image::start();
-    let mut cuts = Vec::new();
-    loop {
-        let until = s.p + 30_000;
-        if s.step(r.release, Some(until), None).is_none() {
-            break;
-        }
-        cuts.push(s.p);
-    }
-    cuts.pop();
-    let plan = Plan::new(r.release, &cuts);
-    assert!(plan.segments.len() >= 4);
-    // A changed state between two segments: the next segment's start digest is not the one the previous ended in.
-    let (from, to) = plan.digests(2, &fact);
-    let mut bad = from;
-    bad[0] ^= 1;
-    assert!(run_segment(r.release, &plan, 2, &bad, &to).is_err(), "a changed handed-over digest");
-    // A segment marked last that is not.
-    assert!(
-        run_entries(hints(r.release, &plan, 0), statement(true, true, &start_digest(), &fact)).is_err(),
-        "a first segment marked last"
-    );
-    // A byte of the evidence's run, in a later segment: the evidence's address, the entry's digest and the body's
-    // digest move, the signatures no longer verify, and the fact is another.
+    run_read(r.release, &fact).expect("the honest read");
+    // A changed fact.
+    let mut lie = fact;
+    lie[3] ^= 1;
+    assert!(run_read(r.release, &lie).is_err(), "a changed fact");
+    // A byte of the evidence's run: the evidence's address, the entry's digest and the body's digest move, the
+    // signatures no longer verify, and the fact is another.
     let ev = vault_step::econ::release(r.release).expect("decodes").1.entry_evidence;
     let at = ev.as_ptr() as usize - r.release.as_ptr() as usize + ev.len() / 2;
     let mut e2 = r.release.to_vec();
     e2[at] ^= 1;
-    let p2 = Plan::new(&e2, &cuts);
-    assert!(some_segment_fails(&e2, &p2, &fact).is_some(), "a changed evidence byte under the original fact");
-    assert!(some_segment_fails(&e2, &p2, &image_fact(&e2)).is_some(), "a changed evidence byte: its signatures");
+    assert!(run_read(&e2, &fact).is_err(), "a changed evidence byte under the original fact");
+    assert!(run_read(&e2, &image_fact(&e2)).is_err(), "a changed evidence byte: its signatures");
     // A byte of the parent root (the fact names it): the signature no longer verifies.
     let mut e3 = r.release.to_vec();
     e3[40] ^= 1;
-    let p3 = Plan::new(&e3, &cuts);
-    assert!(some_segment_fails(&e3, &p3, &image_fact(&e3)).is_some(), "a changed parent root");
+    assert!(run_read(&e3, &image_fact(&e3)).is_err(), "a changed parent root");
     // A wrong hint: the position said not written where it is.
-    let mut w = hints(r.release, &plan, 0).into_entries();
+    let mut w = hints(r.release, &Plan::new(r.release)).into_entries();
     if let Some(v) = w.get_mut("rr_hp") {
         v[0] = vec![F128::new(0, 0)];
     }
-    let (from, to) = plan.digests(0, &fact);
     let mut s = Streams::default();
     for (name, entries) in w {
         for entry in entries {
             s.push(&name, entry);
         }
     }
-    assert!(run_entries(s, statement(true, false, &from, &to)).is_err(), "a position said not written");
+    assert!(run_entries(s, &fact).is_err(), "a position said not written");
 }
 
-/// Every Core-refused row fails, under the fact the program would state of it were its checks skipped; `evbad`'s
-/// release reads (its evidence is the authority leaf's, which refuses it).
+/// Every Core-refused row fails, under the fact the read would state of it were its checks skipped; `evbad`'s
+/// release reads (its evidence is the authority reference's to refuse, and Core's).
 #[test]
 fn core_refused_rows_fail() {
     for r in rows().into_iter().filter(|r| !r.accepted) {
-        let plan = Plan::new(r.release, &planned_cuts(r.release, &BUDGET));
-        let fact = image_fact(r.release);
-        let failed = some_segment_fails(r.release, &plan, &fact);
+        let got = run_read(r.release, &image_fact(r.release));
         if r.name == "evbad" {
-            assert!(failed.is_none(), "evbad's release reads: {failed:?}");
-            println!("{:12} the release reads; its evidence is refused by the authority leaf", r.name);
+            got.unwrap_or_else(|e| panic!("evbad's release reads: {e}"));
+            println!("{:12} the release reads; its evidence is refused by Core's authority check", r.name);
             continue;
         }
-        let (k, e) = failed.unwrap_or_else(|| panic!("{}: every segment ran", r.name));
-        println!("{:12} refused in segment {k}: {}", r.name, &e[..e.len().min(100)]);
+        let e = got.expect_err("a Core-refused release read");
+        println!("{:12} refused: {}", r.name, &e[..e.len().min(100)]);
     }
 }
 
-/// The planner's heaviest segments proved: a signature segment and the heaviest plain one of each accepted row
-/// (`REL_PROVE` set).
+/// Each accepted row's read proved (`REL_PROVE` set).
 #[test]
-fn heaviest_segments_prove() {
+fn each_accepted_rows_read_proves() {
     if std::env::var("REL_PROVE").is_err() {
         return;
     }
     for r in rows().into_iter().filter(|r| r.accepted) {
         let x = rel::resolve(r.release).expect("resolves");
-        let plan = Plan::planned(r.release);
-        let fact = x.fact();
-        let mut costs: Vec<(usize, usize, bool)> = Vec::new();
-        for k in 0..plan.segments.len() {
-            let (from, to) = plan.digests(k, &fact);
-            let c = run_segment(r.release, &plan, k, &from, &to).expect("runs");
-            costs.push((c.cycles, k, plan.signs(k)));
-        }
-        let pick: Vec<usize> = [true, false]
-            .into_iter()
-            .filter_map(|sig| costs.iter().filter(|c| c.2 == sig).max().map(|c| c.1))
-            .collect();
-        for k in pick {
-            let (from, to) = plan.digests(k, &fact);
-            let (first, last) = (k == 0, k + 1 == plan.segments.len());
-            let mut w = hints(r.release, &plan, k).into_entries();
-            w.insert("t_io".to_string(), vec![statement(first, last, &from, &to).to_vec()]);
-            let witness: Vec<(String, Vec<Vec<F128>>)> = w.into_iter().collect();
-            let public = [F128::new(0, 0); 2];
-            let t = std::time::Instant::now();
-            let (proof, stats) = prove(program(), &witness, public, 1).expect("the segment proves");
-            let ms = t.elapsed().as_secs_f64() * 1e3;
-            verify(program(), &public, &proof).expect("verifies");
-            println!(
-                "{:12} segment {k} (signature {}): cycles={} committed={} margin={} prove_ms={ms:.0}",
-                r.name,
-                costs[k].2,
-                stats.cycles,
-                stats.total_committed,
-                (1usize << 24) as i64 - stats.total_committed as i64
-            );
-        }
+        let mut w = hints(r.release, &Plan::new(r.release)).into_entries();
+        w.insert("t_fact".to_string(), vec![cells(&x.fact()).to_vec()]);
+        let witness: Vec<(String, Vec<Vec<F128>>)> = w.into_iter().collect();
+        let public = [F128::new(0, 0); 2];
+        let t = std::time::Instant::now();
+        let (proof, stats) = prove(program(), &witness, public, 1).expect("the read proves");
+        let ms = t.elapsed().as_secs_f64() * 1e3;
+        verify(program(), &public, &proof).expect("verifies");
+        println!(
+            "{:12} cycles={} committed={} margin={} prove_ms={ms:.0}",
+            r.name,
+            stats.cycles,
+            stats.total_committed,
+            GATE as i64 - stats.total_committed as i64
+        );
     }
 }

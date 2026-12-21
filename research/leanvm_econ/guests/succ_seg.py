@@ -4,9 +4,10 @@
 # and the stream functions of guests/bundle_seg.py (read, not changed: the bundle's program is built without this
 # file).
 #
-# This file holds a stream's run feed and its digest (ss_run, ss_final), then the decode: one segment of the
-# evidence's read (ss_segment), from the state a digest names to the state another names or, the last, to its
-# fact (a debit's only in a payment's one proof, ss_segment_of(1)).
+# This file holds a stream's run feed and its digest (ss_run, ss_final), then the decode: the evidence read in one
+# segment (ss_read), from its first byte to its fact, in a transition's one proof (ec_transition). Until 2026-12-21
+# it also read the evidence in segments handed on by a state's digest, parsed the carried token policy, and read an
+# anchored policy (the policy mode); no proof takes any of them.
 #
 # Coordinates (under 2^21). The evidence's address hashes M = tag || 0 || evidence, a 39-byte prefix and at most
 # 1,048,576 bytes of evidence, so a position is a byte of M under 2^21, carried as g^x, and the cells a stream
@@ -68,13 +69,12 @@ SS_FL = [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]
 #   17, 18  the operation digest                    19, 20  a transfer's recipient device, 21, 22 its genesis
 #   23      the amount's value, big-endian, as a fact's cell                         24, 25  the policy commit
 #   26      1 when OnlineChecked                    27, 28  a claim's reserve id     29  its generation, as 23
-# and the carried policy's parse (successor_stream.rs, Parse):
-#   30  g^end, where the policy ends (a byte of M)  31  g^flags                      32  g^(signer keys left)
-#   33  g^(32 s), s the UTF-8 automaton's state     34  g^(characters of the text)   35  g^(the key's length)
-#   36  the key's Horner sum                        37..53  the keys' fingerprints, the latest first, zero where none
-# and, past the SS_STD cells a state's digest holds, the address's stream as the other three are held (ss_digest takes
-# it apart, the stream the segment hands on having taken every byte up to there):
-#   53  where the address takes its bytes from (g^x; 1 in an anchored policy's read, which no address takes)
+# and the cells a SoFi operation's read keeps in (successor_stream.rs, Parse, which until 2026-12-21 held the carried
+# policy's parse in them: cells 31, 32, 33 and 36 keep the start's values, g^0 and 0, and no arm writes them):
+#   30  g^end, where escrow terms end              34  g^(branches left)            35  the last label's length
+#   37..53  the last label's cells
+# and the address's stream as the other three are held:
+#   53  where the address takes its bytes from (g^x)
 #   54  the address's stream (a pointer)
 # A stream takes its bytes lazily: a step moves the position, and the bytes [from, p) are taken in one run when a
 # step needs the stream (its digest, or bytes of another source next) or when the segment ends. So at a segment's
@@ -129,19 +129,9 @@ SA_GEN = 11
 SA_RUN = 12
 SA_TIDLEN = 14
 SA_MSGLEN = 15
-SA_PHEAD = 16
-SA_PRULE = 17
-SA_PKEY = 18
-SA_PTICK = 19
-SA_PALIAS = 20
-SA_PDEC = 21
-SA_PICON = 22
-SA_PALLOW = 23
 SA_FEE = 24
 SA_SYMLEN = 25
 SA_DECMETA = 26
-# Research build: an anchored policy read to its end (the policy mode's last state).
-SA_PDONE = 27
 # Research build: a SoFi operation's head; signed escrow terms' branch count; one branch; computed terms' rest.
 SA_SOFI = 28
 SA_SBR = 29
@@ -153,29 +143,20 @@ SR_ENT = 3
 SR_ENC = 4
 SR_TID = 5
 SR_MSG = 6
-SR_KEY = 7
-SR_TICK = 8
-SR_ALIAS = 9
-SR_DESC = 10
-SR_ICON = 11
-SR_IDS = 12
 SR_NAME = 13
 SR_SYM = 14
 SR_META = 15
 # Research build (ec_payment alone): a payment's carried policy, a run of bytes the decode does not read.
 SR_PAID = 16
-# Research build: the operation kind the policy mode holds (no operation's tag: a creation's is 20).
-SS_KPOLICY = 255
 # The arms of a step (successor_seg_program.rs, arm): 0..7 an evidence field (1..7); 7, 8, 9 the operation's tag (a
 # transfer's, a faucet claim's, a burn's); 10..15 a 32-byte field of the operation (F32_*); 15..19 the lengths of the
 # carried policy, of the operation's signature field, of a burn's token id and of its message; 19 and 20 a
 # transfer's end (without and with an authority policy); 21 the amount; 22 a claim's generation; 23 a piece of a run
-# no byte of which is read; 24 a piece of a text, 25 of a signer key; 26..34 the carried policy's parts (SA_PHEAD on);
-# research build: 34 a creation's tag, 35 its fee and its name's length, 36 its symbol's length, 37 its decimals and
-# metadata flag; 38 an id of an anchored policy's allowlist that is its creator's device; 39 a SoFi operation's tag,
-# 40..43 its head (a setup's, a market vault creation's, an escrow vault creation's), 43 signed escrow terms' branch
-# count, 44 one branch, 45 computed escrow terms' rest.
-SS_NARMS = 46
+# no byte of which is read; research build: 24 a creation's tag, 25 its fee and its name's length, 26 its symbol's
+# length, 27 its decimals and metadata flag; 28 a SoFi operation's tag, 29..32 its head (a setup's, a market vault
+# creation's, an escrow vault creation's), 32 signed escrow terms' branch count, 33 one branch, 34 computed escrow
+# terms' rest.
+SS_NARMS = 35
 # Research build: a SoFi operation's head from its tag (successor_seg_program.rs, SOFI_*_HEAD), and where the genesis
 # state's market slot lies in a creation's head.
 SS_HSETUP = 247
@@ -195,27 +176,18 @@ SS_M_OFF = 39
 SS_M_END = 1048615
 # The device's signature: SPX256f's length.
 SS_SIG = 49856
-# The UTF-8 automaton (successor_stream.rs, utf8): a state s is held as g^(256 s), so P0 (a character that is not
-# white space read, between characters) is 1 and U0 (none read, between characters) g^2048.
-# Its tables: the state after a byte b in state s, g^(256 s'), at g^(256 s + b); whether a byte begins a character
-# (g, else 1: a continuation byte), at g^b.
-SS_TT = SS_TT_PLACEHOLDER
-SS_LEAD = SS_LEAD_PLACEHOLDER
 # The constants block: the stream of a plain BLAKE3, the streams the address, the chain tip, the operation digest
-# and the policy commit begin from (each after its tag and zero byte), eight zero cells, then the automaton's
-# tables.
+# and the policy commit begin from (each after its tag and zero byte), eight zero cells.
 SK_E0 = 0
 SK_ADDR0 = 48
 SK_TIP0 = 96
 SK_OPD0 = 144
 SK_POL0 = 192
 SK_Z = 240
-SK_TT = 248
-SK_LEAD = 4856
-# Research build: the streams escrow terms' inner digest and their address begin from (5112..5160 unused).
-SK_ESC0 = 5160
-SK_ADT0 = 5208
-SS_KB = 5256
+# Research build: the streams escrow terms' inner digest and their address begin from.
+SK_ESC0 = 248
+SK_ADT0 = 296
+SS_KB = 344
 SS_ESC0 = SS_ESC0_PLACEHOLDER
 SS_ADT0 = SS_ADT0_PLACEHOLDER
 # Research build: the streams the digests a SoFi head's step computes of its bytes begin from (econ.rs, sofi_values
@@ -238,14 +210,6 @@ SS_ADDR0 = SS_ADDR0_PLACEHOLDER
 SS_TIP0 = SS_TIP0_PLACEHOLDER
 SS_OPD0 = SS_OPD0_PLACEHOLDER
 SS_POL0 = SS_POL0_PLACEHOLDER
-# A state's digest: BLAKE3 of the tag's two cells (H(DSM/economic-proof/successor-stream/state/v2 || 0)), the
-# state's cells (a stream's pointer as zero) and the four streams' cells, the address's first.
-SS_DW = 2 + SS_STD + 4 * SS_SW
-SS_STATE0 = SS_STATE0_PLACEHOLDER
-SS_STATE1 = SS_STATE1_PLACEHOLDER
-# The digest of the state before the evidence's first byte.
-SS_START0 = SS_START0_PLACEHOLDER
-SS_START1 = SS_START1_PLACEHOLDER
 # The three facts' tags (facts.rs: successor, credit_successor, faucet_successor), each H(tag || 0).
 SS_KSUCC0 = SS_KSUCC0_PLACEHOLDER
 SS_KSUCC1 = SS_KSUCC1_PLACEHOLDER
@@ -253,14 +217,9 @@ SS_KCSUCC0 = SS_KCSUCC0_PLACEHOLDER
 SS_KCSUCC1 = SS_KCSUCC1_PLACEHOLDER
 SS_KFSUCC0 = SS_KFSUCC0_PLACEHOLDER
 SS_KFSUCC1 = SS_KFSUCC1_PLACEHOLDER
-# Research build: a creation's successor fact's tag and the anchored policy fact's (facts.rs, create_successor,
-# anchored_policy), each H(tag || 0); the constant a policy read's first segment starts from.
+# Research build: a creation's successor fact's tag (facts.rs, create_successor), H(tag || 0).
 SS_KCREATE0 = SS_KCREATE0_PLACEHOLDER
 SS_KCREATE1 = SS_KCREATE1_PLACEHOLDER
-SS_KPOL0 = SS_KPOL0_PLACEHOLDER
-SS_KPOL1 = SS_KPOL1_PLACEHOLDER
-SS_PSTART0 = SS_PSTART0_PLACEHOLDER
-SS_PSTART1 = SS_PSTART1_PLACEHOLDER
 # Research build: the SoFi successor fact's tag (facts.rs, sofi_successor), H(tag || 0); the two pre-rooted commits
 # (econ.rs, PRE_ROOTED), whose funded tokens carry no policy.
 SS_KSOFI0 = SS_KSOFI0_PLACEHOLDER
@@ -1028,81 +987,10 @@ def ss_takel(src, x, ln):
     return oc, jn, em
 
 
-@inline
-def ss_u16(w, k: Const):
-    # g^n for the big-endian u16 at bytes k, k + 1 of the cell whose bytes w holds (ss_bytes).
-    return w[k + 1] * ss_p256(w[k])
-
-
-def ss_flags(fl):
-    # The flags g^f (f < 8) as their three bits, each 1 or g: the burn flag, the transferable flag, the allowlist flag.
-    b = StackBuf(3)
-    hint_decompose_digits_exponent(b, fl, 3, 3, 1, 0)
-    assert log(b[0]) < 2
-    assert log(b[1]) < 2
-    assert log(b[2]) < 2
-    assert b[0] * b[1] * b[1] * b[2] * b[2] * b[2] * b[2] == fl
-    return b[0], b[1], b[2]
-
-
-def ss_polfin(src, s, pst, pf, pend, found):
-    # The carried policy is read to its end: Core's moved_token_policy requires its bytes to hash to the operation's
-    # policy_commit (TokenPolicyNotTheToken); then a transfer's arm requires it transferable (TokenNotTransferable).
-    # The policy's stream takes its bytes up to its end here; its digest is the policy's. Answers what the next step
-    # reads, and the policy's stream. A burn's policy is never parsed: a burn is read in a payment's one proof
-    # alone (ss_len, SR_PAID), and whether its token may burn is Core's own check.
-    #
-    # Research build: an anchored policy (the policy mode, verify_genesis_release) re-hashes to the commit the same
-    # way ("policy bytes do not re-hash"), and admits its creator's device to issuance (admits_issuance_to): no
-    # allowlist, or one of its ids is the device (found, 1 once ss_hit has read it). Its read ends here.
-    #
-    # Research build: a SoFi creation's funding policy (funded_tokens_permitted) is transferable
-    # (check_market_leg_permitted) as a transfer's is. SQ_ONL counts a market vault creation's two policies: 1 while
-    # the first is read (its commit SQ_PC), the second's following; 2 while the second is read (its commit SQ_RES).
-    # Answers the count after the policy too. The policy's stream is pst, taking its bytes from pf (the state's own,
-    # or after a piece that ends the policy, ss_piece's, having taken them to the piece's end).
-    pl = ss_flush(pst, src, pf, pend)
-    d = ss_final(pl)
-    onl = s[GEN ** SQ_ONL]
-    cm = StackBuf(2)
-    if onl == 2:
-        cm[0] = s[GEN ** SQ_RES]
-        cm[1] = s[GEN ** (SQ_RES + 1)]
-    else:
-        cm[0] = s[GEN ** SQ_PC]
-        cm[1] = s[GEN ** (SQ_PC + 1)]
-    assert d[0] == cm[0]
-    assert d[1] == cm[1]
-    burn, move, allow = ss_flags(s[GEN ** SQ_FLG])
-    nx = StackBuf(2)
-    kind = s[GEN ** SQ_KIND]
-    if kind == SS_KPOLICY:
-        if allow == GEN:
-            assert found == 1
-        nx[0] = GEN ** SA_PDONE
-        nx[1] = onl
-    else:
-        assert move == GEN
-        if onl == 1:
-            nx[0] = GEN ** SA_POLLEN
-            nx[1] = 2
-        else:
-            nx[0] = GEN ** SA_SIGLEN
-            nx[1] = onl
-    return nx[0], pl, nx[1]
-
-
-@inline
-def ss_dfa_ok(d):
-    # A text that is valid UTF-8 ends between characters: the automaton in P0 or U0.
-    assert (d + 1) * (d + GEN ** 2048) == 0
-    return
-
-
 def ss_msgend(src, s, t, p2, od, odf):
     # A burn's message is read: the operation ends with it, and the operation digest is its stream's digest (the
-    # stream od, taking its bytes from odf). That it is UTF-8 (get_str) is the caller's: ss_text's, or, in a
-    # transition's one proof, Core's own check of the current operation.
+    # stream od, taking its bytes from odf). That it is UTF-8 (get_str) is Core's own check of the current
+    # operation.
     ope = s[GEN ** SQ_OPE]
     assert p2 == ope
     od1 = ss_flush(od, src, odf, ope)
@@ -1335,13 +1223,12 @@ def ss_amount(src, kb, s, t):
     return 1
 
 
-def ss_len(src, kb, s, t, k: Const, ns):
+def ss_len(src, kb, s, t, k: Const):
     # The four length bytes (little-endian) of the carried policy (k 0), of the operation's own signature field
-    # (k 1), of a burn's or a creation's token id (k 2) or of a burn's message (k 3): a length within the operation. The policy is not
-    # empty (parse_token_policy takes no empty policy) and its parse begins; a run of the others' bytes begins, or,
-    # empty, has ended.
+    # (k 1), of a burn's or a creation's token id (k 2) or of a burn's message (k 3): a length within the operation. A run of its
+    # bytes begins, or, empty, has ended.
     #
-    # Research build: in a transition's one proof (ns 1, ec_transition) no token policy is parsed: a transfer's or a
+    # Research build: no token policy is parsed: a transfer's or a
     # burn's carried policy, or a SoFi vault creation's funding policies. Whether the token may move, and whether a
     # policy re-hashes to its commit, is Core's own check of the current operation (moved_token_policy,
     # funded_tokens_permitted), and the claim's signature covers the operation. Its bytes are a run the decode does
@@ -1367,39 +1254,22 @@ def ss_len(src, kb, s, t, k: Const, ns):
     n = w[0] * ss_p256(w[1] * y)
     ss_le(p2 * n, ope)
     if const(k == 0):
-        if ns == 1:
-            # A transfer's or a burn's: its signature field's length, or a burn's message's, follows the run. A SoFi
-            # vault creation's funding policy: the second's length, or the signature field's (ss_piece).
-            kd = s[GEN ** SQ_KIND]
-            assert (kd + 39) * (kd + 5) * (kd + 35) * (kd + 38) == 0
-            if n == 1:
-                assert (kd + 39) * (kd + 5) == 0
-                nx = StackBuf(1)
-                if kd == 5:
-                    nx[0] = GEN ** SA_MSGLEN
-                else:
-                    nx[0] = GEN ** SA_SIGLEN
-                ss_ctl(t, p2, nx[0], last, ope, 1, 1)
+        # A transfer's or a burn's: its signature field's length, or a burn's message's, follows the run. A SoFi
+        # vault creation's funding policy: the second's length, or the signature field's (ss_piece).
+        kd = s[GEN ** SQ_KIND]
+        assert (kd + 39) * (kd + 5) * (kd + 35) * (kd + 38) == 0
+        if n == 1:
+            assert (kd + 39) * (kd + 5) == 0
+            nx = StackBuf(1)
+            if kd == 5:
+                nx[0] = GEN ** SA_MSGLEN
             else:
-                ss_ctl(t, p2, GEN ** SA_RUN, last, ope, n, GEN ** SR_PAID)
-            ss_same(s, t)
-            ss_keep(s, t, 0, 0, 0, 0)
+                nx[0] = GEN ** SA_SIGLEN
+            ss_ctl(t, p2, nx[0], last, ope, 1, 1)
         else:
-            # The policy's digest begins; the operation digest goes on taking the bytes. Its parse begins afresh
-            # (successor_stream.rs, Parse::default): each policy is parsed on its own (parse_token_policy, its signer
-            # keys distinct within its own signer set, creator_and_signers), so the keys' fingerprints are this policy's
-            # alone. A market vault creation's second funding policy may name a key its first names (one owner's two
-            # tokens); a key twice within one policy is still refused at the key's end (ss_key).
-            assert n != 1
-            ss_ctl(t, p2, GEN ** SA_PHEAD, last, ope, 1, 1)
-            ss_strs(t, s[GEN ** SQ_TIPF], s[GEN ** SQ_ODF], p2, s[GEN ** SQ_TIP], s[GEN ** SQ_OD], kb * GEN ** SK_POL0)
-            t[GEN ** SQ_PEND] = p2 * n
-            for i in unroll(SQ_FLG, SQ_ACC):
-                t[GEN ** i] = 1
-            t[GEN ** SQ_ACC] = 0
-            for i in unroll(0, 16):
-                t[GEN ** (SQ_FP + i)] = 0
-            ss_keep(s, t, SQ_PEND, SQ_ADF, 0, 0)
+            ss_ctl(t, p2, GEN ** SA_RUN, last, ope, n, GEN ** SR_PAID)
+        ss_same(s, t)
+        ss_keep(s, t, 0, 0, 0, 0)
     if const(k == 1):
         if n == 1:
             ss_ctl(t, p2, GEN ** SA_OPEND, last, ope, 1, 1)
@@ -1421,18 +1291,15 @@ def ss_len(src, kb, s, t, k: Const, ns):
         ss_same(s, t)
         ss_keep(s, t, 0, 0, 0, 0)
     if const(k == 3):
-        # The message is a string: the UTF-8 automaton begins.
-        t[GEN ** SQ_DFA] = GEN ** 2048
-        t[GEN ** SQ_CHR] = 1
         if n == 1:
             od1 = ss_msgend(src, s, t, p2, s[GEN ** SQ_OD], s[GEN ** SQ_ODF])
             ss_ctl(t, p2, 1, last, ope, 1, 1)
             ss_strs(t, s[GEN ** SQ_TIPF], 1, s[GEN ** SQ_POLF], s[GEN ** SQ_TIP], od1, s[GEN ** SQ_POL])
-            ss_keep(s, t, SQ_ODD, SQ_ODD + 2, SQ_DFA, SQ_CHR + 1)
+            ss_keep(s, t, SQ_ODD, SQ_ODD + 2, 0, 0)
         else:
             ss_ctl(t, p2, GEN ** SA_RUN, last, ope, n, GEN ** SR_MSG)
             ss_same(s, t)
-            ss_keep(s, t, SQ_DFA, SQ_CHR + 1, 0, 0)
+            ss_keep(s, t, 0, 0, 0, 0)
     return 1
 
 
@@ -1500,27 +1367,22 @@ def ss_gen(src, kb, s, t):
     return 1
 
 
-def ss_piece(src, kb, s, t, ns):
+def ss_piece(src, kb, s, t):
     # A piece of a run no byte of which the decode reads: the prover's count of its bytes, one at least and no more
     # than are left. Each stream that takes the run (the address, and of the tip, the operation digest and the
     # policy digest those taking bytes) takes its bytes up to the piece and then the piece itself, the piece's whole
     # chunks as hinted chaining values (ss_skip): none of its bytes is read, so only the chunks at its two ends are
     # compressed. Each then takes its bytes from the piece's end. When the piece ends the run: after the operation's
     # signature field its end follows; after the entropy or the encapsulated part the evidence's next field; after a
-    # burn's token id its policy commit, after a creation's its supply; after the allowlist's ids the policy ends.
+    # burn's token id its policy commit, after a creation's its supply.
     #
-    # Research build: in a transition's one proof (ns 1) a text is such a run too: a burn's message, a creation's
-    # name, symbol and metadata. That each is UTF-8 (get_str) is Core's own check of the current operation, as the
-    # carried policy's parse is (ss_len); the bytes are hashed by the digests that take them and read by nothing.
+    # Research build: a text is such a run too: a burn's message, a creation's name, symbol and metadata. That each
+    # is UTF-8 (get_str) is Core's own check of the current operation, as the carried policy's parse is (ss_len); the
+    # bytes are hashed by the digests that take them and read by nothing.
     p = s[1]
     run = s[GEN ** SQ_RUN]
     rk = s[GEN ** SQ_RK]
     assert s[GEN ** SQ_AT] == GEN ** SA_RUN
-    # Not a run whose bytes the parse reads: a signer key, or a policy's text; outside a transition's one proof, no
-    # text at all.
-    assert (rk + GEN ** SR_KEY) * (rk + GEN ** SR_TICK) * (rk + GEN ** SR_ALIAS) * (rk + GEN ** SR_DESC) * (rk + GEN ** SR_ICON) != 0
-    if ns == 0:
-        assert (rk + GEN ** SR_MSG) * (rk + GEN ** SR_NAME) * (rk + GEN ** SR_SYM) * (rk + GEN ** SR_META) != 0
     tk = hint_witness("ss_take")
     ss_le(GEN, tk)
     ss_le(tk, run)
@@ -1549,7 +1411,7 @@ def ss_piece(src, kb, s, t, ns):
     # The count of a market vault creation's funding policies after this piece (SQ_ONL), written once on each path.
     on = s[GEN ** SQ_ONL]
     # The operation digest, its stream and where it takes from: as they were, but where a message's last piece ends
-    # the operation (research build, ns 1).
+    # the operation (research build).
     me = StackBuf(1)
     if r2 == 1:
         if rk == GEN ** SR_MSG:
@@ -1570,63 +1432,56 @@ def ss_piece(src, kb, s, t, ns):
         t[GEN ** (SQ_ODD + 1)] = s[GEN ** (SQ_ODD + 1)]
     if r2 == 1:
         c[1] = 1
-        if rk == GEN ** SR_IDS:
-            nx, pl, on2 = ss_polfin(src, s, sf[6], sf[2], p2, s[GEN ** SQ_RES])
-            c[0] = nx
-            c[2] = 1
-            c[3] = pl
-            c[4] = on2
+        c[2] = sf[2]
+        c[3] = sf[6]
+        if rk == GEN ** SR_OPSIG:
+            c[0] = GEN ** SA_OPEND
+            c[4] = on
         else:
-            c[2] = sf[2]
-            c[3] = sf[6]
-            if rk == GEN ** SR_OPSIG:
-                c[0] = GEN ** SA_OPEND
+            if rk == GEN ** SR_TID:
                 c[4] = on
-            else:
-                if rk == GEN ** SR_TID:
-                    c[4] = on
-                    if s[GEN ** SQ_KIND] == 20:
-                        c[0] = GEN ** SA_AMOUNT
-                    else:
-                        c[0] = GEN ** SA_PC
+                if s[GEN ** SQ_KIND] == 20:
+                    c[0] = GEN ** SA_AMOUNT
                 else:
-                    if rk == GEN ** SR_PAID:
-                        # A policy not parsed: after a burn's its message's length follows; after a market vault
-                        # creation's first of two funding policies, the second's length (SQ_ONL 1, then 2, as
-                        # ss_polfin counts them); else the signature field's.
-                        pk = s[GEN ** SQ_KIND]
-                        if pk == 5:
-                            c[0] = GEN ** SA_MSGLEN
-                            c[4] = on
-                        else:
-                            if (pk + 35) * (pk + 38) == 0:
-                                if on == 1:
-                                    c[0] = GEN ** SA_POLLEN
-                                    c[4] = 2
-                                else:
-                                    c[0] = GEN ** SA_SIGLEN
-                                    c[4] = on
+                    c[0] = GEN ** SA_PC
+            else:
+                if rk == GEN ** SR_PAID:
+                    # A policy not parsed: after a burn's its message's length follows; after a market vault
+                    # creation's first of two funding policies, the second's length (SQ_ONL 1, then 2); else
+                    # the signature field's.
+                    pk = s[GEN ** SQ_KIND]
+                    if pk == 5:
+                        c[0] = GEN ** SA_MSGLEN
+                        c[4] = on
+                    else:
+                        if (pk + 35) * (pk + 38) == 0:
+                            if on == 1:
+                                c[0] = GEN ** SA_POLLEN
+                                c[4] = 2
                             else:
                                 c[0] = GEN ** SA_SIGLEN
                                 c[4] = on
-                    else:
-                        c[4] = on
-                        # Research build (ns 1): a text not parsed. A message ends the operation: the operation
-                        # digest is its stream's digest. A creation's name is followed by its symbol's length, its
-                        # symbol by its decimals, its metadata by the signature field's length.
-                        if rk == GEN ** SR_MSG:
-                            c[0] = 1
                         else:
-                            if rk == GEN ** SR_NAME:
-                                c[0] = GEN ** SA_SYMLEN
+                            c[0] = GEN ** SA_SIGLEN
+                            c[4] = on
+                else:
+                    c[4] = on
+                    # Research build: a text not parsed. A message ends the operation: the operation
+                    # digest is its stream's digest. A creation's name is followed by its symbol's length, its
+                    # symbol by its decimals, its metadata by the signature field's length.
+                    if rk == GEN ** SR_MSG:
+                        c[0] = 1
+                    else:
+                        if rk == GEN ** SR_NAME:
+                            c[0] = GEN ** SA_SYMLEN
+                        else:
+                            if rk == GEN ** SR_SYM:
+                                c[0] = GEN ** SA_DECMETA
                             else:
-                                if rk == GEN ** SR_SYM:
-                                    c[0] = GEN ** SA_DECMETA
+                                if rk == GEN ** SR_META:
+                                    c[0] = GEN ** SA_SIGLEN
                                 else:
-                                    if rk == GEN ** SR_META:
-                                        c[0] = GEN ** SA_SIGLEN
-                                    else:
-                                        c[0] = 1
+                                    c[0] = 1
     else:
         c[0] = GEN ** SA_RUN
         c[1] = rk
@@ -1638,55 +1493,6 @@ def ss_piece(src, kb, s, t, ns):
     t[GEN ** SQ_ONL] = c[4]
     ss_keep3(s, t, SQ_ODD, SQ_ODD + 2, SQ_ONL, SQ_ONL + 1, SQ_ADF, SQ_AD + 1)
     return 1
-
-
-def ss_utf(u, d, kb, n: Const):
-    # The first n bytes of the cell u through the UTF-8 automaton from the state d (g^(256 s)): the state after them.
-    w = ss_bytes(u)
-    tt = kb * GEN ** SK_TT
-    dd = d
-    for k in unroll(0, n):
-        dd = tt[dd * w[k]]
-    return dd
-
-
-def ss_utfc(u, d, c, kb, n: Const):
-    # ss_utf, and the characters counted (c = g^m): one more for each byte that begins one.
-    w = ss_bytes(u)
-    tt = kb * GEN ** SK_TT
-    cl = kb * GEN ** SK_LEAD
-    dd = d
-    cc = c
-    for k in unroll(0, n):
-        dd = tt[dd * w[k]]
-        cc = cc * cl[w[k]]
-    return dd, cc
-
-
-def ss_utfs(o, jn, em, d0, kb):
-    # The bytes of the cells o (jn = g^J of them, the last holding e bytes, em = g^(e - 1)) through the automaton.
-    jm = jn / GEN
-    ds = HeapBuf(jn)
-    ds[1] = d0
-    for jg in mul_range(1, jm):
-        ds[jg * GEN] = ss_utf(o[jg], ds[jg], kb, 16)
-    dl = match(log(em), range(0, 16), lambda e: ss_utf(o[jm], ds[jm], kb, e + 1))
-    return dl
-
-
-def ss_utfsc(o, jn, em, d0, c0, kb):
-    # ss_utfs, counting characters (the ticker's).
-    jm = jn / GEN
-    ds = HeapBuf(jn)
-    cs = HeapBuf(jn)
-    ds[1] = d0
-    cs[1] = c0
-    for jg in mul_range(1, jm):
-        d2, c2 = ss_utfc(o[jg], ds[jg], cs[jg], kb, 16)
-        ds[jg * GEN] = d2
-        cs[jg * GEN] = c2
-    dl, cn = match(log(em), range(0, 16), lambda e: ss_utfc(o[jm], ds[jm], cs[jm], kb, e + 1))
-    return dl, cn
 
 
 def ss_head_of(u, n: Const):
@@ -1702,358 +1508,11 @@ def ss_head_of(u, n: Const):
     return lo + Y_TOWER * hi
 
 
-def ss_text(src, kb, s, t):
-    # A piece of a text the parse reads byte by byte (the ticker, the alias, the description, the icon, a burn's
-    # message, a creation's name, symbol and metadata): at most 65,536 bytes, one at least and no more than are left, through the UTF-8 automaton. When the
-    # piece ends the text: each is valid UTF-8 (str::from_utf8, get_str); the ticker has two to eight characters,
-    # the alias one that is not white space (not blank under str::trim). A message ends the operation.
-    p = s[1]
-    run = s[GEN ** SQ_RUN]
-    rk = s[GEN ** SQ_RK]
-    last = s[GEN ** SQ_LAST]
-    ope = s[GEN ** SQ_OPE]
-    assert s[GEN ** SQ_AT] == GEN ** SA_RUN
-    assert (rk + GEN ** SR_MSG) * (rk + GEN ** SR_TICK) * (rk + GEN ** SR_ALIAS) * (rk + GEN ** SR_DESC) * (rk + GEN ** SR_ICON) * (rk + GEN ** SR_NAME) * (rk + GEN ** SR_SYM) * (rk + GEN ** SR_META) == 0
-    tk = hint_witness("ss_take")
-    ss_le(GEN, tk)
-    ss_le(tk, run)
-    r2 = run / tk
-    p2 = p * tk
-    o, jn, em = ss_takel(src, p, tk)
-    # Characters are counted in the ticker alone (its length is two to eight of them); the other texts need only be
-    # UTF-8, the alias not blank.
-    dc = StackBuf(2)
-    if rk == GEN ** SR_TICK:
-        d1, c1 = ss_utfsc(o, jn, em, s[GEN ** SQ_DFA], s[GEN ** SQ_CHR], kb)
-        dc[0] = d1
-        dc[1] = c1
-    else:
-        dc[0] = ss_utfs(o, jn, em, s[GEN ** SQ_DFA], kb)
-        dc[1] = s[GEN ** SQ_CHR]
-    dl = dc[0]
-    cn = dc[1]
-    t[GEN ** SQ_DFA] = dl
-    t[GEN ** SQ_CHR] = cn
-    if r2 == 1:
-        if rk == GEN ** SR_MSG:
-            ss_dfa_ok(dl)
-            od1 = ss_msgend(src, s, t, p2, s[GEN ** SQ_OD], s[GEN ** SQ_ODF])
-            ss_ctl(t, p2, 1, last, ope, 1, 1)
-            ss_strs(t, s[GEN ** SQ_TIPF], 1, s[GEN ** SQ_POLF], s[GEN ** SQ_TIP], od1, s[GEN ** SQ_POL])
-            ss_keep(s, t, SQ_ODD, SQ_ODD + 2, SQ_DFA, SQ_CHR + 1)
-        else:
-            nx = StackBuf(1)
-            if rk == GEN ** SR_TICK:
-                ss_dfa_ok(dl)
-                assert log(cn / GEN ** 2) < 7
-                nx[0] = GEN ** SA_PALIAS
-            else:
-                if rk == GEN ** SR_ALIAS:
-                    assert dl == 1
-                    nx[0] = GEN ** SA_PDEC
-                else:
-                    ss_dfa_ok(dl)
-                    if rk == GEN ** SR_DESC:
-                        nx[0] = GEN ** SA_PICON
-                    else:
-                        if rk == GEN ** SR_ICON:
-                            nx[0] = GEN ** SA_PALLOW
-                        else:
-                            # A creation's name, then its symbol, then its metadata (get_str: UTF-8).
-                            if rk == GEN ** SR_NAME:
-                                nx[0] = GEN ** SA_SYMLEN
-                            else:
-                                if rk == GEN ** SR_SYM:
-                                    nx[0] = GEN ** SA_DECMETA
-                                else:
-                                    nx[0] = GEN ** SA_SIGLEN
-            ss_ctl(t, p2, nx[0], last, ope, 1, 1)
-            ss_same(s, t)
-            ss_keep(s, t, SQ_DFA, SQ_CHR + 1, 0, 0)
-    else:
-        ss_ctl(t, p2, GEN ** SA_RUN, last, ope, r2, rk)
-        ss_same(s, t)
-        ss_keep(s, t, SQ_DFA, SQ_CHR + 1, 0, 0)
-    return 1
-
-
-def ss_keysum(o, jn, em, a0, r, r2):
-    # The key's Horner sum a0 after the bytes of the cells o (as ss_utfs) at r, over its 16-byte chunks (the last
-    # zero-padded), each chunk the cell of its bytes. A piece that does not end the key (r2, the bytes left after
-    # it, g^0 when it ends the key) is whole chunks, so every piece starts at a chunk of the key and the sum is the
-    # same however the key is cut.
-    jm = jn / GEN
-    acc = HeapBuf(jn)
-    acc[1] = a0
-    for jg in mul_range(1, jm):
-        acc[jg * GEN] = acc[jg] * r + o[jg]
-    lc = StackBuf(1)
-    if r2 == 1:
-        lc[0] = match(log(em), range(0, 16), lambda e: ss_head_of(o[jm], e + 1))
-    else:
-        assert em == GEN ** 15
-        lc[0] = o[jm]
-    return acc[jm] * r + lc[0]
-
-
-def ss_key(src, kb, s, t):
-    # A piece of a signer key: at most 65,536 bytes, one at least and no more than are left, into the key's Horner
-    # sum at r, the policy commit's first cell. When the piece ends the key, its fingerprint (successor_stream.rs,
-    # fingerprint: the sum, plus g^len r^65536) differs from every fingerprint kept of this policy's keys (ss_len
-    # begins each policy with none kept; parse_token_policy refuses a signer set with a key twice; a key's bytes,
-    # and so its fingerprint, differ from another key's but with probability 2^-112 at the commit, which the
-    # policy's bytes fix), and is kept first.
-    p = s[1]
-    run = s[GEN ** SQ_RUN]
-    rk = s[GEN ** SQ_RK]
-    last = s[GEN ** SQ_LAST]
-    ope = s[GEN ** SQ_OPE]
-    assert s[GEN ** SQ_AT] == GEN ** SA_RUN
-    assert rk == GEN ** SR_KEY
-    tk = hint_witness("ss_take")
-    ss_le(GEN, tk)
-    ss_le(tk, run)
-    r2 = run / tk
-    p2 = p * tk
-    o, jn, em = ss_takel(src, p, tk)
-    r = s[GEN ** SQ_PC]
-    an = ss_keysum(o, jn, em, s[GEN ** SQ_ACC], r, r2)
-    t[GEN ** SQ_ACC] = an
-    if r2 == 1:
-        r16 = r
-        for i in unroll(0, 16):
-            r16 = r16 * r16
-        f = an + s[GEN ** SQ_KLEN] * r16
-        pr = 1
-        for i in unroll(0, 16):
-            pr = pr * (f + s[GEN ** (SQ_FP + i)])
-        assert pr != 0
-        t[GEN ** SQ_FP] = f
-        for i in unroll(1, 16):
-            t[GEN ** (SQ_FP + i)] = s[GEN ** (SQ_FP + i - 1)]
-        k2 = s[GEN ** SQ_KEYS] / GEN
-        t[GEN ** SQ_KEYS] = k2
-        nx = StackBuf(1)
-        if k2 == 1:
-            nx[0] = GEN ** SA_PTICK
-        else:
-            nx[0] = GEN ** SA_PKEY
-        ss_ctl(t, p2, nx[0], last, ope, 1, 1)
-        ss_same(s, t)
-        ss_keep(s, t, SQ_KEYS, SQ_KEYS + 1, SQ_ACC, SQ_FP + 16)
-    else:
-        ss_ctl(t, p2, GEN ** SA_RUN, last, ope, r2, rk)
-        ss_same(s, t)
-        ss_keep(s, t, SQ_ACC, SQ_ACC + 1, 0, 0)
-    return 1
-
-
-def ss_phead(src, kb, s, t):
-    # The carried policy's head (parse_token_policy): TokenPolicyV3's one field, its key 0a and the blob's length,
-    # minimal (ss_head), the blob running to the policy's end and not empty; then the blob's version 3, kind 0
-    # (fungible), class 0 (native), its flags (no bit but the burn, transferable and allowlist flags) and its rule:
-    # 0 all at creation, 1 faucet.
-    p = s[1]
-    pend = s[GEN ** SQ_PEND]
-    assert s[GEN ** SQ_AT] == GEN ** SA_PHEAD
-    o, jn, em = ss_take(src, p, GEN ** 16, 1)
-    key, ln, hb, pat = ss_head(o[1])
-    assert key == 10
-    body = p * hb
-    assert ln != 1
-    assert body * ln == pend
-    p2 = body * GEN ** 5
-    ss_le(p2, pend)
-    h, hn, he = ss_take(src, body, GEN ** 5, 1)
-    w = ss_bytes(h[1])
-    assert w[16] == 3
-    assert w[17] == 0
-    assert w[18] == 0
-    assert log(w[3]) < 8
-    assert log(w[4]) < 2
-    t[GEN ** SQ_FLG] = w[3]
-    if s[GEN ** SQ_KIND] == SS_KPOLICY:
-        # Research build: an anchored policy releases its supply at creation (verify_genesis_release:
-        # Release::AllAtCreation, else "the token's release rule does not release its supply at creation").
-        assert w[4] == 1
-    nx = StackBuf(1)
-    if w[4] == 1:
-        nx[0] = GEN ** SA_PRULE
-    else:
-        nx[0] = GEN ** SA_PTICK
-    ss_ctl(t, p2, nx[0], s[GEN ** SQ_LAST], s[GEN ** SQ_OPE], 1, 1)
-    ss_same(s, t)
-    ss_keep(s, t, SQ_FLG, SQ_FLG + 1, 0, 0)
-    return 1
-
-
-def ss_prule(src, kb, s, t):
-    # All at creation: the creator's genesis and device (64 bytes a carried policy's check does not read, an anchored
-    # policy's fact names), the threshold and the signer count, 1 <= threshold <= count <= 16.
-    p = s[1]
-    pend = s[GEN ** SQ_PEND]
-    assert s[GEN ** SQ_AT] == GEN ** SA_PRULE
-    p2 = p * GEN ** 66
-    ss_le(p2, pend)
-    o, jn, em = ss_take(src, p * GEN ** 64, GEN ** 2, 1)
-    w = ss_bytes(o[1])
-    th = w[0]
-    ct = w[1]
-    assert log(ct / GEN) < 16
-    assert log(th / GEN) < 16
-    ss_le(th, ct)
-    t[GEN ** SQ_KEYS] = ct
-    ss_ctl(t, p2, GEN ** SA_PKEY, s[GEN ** SQ_LAST], s[GEN ** SQ_OPE], 1, 1)
-    ss_same(s, t)
-    if s[GEN ** SQ_KIND] == SS_KPOLICY:
-        # Research build: an anchored policy's creator, its genesis and device, which its fact names (the step
-        # owing it compares them with its register's).
-        g, gn, ge = ss_take(src, p, GEN ** 64, 1)
-        t[GEN ** SQ_TOG] = g[1]
-        t[GEN ** (SQ_TOG + 1)] = g[GEN]
-        t[GEN ** SQ_TOD] = g[GEN ** 2]
-        t[GEN ** (SQ_TOD + 1)] = g[GEN ** 3]
-        ss_keep(s, t, SQ_KEYS, SQ_KEYS + 1, SQ_TOD, SQ_TOG + 2)
-    else:
-        ss_keep(s, t, SQ_KEYS, SQ_KEYS + 1, 0, 0)
-    return 1
-
-
-def ss_pkey(src, kb, s, t):
-    # A signer key's length (u16, big-endian), not zero, the key within the policy: its run begins.
-    p = s[1]
-    pend = s[GEN ** SQ_PEND]
-    assert s[GEN ** SQ_AT] == GEN ** SA_PKEY
-    p2 = p * GEN ** 2
-    o, jn, em = ss_take(src, p, GEN ** 2, 1)
-    w = ss_bytes(o[1])
-    gn = ss_u16(w, 0)
-    assert gn != 1
-    ss_le(p2 * gn, pend)
-    t[GEN ** SQ_KLEN] = gn
-    t[GEN ** SQ_ACC] = 0
-    ss_ctl(t, p2, GEN ** SA_RUN, s[GEN ** SQ_LAST], s[GEN ** SQ_OPE], gn, GEN ** SR_KEY)
-    ss_same(s, t)
-    ss_keep(s, t, SQ_KLEN, SQ_ACC + 1, 0, 0)
-    return 1
-
-
-def ss_ptext(src, kb, s, t, k: Const):
-    # The length of a text of the policy and what is read with it: the ticker's (k 0, one byte), the alias's (k 1),
-    # the decimals, the supply and the description's length (k 2: the decimals at most 18, the supply, 16 bytes
-    # big-endian, not zero), the icon's (k 3). The text lies within the policy and its automaton begins; the ticker
-    # and the alias are not empty (a ticker of no character, an alias of none, does not parse), and an empty
-    # description or icon is read.
-    p = s[1]
-    pend = s[GEN ** SQ_PEND]
-    gl = StackBuf(2)
-    pm = StackBuf(1)
-    if const(k != 2):
-        pm[0] = 0
-    if const(k == 0):
-        assert s[GEN ** SQ_AT] == GEN ** SA_PTICK
-        o, jn, em = ss_take(src, p, GEN, 1)
-        w = ss_bytes(o[1])
-        gl[0] = w[0]
-        gl[1] = p * GEN
-    if const(k == 1):
-        assert s[GEN ** SQ_AT] == GEN ** SA_PALIAS
-        o, jn, em = ss_take(src, p, GEN ** 2, 1)
-        w = ss_bytes(o[1])
-        gl[0] = ss_u16(w, 0)
-        gl[1] = p * GEN ** 2
-    if const(k == 2):
-        assert s[GEN ** SQ_AT] == GEN ** SA_PDEC
-        o, jn, em = ss_take(src, p, GEN ** 19, 1)
-        w = ss_bytes(o[1])
-        w2 = ss_bytes(o[GEN])
-        assert log(w[0]) < 19
-        # Bytes 1..15 of the first cell (its byte 0 taken off) and byte 0 of the second hold disjoint bits.
-        assert o[1] + w[16] + w2[16] != 0
-        gl[0] = ss_u16(w2, 1)
-        gl[1] = p * GEN ** 19
-        if s[GEN ** SQ_KIND] == SS_KPOLICY:
-            # Research build: an anchored policy's genesis supply fits one balance (verify_genesis_release: its high
-            # eight bytes zero) and is what its fact names: the low eight, big-endian, beginning a cell.
-            for j in unroll(1, 9):
-                assert w[j] == 1
-            v = 0
-            for j in unroll(0, 7):
-                v = v + w[16 + 9 + j] * GEN ** (8 * j)
-            t[GEN ** SQ_AMT] = v + w2[16] * GEN ** 56
-            pm[0] = 1
-        else:
-            pm[0] = 0
-    if const(k == 3):
-        assert s[GEN ** SQ_AT] == GEN ** SA_PICON
-        o, jn, em = ss_take(src, p, GEN ** 2, 1)
-        w = ss_bytes(o[1])
-        gl[0] = ss_u16(w, 0)
-        gl[1] = p * GEN ** 2
-    gn = gl[0]
-    p2 = gl[1]
-    ss_le(p2 * gn, pend)
-    t[GEN ** SQ_DFA] = GEN ** 2048
-    t[GEN ** SQ_CHR] = 1
-    if const(k // 2 == 0):
-        assert gn != 1
-        ss_ctl(t, p2, GEN ** SA_RUN, s[GEN ** SQ_LAST], s[GEN ** SQ_OPE], gn, GEN ** const(SR_TICK + k))
-    else:
-        if gn == 1:
-            ss_ctl(t, p2, GEN ** const(SA_PICON + k - 2), s[GEN ** SQ_LAST], s[GEN ** SQ_OPE], 1, 1)
-        else:
-            ss_ctl(t, p2, GEN ** SA_RUN, s[GEN ** SQ_LAST], s[GEN ** SQ_OPE], gn, GEN ** const(SR_TICK + k))
-    ss_same(s, t)
-    if pm[0] == 1:
-        ss_keep(s, t, SQ_DFA, SQ_CHR + 1, SQ_AMT, SQ_AMT + 1)
-    else:
-        ss_keep(s, t, SQ_DFA, SQ_CHR + 1, 0, 0)
-    return 1
-
-
-def ss_pallow(src, kb, s, t):
-    # The allowlist: its kind (0 none, its count 0; 1 inline, its count not 0) and its count (u16, big-endian); the
-    # allowlist flag set exactly when ids are carried; the ids (32 bytes each) end the blob. Their run begins, or,
-    # none, the policy has ended.
-    p = s[1]
-    pend = s[GEN ** SQ_PEND]
-    assert s[GEN ** SQ_AT] == GEN ** SA_PALLOW
-    o, jn, em = ss_take(src, p, GEN ** 3, 1)
-    w = ss_bytes(o[1])
-    assert log(w[0]) < 2
-    gc = ss_u16(w, 1)
-    burn, move, allow = ss_flags(s[GEN ** SQ_FLG])
-    if w[0] == 1:
-        assert gc == 1
-        assert allow == 1
-    else:
-        assert gc != 1
-        assert allow == GEN
-    g2 = gc * gc
-    g4 = g2 * g2
-    g8 = g4 * g4
-    g16 = g8 * g8
-    g32 = g16 * g16
-    p2 = p * GEN ** 3
-    assert p2 * g32 == pend
-    if gc == 1:
-        nx, pl, on2 = ss_polfin(src, s, s[GEN ** SQ_POL], s[GEN ** SQ_POLF], p2, s[GEN ** SQ_RES])
-        ss_ctl(t, p2, nx, s[GEN ** SQ_LAST], s[GEN ** SQ_OPE], 1, 1)
-        ss_strs(t, s[GEN ** SQ_TIPF], s[GEN ** SQ_ODF], 1, s[GEN ** SQ_TIP], s[GEN ** SQ_OD], pl)
-        t[GEN ** SQ_ONL] = on2
-    else:
-        ss_ctl(t, p2, GEN ** SA_RUN, s[GEN ** SQ_LAST], s[GEN ** SQ_OPE], g32, GEN ** SR_IDS)
-        ss_same(s, t)
-        t[GEN ** SQ_ONL] = s[GEN ** SQ_ONL]
-    ss_keep(s, t, SQ_ONL, SQ_ONL + 1, 0, 0)
-    return 1
-
-
 def ss_fee(src, kb, s, t):
     # Research build: a creation's fee, eight bytes little-endian, and its name's length (four, little-endian, a
     # length within the operation): semantic_write_set's CreateToken arm requires a supply (NoEconomicWriteSet) and
-    # the protocol's fee, TOKEN_CREATION_FEE_ERA (CreationFeeNotTheProtocols). The name's run begins, its automaton
-    # from U0, or, empty, the symbol's length follows.
+    # the protocol's fee, TOKEN_CREATION_FEE_ERA (CreationFeeNotTheProtocols). The name's run begins, or, empty, the
+    # symbol's length follows.
     p = s[1]
     ope = s[GEN ** SQ_OPE]
     last = s[GEN ** SQ_LAST]
@@ -2070,14 +1529,12 @@ def ss_fee(src, kb, s, t):
     n = w[8] * ss_p256(w[9] * y)
     p2 = p * GEN ** 12
     ss_le(p2 * n, ope)
-    t[GEN ** SQ_DFA] = GEN ** 2048
-    t[GEN ** SQ_CHR] = 1
     if n == 1:
         ss_ctl(t, p2, GEN ** SA_SYMLEN, last, ope, 1, 1)
     else:
         ss_ctl(t, p2, GEN ** SA_RUN, last, ope, n, GEN ** SR_NAME)
     ss_same(s, t)
-    ss_keep(s, t, SQ_DFA, SQ_CHR + 1, 0, 0)
+    ss_keep(s, t, 0, 0, 0, 0)
     return 1
 
 
@@ -2094,14 +1551,12 @@ def ss_symlen(src, kb, s, t):
     n = w[0] * ss_p256(w[1] * y)
     p2 = p * GEN ** 4
     ss_le(p2 * n, ope)
-    t[GEN ** SQ_DFA] = GEN ** 2048
-    t[GEN ** SQ_CHR] = 1
     if n == 1:
         ss_ctl(t, p2, GEN ** SA_DECMETA, last, ope, 1, 1)
     else:
         ss_ctl(t, p2, GEN ** SA_RUN, last, ope, n, GEN ** SR_SYM)
     ss_same(s, t)
-    ss_keep(s, t, SQ_DFA, SQ_CHR + 1, 0, 0)
+    ss_keep(s, t, 0, 0, 0, 0)
     return 1
 
 
@@ -2116,8 +1571,6 @@ def ss_decmeta(src, kb, s, t):
     o, jn, em = ss_take(src, p, GEN ** 16, 1)
     w = ss_bytes(o[1])
     assert log(w[1]) < 2
-    t[GEN ** SQ_DFA] = GEN ** 2048
-    t[GEN ** SQ_CHR] = 1
     if w[1] == 1:
         p2 = p * GEN ** 2
         ss_le(p2, ope)
@@ -2133,45 +1586,7 @@ def ss_decmeta(src, kb, s, t):
         else:
             ss_ctl(t, p6, GEN ** SA_RUN, last, ope, n, GEN ** SR_META)
     ss_same(s, t)
-    ss_keep(s, t, SQ_DFA, SQ_CHR + 1, 0, 0)
-    return 1
-
-
-def ss_hit(src, kb, s, t):
-    # Research build: in an anchored policy's allowlist (the policy mode), one id, 32 bytes at an id's start (the
-    # bytes left in the run a multiple of 32), equal to the creator's device: admits_issuance_to holds. The run goes
-    # on as a piece's (ss_piece); when the id is the last, the policy ends.
-    p = s[1]
-    run = s[GEN ** SQ_RUN]
-    assert s[GEN ** SQ_AT] == GEN ** SA_RUN
-    assert s[GEN ** SQ_RK] == GEN ** SR_IDS
-    assert s[GEN ** SQ_KIND] == SS_KPOLICY
-    dm = StackBuf(1)
-    hint_decompose_digits_exponent(dm, run, 21, 1, 16, 5)
-    m = dm[0]
-    assert log(m) < 65536
-    assert m != 1
-    m2 = m * m
-    m4 = m2 * m2
-    m8 = m4 * m4
-    m16 = m8 * m8
-    assert m16 * m16 == run
-    o, jn, em = ss_take(src, p, GEN ** 32, 1)
-    assert o[1] == s[GEN ** SQ_TOD]
-    assert o[GEN] == s[GEN ** (SQ_TOD + 1)]
-    p2 = p * GEN ** 32
-    r2 = run / GEN ** 32
-    t[GEN ** SQ_RES] = 1
-    if r2 == 1:
-        nx, pl, on2 = ss_polfin(src, s, s[GEN ** SQ_POL], s[GEN ** SQ_POLF], p2, 1)
-        ss_ctl(t, p2, nx, s[GEN ** SQ_LAST], s[GEN ** SQ_OPE], 1, 1)
-        ss_strs(t, s[GEN ** SQ_TIPF], s[GEN ** SQ_ODF], 1, s[GEN ** SQ_TIP], s[GEN ** SQ_OD], pl)
-        t[GEN ** SQ_ONL] = on2
-    else:
-        ss_ctl(t, p2, GEN ** SA_RUN, s[GEN ** SQ_LAST], s[GEN ** SQ_OPE], r2, GEN ** SR_IDS)
-        ss_same(s, t)
-        t[GEN ** SQ_ONL] = s[GEN ** SQ_ONL]
-    ss_keep(s, t, SQ_ONL, SQ_RES + 1, 0, 0)
+    ss_keep(s, t, 0, 0, 0, 0)
     return 1
 
 
@@ -2770,7 +2185,7 @@ def ss_scomp(src, kb, s, t):
     return 1
 
 
-def ss_steps(src, kb, sts, n, ns):
+def ss_steps(src, kb, sts, n):
     # n steps from the state at sts, each writing the next SS_STW cells on.
     for ig in mul_range(1, n):
         i2 = ig * ig
@@ -2783,7 +2198,7 @@ def ss_steps(src, kb, sts, n, ns):
         t = s * GEN ** SS_STW
         op = hint_witness("ss_op")
         assert log(op) < SS_NARMS
-        done = match(log(op), range(0, 7), lambda k: ss_ef(src, kb, s, t, k), range(7, 10), lambda k: ss_optag(src, kb, s, t, k - 7), range(10, 15), lambda k: ss_f32(src, kb, s, t, k - 10), range(15, 19), lambda k: ss_len(src, kb, s, t, k - 15, ns), range(19, 21), lambda k: ss_opend(src, kb, s, t, k - 19), range(21, 22), lambda k: ss_amount(src, kb, s, t), range(22, 23), lambda k: ss_gen(src, kb, s, t), range(23, 24), lambda k: ss_piece(src, kb, s, t, ns), range(24, 25), lambda k: ss_text(src, kb, s, t), range(25, 26), lambda k: ss_key(src, kb, s, t), range(26, 27), lambda k: ss_phead(src, kb, s, t), range(27, 28), lambda k: ss_prule(src, kb, s, t), range(28, 29), lambda k: ss_pkey(src, kb, s, t), range(29, 33), lambda k: ss_ptext(src, kb, s, t, k - 29), range(33, 34), lambda k: ss_pallow(src, kb, s, t), range(34, 35), lambda k: ss_optag(src, kb, s, t, 3), range(35, 36), lambda k: ss_fee(src, kb, s, t), range(36, 37), lambda k: ss_symlen(src, kb, s, t), range(37, 38), lambda k: ss_decmeta(src, kb, s, t), range(38, 39), lambda k: ss_hit(src, kb, s, t), range(39, 40), lambda k: ss_optag(src, kb, s, t, 4), range(40, 43), lambda k: ss_sofi(src, kb, s, t, k - 40), range(43, 44), lambda k: ss_sbr(src, kb, s, t), range(44, 45), lambda k: ss_sbranch(src, kb, s, t), range(45, 46), lambda k: ss_scomp(src, kb, s, t))
+        done = match(log(op), range(0, 7), lambda k: ss_ef(src, kb, s, t, k), range(7, 10), lambda k: ss_optag(src, kb, s, t, k - 7), range(10, 15), lambda k: ss_f32(src, kb, s, t, k - 10), range(15, 19), lambda k: ss_len(src, kb, s, t, k - 15), range(19, 21), lambda k: ss_opend(src, kb, s, t, k - 19), range(21, 22), lambda k: ss_amount(src, kb, s, t), range(22, 23), lambda k: ss_gen(src, kb, s, t), range(23, 24), lambda k: ss_piece(src, kb, s, t), range(24, 25), lambda k: ss_optag(src, kb, s, t, 3), range(25, 26), lambda k: ss_fee(src, kb, s, t), range(26, 27), lambda k: ss_symlen(src, kb, s, t), range(27, 28), lambda k: ss_decmeta(src, kb, s, t), range(28, 29), lambda k: ss_optag(src, kb, s, t, 4), range(29, 32), lambda k: ss_sofi(src, kb, s, t, k - 29), range(32, 33), lambda k: ss_sbr(src, kb, s, t), range(33, 34), lambda k: ss_sbranch(src, kb, s, t), range(34, 35), lambda k: ss_scomp(src, kb, s, t))
     return 1
 
 
@@ -2800,10 +2215,6 @@ def ss_consts():
         kb[GEN ** (SK_ADT0 + i)] = SS_ADT0[i]
     for i in unroll(0, 8):
         kb[GEN ** (SK_Z + i)] = 0
-    for i in unroll(0, 4608):
-        kb[GEN ** (SK_TT + i)] = SS_TT[i]
-    for i in unroll(0, 256):
-        kb[GEN ** (SK_LEAD + i)] = SS_LEAD[i]
     return kb
 
 
@@ -2813,37 +2224,6 @@ def ss_hash(kb, buf, n):
     st = ss_run(kb * GEN ** SK_E0, buf, GEN ** 16, n)
     d = ss_final(st)
     return d[0], d[1]
-
-
-def ss_digest(kb, s, ad):
-    # The digest of the state s with the address's stream ad (SS_DW cells): what binds the state a segment ends in
-    # to the state the next begins from. Every cell of the state and of its four streams is hashed: the state's first
-    # SS_STD cells, the address's stream ad (the state's last two cells, the address's own, are where it takes from,
-    # which at a segment's start is its position, and the stream, which is ad).
-    b = HeapBuf(SS_DW + 2)
-    b[1] = 0
-    b[GEN] = SS_STATE0
-    b[GEN ** 2] = SS_STATE1
-    for i in unroll(0, SS_STD):
-        if const(i == SQ_TIP):
-            b[GEN ** (3 + i)] = 0
-        elif const(i == SQ_OD):
-            b[GEN ** (3 + i)] = 0
-        elif const(i == SQ_POL):
-            b[GEN ** (3 + i)] = 0
-        else:
-            b[GEN ** (3 + i)] = s[GEN ** i]
-    tp = s[GEN ** SQ_TIP]
-    od = s[GEN ** SQ_OD]
-    pl = s[GEN ** SQ_POL]
-    for i in unroll(0, SS_SW):
-        b[GEN ** (3 + SS_STD + i)] = ad[GEN ** i]
-        b[GEN ** (3 + SS_STD + SS_SW + i)] = tp[GEN ** i]
-        b[GEN ** (3 + SS_STD + 2 * SS_SW + i)] = od[GEN ** i]
-        b[GEN ** (3 + SS_STD + 3 * SS_SW + i)] = pl[GEN ** i]
-    b[GEN ** (SS_DW + 1)] = 0
-    d0, d1 = ss_hash(kb, b, GEN ** (16 * SS_DW))
-    return d0, d1
 
 
 def ss_start(kb, s):
@@ -2875,107 +2255,13 @@ def ss_start(kb, s):
     return
 
 
-def ss_pstart(kb, s):
-    # Research build: the state before an anchored policy's first byte (the policy mode, verify_genesis_release):
-    # the policy's head next, the policy's digest taking its bytes from M's first evidence byte, no address, tip or
-    # operation digest taking any; the commit it must re-hash to and its end hinted (the end within what a storage
-    # node holds, the policy not empty). The commit and the end are checked where the policy ends (ss_polfin, its
-    # head's length), and the fact names the commit.
-    pc = StackBuf(2)
-    hint_witness(pc, "ss_pcommit")
-    pend = hint_witness("ss_pend")
-    ss_le(GEN ** (SS_M_OFF + 1), pend)
-    ss_le(pend, GEN ** SS_M_END)
-    for i in unroll(0, SS_STW):
-        if const(i == 0):
-            s[GEN ** i] = GEN ** SS_M_OFF
-        elif const(i == SQ_AT):
-            s[GEN ** i] = GEN ** SA_PHEAD
-        elif const(i == SQ_OPE):
-            s[GEN ** i] = pend
-        elif const(i == SQ_POLF):
-            s[GEN ** i] = GEN ** SS_M_OFF
-        elif const(i == SQ_PEND):
-            s[GEN ** i] = pend
-        elif const(i == SQ_ADF):
-            s[GEN ** i] = 1
-        elif const(i == SQ_AD):
-            s[GEN ** i] = kb * GEN ** SK_ADDR0
-        elif const(i // SQ_TIP == 0):
-            s[GEN ** i] = 1
-        elif const(i == SQ_TIP):
-            s[GEN ** i] = kb * GEN ** SK_TIP0
-        elif const(i == SQ_POL):
-            s[GEN ** i] = kb * GEN ** SK_POL0
-        elif const(i == SQ_OD):
-            s[GEN ** i] = kb * GEN ** SK_E0
-        elif const(i == SQ_KIND):
-            s[GEN ** i] = SS_KPOLICY
-        elif const(i == SQ_PC):
-            s[GEN ** i] = pc[0]
-        elif const(i == SQ_PC + 1):
-            s[GEN ** i] = pc[1]
-        elif const(((i + 256 - SQ_FLG) // 256) * (1 - (i + 256 - SQ_ACC) // 256) == 1):
-            s[GEN ** i] = 1
-        else:
-            s[GEN ** i] = 0
-    return
-
-
-def ss_pend(kb, f):
-    # Research build: an anchored policy's last segment's end: the policy is read to its end (ss_polfin), and the
-    # fact (facts.rs, anchored_policy) names its commit, its creator's genesis and device and its genesis supply.
-    fb = HeapBuf(12)
-    assert f[GEN ** SQ_AT] == GEN ** SA_PDONE
-    fb[1] = 0
-    fb[GEN] = SS_KPOL0
-    fb[GEN ** 2] = SS_KPOL1
-    fb[GEN ** 3] = f[GEN ** SQ_PC]
-    fb[GEN ** 4] = f[GEN ** (SQ_PC + 1)]
-    fb[GEN ** 5] = f[GEN ** SQ_TOG]
-    fb[GEN ** 6] = f[GEN ** (SQ_TOG + 1)]
-    fb[GEN ** 7] = f[GEN ** SQ_TOD]
-    fb[GEN ** 8] = f[GEN ** (SQ_TOD + 1)]
-    fb[GEN ** 9] = f[GEN ** SQ_AMT]
-    fb[GEN ** 10] = 0
-    fb[GEN ** 11] = 0
-    d0, d1 = ss_hash(kb, fb, GEN ** 160)
-    return d0, d1
-
-
-def ss_close(src, f, fs, x1):
-    # The state a segment ends in, at fs: the state f after its last step, each stream that is taking bytes having
-    # taken them up to the segment's end x1, and taking them from there.
-    for i in unroll(0, 3):
-        fr = f[GEN ** (SQ_TIPF + i)]
-        st = f[GEN ** (SQ_TIP + i)]
-        if fr == 1:
-            fs[GEN ** (SQ_TIPF + i)] = 1
-            fs[GEN ** (SQ_TIP + i)] = st
-        else:
-            nf = ss_flush(st, src, fr, x1)
-            fs[GEN ** (SQ_TIPF + i)] = x1
-            fs[GEN ** (SQ_TIP + i)] = nf
-    for i in unroll(0, SS_STW):
-        if const(((i + 256 - SQ_TIPF) // 256) * (1 - (i + 256 - SQ_KIND) // 256) == 0):
-            fs[GEN ** i] = f[GEN ** i]
-    return
-
-
-def ss_end(src, kb, f, ns):
-    # A last segment's end: the evidence's last field, the device's signature, from its key to the evidence's end,
-    # and the fact. With ns (research build: a payment's one proof, ec_payment) the signature's 3,116 cells are
-    # hinted to the cells the check would write, and not verified: the address still hashes those exact bytes, and the
-    # fact names the hinted key and digest as ever. Only ec_payment passes ns = 1, and it never states the fact: it
-    # compares it, in its own trace, with the fact its merge owes (the device's own signature is the receiver's to
-    # verify natively in Core). Every other caller passes the constant 0. The state f is after field 7 (every other field read, C_dsm+ equal to the tip). The field is
-    # its key and the length 49,856 (42 c0 85 03: a signature of another length does not verify), then the
-    # signature; the evidence ends with it, for the address's digest is taken there.
-    #
-    # The signature is the one the SPX256f check verifies, under the hinted key over the hinted digest, both of
-    # which the fact names (the proof that owes the fact requires the register's key and its substrate signing
-    # digest). The check writes the signature's cells and the address's stream takes its bytes from those cells in
-    # place, so the bytes verified are the bytes the address hashes.
+def ss_end(src, kb, f):
+    # The read's end: the evidence's last field, the device's signature, from its key to the evidence's end, and the
+    # fact. The signature's 3,116 cells are hinted and not verified: the device's own signature is the receiver's to
+    # verify natively in Core. The address hashes those exact bytes, and the fact names the hinted key and digest; the
+    # transition's one proof compares the fact, in its own trace, with the fact its merge owes. The state f is after
+    # field 7 (every other field read, C_dsm+ equal to the tip). The field is its key and the length 49,856 (42 c0 85
+    # 03), then the signature; the evidence ends with it, for the address's digest is taken there.
     sgn = HeapBuf(6)
     fb = HeapBuf(27)
     so = bs_sigbuf()
@@ -2995,14 +2281,10 @@ def ss_end(src, kb, f, ns):
     ad1 = ss_flush(f[GEN ** SQ_AD], src, f[GEN ** SQ_ADF], body)
     hint_witness(sgn[0:6], "ss_signer")
     ac = StackBuf(1)
-    if ns == 1:
-        # The signature is read by nothing here (the receiver verifies it natively): its whole chunks enter the
-        # address as hinted chaining values (ss_skip), its first and last chunks are compressed from the cells.
-        ss_sig_cells(so / GEN)
-        ac[0] = ss_skip(ad1, so / GEN ** 4, GEN ** 64, GEN ** SS_SIG)
-    else:
-        sx_verify(sgn[1], sgn[GEN], sgn[GEN ** 2], sgn[GEN ** 3], sgn[GEN ** 4], sgn[GEN ** 5], so / GEN)
-        ac[0] = ss_run(ad1, so / GEN ** 4, GEN ** 64, GEN ** SS_SIG)
+    # The signature is read by nothing here (the receiver verifies it natively): its whole chunks enter the
+    # address as hinted chaining values (ss_skip), its first and last chunks are compressed from the cells.
+    ss_sig_cells(so / GEN)
+    ac[0] = ss_skip(ad1, so / GEN ** 4, GEN ** 64, GEN ** SS_SIG)
     ad2 = ac[0]
     a = ss_final(ad2)
     # The fact, by the operation's kind and, of a transfer, by the form the prover names (a credit's, or in a
@@ -3083,10 +2365,8 @@ def ss_end(src, kb, f, ns):
                     q[0] = GEN ** 352
                 else:
                     # facts::successor, of a debit: the recipient device and genesis (a burn's zero), the token, the amount
-                    # and the kind (0 a transfer, 1 one declaring OnlineChecked, 2 a burn). Stated in a payment's one
-                    # proof alone (ns 1, ec_payment), which compares it with the fact its merge owes: no other read
-                    # states a debit's fact.
-                    assert ns == 1
+                    # and the kind (0 a transfer, 1 one declaring OnlineChecked, 2 a burn). The transition's one proof
+                    # compares it with the fact its merge owes.
                     kd = StackBuf(1)
                     if kind == 5:
                         kd[0] = 2
@@ -3110,12 +2390,6 @@ def ss_end(src, kb, f, ns):
     return d0, d1
 
 
-def ss_segment():
-    # Every segment proof's, facts node's and successor run's read: its signature verified (ss_segment_of, ns 0).
-    fi, la, i0, i1, o0, o1 = ss_segment_of(0)
-    return fi, la, i0, i1, o0, o1
-
-
 def ss_sig_cells(so):
     # Research build (ec_payment alone): a signature's 3,116 cells hinted to so[1..3117], where sx_verify writes the
     # cells it verifies, so the hashes that read them in place read exactly these bytes. Nothing is verified.
@@ -3123,26 +2397,16 @@ def ss_sig_cells(so):
     return
 
 
-def ss_segment_of(ns):
-    # One segment proof's work: the read from the state the previous segment's digest names (or the evidence's
-    # start) over M's bytes from that state's position to the segment's end, the address's stream taking them.
-    # Answers whether it is the first, whether the last, the digest it starts from, and the digest it ends at or,
-    # the last, the fact.
-    #
-    # The first segment starts from the start state, written here, whose digest is the program's constant; a last
-    # segment ends in the fact. So a segment that is both hashes no state, and a state's digest is hashed only
-    # where a proof hands the state to another.
+def ss_read():
+    # The successor evidence read in one segment, from its first byte to its end, as Core reads it (a transition's
+    # one proof, ec_transition): its fact.
     #
     # The evidence's bytes are one hinted copy of M's cells (src): the decode, every stream and the address read
     # those cells and no other copy, so what is decoded and digested is what the address names. The cells' place
     # in the buffer (c0) and their count are the prover's: they give no byte a second value.
-    fi = hint_witness("ss_first")
-    la = hint_witness("ss_last")
     c0 = hint_witness("ss_c0")
     nch = hint_witness("ss_nch")
     n = hint_witness("ss_steps")
-    assert fi * fi == fi
-    assert la * la == la
     assert log(nch) < 8192
     assert log(n) < 64
     q2 = nch * nch
@@ -3156,14 +2420,6 @@ def ss_segment_of(ns):
     n32 = n16 * n16
     nst = n32 * n16 * n4 * n2 * n
     sts = HeapBuf(nst * GEN ** SS_STW)
-    raw = HeapBuf(SS_STD)
-    sa = HeapBuf(SS_SW)
-    s1 = HeapBuf(SS_SW)
-    s2 = HeapBuf(SS_SW)
-    s3 = HeapBuf(SS_SW)
-    fs = HeapBuf(SS_STW)
-    io = StackBuf(3)
-    oo = StackBuf(2)
     kb = ss_consts()
     for cg in mul_range(1, nch):
         g2 = cg * cg
@@ -3172,86 +2428,8 @@ def ss_segment_of(ns):
         g16 = g8 * g8
         hint_witness(buf[g16 : g16 + 16], "ss_src")
     src = buf / c0
-    if fi == 1:
-        # Research build: the prover names the read, successor evidence's or an anchored policy's (ss_pstart),
-        # whose first segment starts from a constant of its own.
-        pm = hint_witness("ss_pmode")
-        assert pm * pm == pm
-        if pm == 1:
-            ss_pstart(kb, sts)
-            io[0] = SS_PSTART0
-            io[1] = SS_PSTART1
-        else:
-            ss_start(kb, sts)
-            io[0] = SS_START0
-            io[1] = SS_START1
-        io[2] = kb * GEN ** SK_ADDR0
-    else:
-        hint_witness(raw[0:SS_STD], "ss_s0")
-        hint_witness(sa[0:SS_SW], "ss_sa")
-        hint_witness(s1[0:SS_SW], "ss_s1")
-        hint_witness(s2[0:SS_SW], "ss_s2")
-        hint_witness(s3[0:SS_SW], "ss_s3")
-        for i in unroll(0, SS_STD):
-            if const(i == SQ_TIP):
-                sts[GEN ** i] = s1
-            elif const(i == SQ_OD):
-                sts[GEN ** i] = s2
-            elif const(i == SQ_POL):
-                sts[GEN ** i] = s3
-            else:
-                sts[GEN ** i] = raw[GEN ** i]
-        # The address takes the bytes from the segment's first (an anchored policy's read: none).
-        if raw[GEN ** SQ_KIND] == SS_KPOLICY:
-            sts[GEN ** SQ_ADF] = 1
-        else:
-            sts[GEN ** SQ_ADF] = raw[1]
-        sts[GEN ** SQ_AD] = sa
-        d0, d1 = ss_digest(kb, sts, sa)
-        io[0] = d0
-        io[1] = d1
-        io[2] = sa
-    p0 = sts[1]
-    done = ss_steps(src, kb, sts, n, ns)
+    ss_start(kb, sts)
+    done = ss_steps(src, kb, sts, n)
     f = sts * nst
-    # Research build: an anchored policy's read (its kind SS_KPOLICY, from ss_pstart alone) is hashed by the
-    # policy's digest only, not into an address, and ends in its fact.
-    if la == 1:
-        if f[GEN ** SQ_KIND] == SS_KPOLICY:
-            a0, a1 = ss_pend(kb, f)
-            oo[0] = a0
-            oo[1] = a1
-        else:
-            a0, a1 = ss_end(src, kb, f, ns)
-            oo[0] = a0
-            oo[1] = a1
-    else:
-        # A segment that is not the last takes a byte at least, and ends where its last step did.
-        x1 = f[1]
-        assert x1 != p0
-        ac = StackBuf(1)
-        if f[GEN ** SQ_ADF] == 1:
-            ac[0] = f[GEN ** SQ_AD]
-        else:
-            ac[0] = ss_flush(f[GEN ** SQ_AD], src, f[GEN ** SQ_ADF], x1)
-        ad1 = ac[0]
-        ss_close(src, f, fs, x1)
-        o0, o1 = ss_digest(kb, fs, ad1)
-        oo[0] = o0
-        oo[1] = o1
-    return fi, la, io[0], io[1], oo[0], oo[1]
-
-
-def ss_statement(o):
-    # A segment's statement cells at o (eight; a proof's own cells past them are zero): 7, the mark of a successor
-    # segment; 0; the digest it starts from; the digest it ends at or, the last, the fact; first; last.
-    fi, la, i0, i1, o0, o1 = ss_segment()
-    o[1] = 7
-    o[GEN] = 0
-    o[GEN ** 2] = i0
-    o[GEN ** 3] = i1
-    o[GEN ** 4] = o0
-    o[GEN ** 5] = o1
-    o[GEN ** 6] = fi
-    o[GEN ** 7] = la
-    return
+    a0, a1 = ss_end(src, kb, f)
+    return a0, a1

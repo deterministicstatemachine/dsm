@@ -675,10 +675,9 @@ fn aggregate_node<P: Prover>(
     if let Some(EconomicWork::ReserveStep(rs)) = economic_work {
         use vault_step::release_seg_program as rp;
         use vault_step::reserve as rv;
-        // No cut: one segment, the whole envelope (`release_seg_program::Plan::new` makes a segment per cut and one).
-        let plan = rp::Plan::new(rs.envelope, &[]);
+        let plan = rp::Plan::new(rs.envelope);
         let mut w = rp::Streams::default();
-        plan.hints(rs.envelope, 0, &mut w);
+        plan.hints(rs.envelope, &mut w);
         push_all(&mut hints, w.into_entries().into_iter().collect(), &|_| false);
         let parent = match rs.parent {
             None => None,
@@ -802,8 +801,8 @@ fn aggregate_node<P: Prover>(
         // compressed is the fields read and the chunks at each run's ends, whatever the evidence's length.
         let plan = sp::Plan::transition(p.successor);
         let mut w = sp::Streams::default();
-        plan.hints(p.successor, 0, &signer, &mut w);
-        push_all(&mut hints, w.into_entries().into_iter().collect(), &|n| n.starts_with("sx_"));
+        plan.hints(p.successor, &signer, &mut w);
+        push_all(&mut hints, w.into_entries().into_iter().collect(), &|_| false);
         hints.push("ss_sig", sig_cells(p.successor)?);
         // The second fact's source: a credit's payer carry (1), a faucet claim's RC_n (2), none (0).
         let second = match step {

@@ -22,7 +22,6 @@
 # It is compiled with vault_step.py's value, integer and hashing routines (crates/vault_step/src/econ_program.rs).
 from snark_lib import *
 
-ES_TAG_OP_DIGEST = ES_TAG_OP_DIGEST_PLACEHOLDER
 ES_TAG_BALANCE_KEY = ES_TAG_BALANCE_KEY_PLACEHOLDER
 ES_TAG_LEAF_STATE = ES_TAG_LEAF_STATE_PLACEHOLDER
 ES_TAG_MANIFEST = ES_TAG_MANIFEST_PLACEHOLDER
@@ -48,7 +47,6 @@ ES_ENV_MANIFEST = [0, 28, 0, 1]
 # after (one mutation, its envelope, from absent, to present); the reserve-release source's envelope; the network's
 # reserve id; the payout as eight big-endian bytes.
 ES_TAG_FAUCET = ES_TAG_FAUCET_PLACEHOLDER
-ES_W_MID_CREDIT = ES_W_MID_CREDIT_PLACEHOLDER
 ES_ENV_RELEASE_SOURCE = [0, 93, 0, 1]
 ES_RESERVE_ID = ES_RESERVE_ID_PLACEHOLDER
 ES_PAYOUT = ES_PAYOUT_PLACEHOLDER
@@ -176,15 +174,6 @@ def es_put_u64_le(m, at: Const, d, nib):
     # A 16-digit integer as 8 little-endian bytes at byte `at`: a byte's low nibble is the lower digit.
     for j in unroll(0, 16):
         m[GEN ** (2 * at + j)] = nib[d[GEN ** j]]
-    return
-
-
-def es_put_le32(m, at: Const, v: Const):
-    # u32le(v) at byte `at`, v < 256.
-    m[GEN ** (2 * at)] = const(v % 16)
-    m[GEN ** (2 * at + 1)] = const(v // 16)
-    for i in unroll(2, 8):
-        m[GEN ** (2 * at + i)] = 0
     return
 
 
@@ -622,7 +611,6 @@ def es_debit(out):
     out[GEN ** 23] = c0[1]
     out[GEN ** 24] = act
     return
-
 
 
 def es_faucet_tail(wt, s: Const, generation, rap, nib):

@@ -1,5 +1,5 @@
-//! The stream read of successor evidence (`successor_stream`) against today's readers, at every cut it supports, and
-//! against DSM Core's own verdicts on mutated evidence.
+//! The stream read of successor evidence (`successor_stream`) against today's readers and against DSM Core's own
+//! verdicts on mutated evidence.
 //!
 //! The vectors are Core's: every kept vector that holds successor evidence, and
 //! `shape_successor_mutations.bin` / `shape_token_policies.bin`, which
@@ -14,7 +14,7 @@ use vault_step::econ_final_program::{
 use vault_step::reference::D32;
 use vault_step::spx::PK_BYTES;
 use vault_step::successor_stream::{
-    self as stream, At, Hash, Hint, MAX_EVIDENCE_BYTES, Op, Operation, Run, State, Summary, Tail, cuts, read,
+    self as stream, At, Hash, Hint, MAX_EVIDENCE_BYTES, Op, Operation, Run, State, Summary, Tail, read,
 };
 
 macro_rules! vector {
@@ -301,132 +301,6 @@ fn evidences() -> Vec<(String, &'static [u8])> {
         .filter(|c| read(c.evidence).is_ok() && seen.insert(c.evidence))
         .map(|c| (c.name, c.evidence))
         .collect()
-}
-
-/// The read to its end from `state`, the runs taken whole.
-fn to_the_end(mut state: State, b: &[u8]) -> State {
-    state.run_to(b, None).expect("the read continues to the end");
-    state
-}
-
-/// Positions of a run (`first..end`) a cut is tried at: every one of a short run; of a long one, those around its
-/// ends, around each 64-byte and 1,024-byte boundary of the evidence's first 4,300 bytes of it, and one in every 997.
-fn run_cuts(first: u64, end: u64) -> Vec<u64> {
-    if end - first <= 2_200 {
-        return (first + 1..end).collect();
-    }
-    let mut at: Vec<u64> = (first + 1..first + 200).chain(end - 200..end).collect();
-    at.extend((first + 200..first + 4_300).filter(|p| (p - first) % 64 <= 1 || (p - first) % 64 == 63));
-    at.extend((first..end).step_by(997).skip(1));
-    at.sort_unstable();
-    at.dedup();
-    at
-}
-
-/// The same result at every cut: the state the read reaches at a cut does not depend on how the bytes before it
-/// were cut, and from every cut the read ends in the state the uncut read ends in.
-#[test]
-fn the_read_is_the_same_at_every_cut() {
-    let (mut step_cuts, mut run_cut_count, mut walked) = (0u64, 0u64, 0u64);
-    for (name, b) in evidences() {
-        let whole = to_the_end(State::start(), b);
-        let summary = whole.finish().expect("the summary");
-        assert_eq!(Ok(&summary), read(b).as_ref(), "{name}");
-        let cuts = cuts(b).expect("the cuts");
-
-        // Every run a byte at a time (a signer key 16 bytes at a time: it is cut only between its chunks): each
-        // position inside a run is a cut, and the state after the run is the state after the run taken whole.
-        let mut s = State::start();
-        let mut one = State::start();
-        while !s.done() {
-            if s.at == At::Run {
-                let (kind, n) = (s.run_kind, s.run);
-                assert_eq!(s, one, "{name}");
-                let piece = if kind == Run::Key { 16 } else { 1 };
-                let mut left = n;
-                while left != 0 {
-                    let t = left.min(piece);
-                    let op = one.step(b, Hint { take: Some(t) }).expect("a piece of a run");
-                    assert!(matches!(op, Op::Run { kind: k, take, .. } if k == kind && take == t));
-                    left -= t;
-                    walked += 1;
-                }
-                s.step(b, Hint::default()).expect("the run whole");
-            } else {
-                s.step(b, Hint::default()).expect("a step");
-                one.step(b, Hint::default()).expect("a step");
-            }
-            assert_eq!(s, one, "{name} at {}", s.p);
-        }
-        assert_eq!(s, whole);
-
-        // A cut after every step.
-        for &at in &cuts.steps {
-            let mut head = State::start();
-            assert_eq!(
-                head.run_to(b, Some(at)).map(|_| head.p).map_err(|e| e.0),
-                Ok(at),
-                "{name}: a cut at {at}"
-            );
-            assert_eq!(to_the_end(head, b), whole, "{name}: cut at {at}");
-            step_cuts += 1;
-        }
-        // Cuts inside each run, and a second cut after the first.
-        for &(kind, first, end) in &cuts.runs {
-            assert_ne!(kind, Run::None);
-            // A signer key is cut only between its 16-byte chunks: a cut elsewhere is refused.
-            let key = kind == Run::Key;
-            if key && end - first > 1 {
-                let mut head = State::start();
-                assert!(head.run_to(b, Some(first + 1)).is_err(), "{name}: a key cut off its chunks");
-            }
-            for at in run_cuts(first, end).into_iter().filter(|at| !key || (at - first) % 16 == 0) {
-                let mut head = State::start();
-                assert_eq!(
-                    head.run_to(b, Some(at)).map(|_| ()).map_err(|e| e.0),
-                    Ok(()),
-                    "{name}: a cut at {at}"
-                );
-                assert_eq!((head.p, head.at, head.run), (at, At::Run, end - at));
-                let mut second = head.clone();
-                assert_eq!(to_the_end(head, b), whole, "{name}: cut at {at}");
-                let then = if key { at + (end - at) / 32 * 16 } else { at + (end - at) / 2 };
-                second.run_to(b, Some(then)).expect("a second cut in the run");
-                assert_eq!(to_the_end(second, b), whole, "{name}: cuts at {at} and {then}");
-                run_cut_count += 1;
-            }
-        }
-
-        // No cut inside a step: within a 32-byte field, a key and its length, or the device's signature field.
-        let field_8 = summary.signature_at;
-        for at in [
-            1,
-            2,
-            33,
-            35,
-            field_8 - 1,
-            field_8,
-            field_8 + 1,
-            field_8 + 30_000,
-            b.len() as u64 - 1,
-        ] {
-            assert!(!cuts.steps.contains(&at) && cuts.runs.iter().all(|&(_, f, e)| at <= f || at >= e));
-            let mut head = State::start();
-            assert_eq!(
-                head.run_to(b, Some(at)).map_err(|e| e.0),
-                Err("no cut there"),
-                "{name}: {at}"
-            );
-        }
-        // And none after the end: the read ends where the evidence does.
-        let mut head = State::start();
-        assert!(head.run_to(b, Some(b.len() as u64)).is_ok() && head.done());
-        assert!(head.step(b, Hint::default()).is_err());
-    }
-    println!(
-        "{step_cuts} cuts between steps, {run_cut_count} cuts inside runs, {walked} run bytes walked one at a time"
-    );
-    assert!(step_cuts > 400 && run_cut_count > 10_000);
 }
 
 /// A piece of a run is one byte at least and no more than the run has left.

@@ -19,9 +19,9 @@
 #   digest the device's key signs for its successor.
 # What it takes as given, and names in its statement for other proofs to hold: C and the operation digest, the
 # token's commit and the supply as the successor evidence's own proof reads them (create_successor fact: the fee the
-# operation carries is the protocol's); that the anchored policy re-hashes to the commit, releases all its supply at
-# creation, names this creator, admits its device and funds exactly the supply (anchored_policy fact); the successor
-# evidence's address, the authority position and the address of its evidence.
+# operation carries is the protocol's); the successor evidence's address, the authority position and the address of
+# its evidence. That the anchored policy re-hashes to the commit, releases all its supply at creation, names this
+# creator, admits its device and funds exactly the supply is Core's own check (verify_genesis_release).
 
 CR_TAG_STATEMENT = CR_TAG_STATEMENT_PLACEHOLDER
 CR_TAG_CREATE_KEY = CR_TAG_CREATE_KEY_PLACEHOLDER
