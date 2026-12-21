@@ -9,13 +9,13 @@
 //!   q's cell) for q = 2 and last + 1.
 //! - `faucet <register> [threads]`: position 1, the faucet claim, every proof of it timed.
 //! - `payment <dir> <q> [threads]`: the payer's work at position q from the parent carry `k{q−1}.node`: the one
-//!   proof (`EconomicWork::Payment`), in a process of its own so its peak memory is its own. Writes `k{q}.node`.
+//!   proof (`EconomicWork::Transition`), in a process of its own so its peak memory is its own. Writes `k{q}.node`.
 //! - `accept <dir> <q> [runs]`: the receiver's check of the head `k{q}.node`: `endpoint::accept_head` against the
 //!   reads of position q's cell, nothing else.
 use aggregation::endpoint::accept_head;
 use aggregation::{
-    AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts, EconomicKind, EconomicMerge, EconomicPayment,
-    EconomicStep, EconomicStepKind, EconomicWork, GuestVersion, OutputClaims, aggregate_economic, aggregate_economic_work,
+    AggregateProof, EconomicClaims, EconomicKind, EconomicStepKind, EconomicTransition, EconomicWork, GuestVersion,
+    aggregate_economic_work,
 };
 use isa::Prover;
 use lean_vm_core::StableProver;
@@ -259,16 +259,17 @@ fn timed(what: &str, make: impl FnOnce() -> Made) -> Node {
 fn payment_node(parent: &Node, i: &StepInputs<'_>, history: &[[u8; 32]]) -> Result<(EconomicClaims, AggregateProof, isa::Stats), aggregation::AggregateError> {
     let d = debit_step(i).expect("Core's step");
     let owed = Owed::of(&d);
-    let payment = EconomicPayment {
-        step: d,
+    let payment = EconomicTransition {
+        step: EconomicStepKind::Debit(d),
         position_prev: i.position_prev,
         root_prev: i.root_prev,
         claim: i.claim,
         owed,
         history: history.to_vec(),
         successor: i.successor,
+        source: None,
     };
-    aggregate_economic_work::<StableProver>(std::slice::from_ref(parent), 1, EconomicWork::Payment(&payment))
+    aggregate_economic_work::<StableProver>(std::slice::from_ref(parent), 1, EconomicWork::Transition(&payment))
 }
 
 /// The history entry a carry's statement names: its register, position, claim and root after.
@@ -288,65 +289,28 @@ fn load_history(path: &str) -> Vec<[u8; 32]> {
     bytes.chunks(32).map(|c| c.try_into().expect("32 bytes")).collect()
 }
 
-/// The facts node with no work in it.
-fn no_facts() -> EconomicFacts {
-    EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release_run: None, source: None, successor_run: None, reserve: None }
-}
-
-/// The authority leaf as the SDK proves it (`aggregation::authority::leaf`).
-fn authority_leaf(what: &str, evidence: &[u8], position: &D32) -> Node {
-    timed(what, || {
-        let (g, d) = vault_step::authority_seg_program::register_of(evidence).expect("authority evidence that decodes");
-        let p = aggregation::authority::prove::<StableProver>(evidence, &g, &d, position)?;
-        let facts = EconomicFacts { authority: Some(0), ..no_facts() };
-        aggregate_economic_work::<StableProver>(&[p.run().clone()], 1, EconomicWork::Facts(&facts))
-    })
-}
-
-/// K_1: the faucet claim, with its nine owed facts, as the progression test proves it.
+/// K_1: the faucet claim in its one proof over RC_1 (itself one proof, the release's two signatures verified there).
 fn faucet(fields: &BTreeMap<&str, &[u8]>) -> Node {
     let (first, release) = vector_first(fields).expect("position 1");
     let faucet = vault_step::econ::faucet_step(&first, release).expect("Core's faucet claim");
     let t = Instant::now();
-    let work = |kids: &[Node], w: EconomicWork<'_>| aggregate_economic_work::<StableProver>(kids, 1, w);
-    let facts = |kids| EconomicFacts {
-        kids,
-        authority: None,
-        successor: None,
-        credit_successor: None, faucet_successor: None,
-        release_run: None,
-        source: None,
-        reserve: None,
-        successor_run: None,
-    };
-    let step = EconomicStep { step: EconomicStepKind::Faucet(faucet.clone()), position_prev: 0, root_prev: first.root_prev };
-    let step1 = timed(
-        "faucet step",
-        || aggregate_economic::<StableProver>(&[], vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step)),
-    );
-    let owed = Owed::of_faucet(&faucet);
-    let history = vault_step::history::Fixed::default().siblings(1);
-    let carry1 = timed("faucet merge", || work(&[step1], EconomicWork::Merge(&EconomicMerge { claim: first.claim.to_vec(), owed, history })));
-    // The owed list, [F_auth, F_fsucc, F_res]: two leaves, each verifying the signatures in its own evidence, F_res
-    // from the reserve-lineage carry RC_1 the release makes (its release leaf verifies the release's two), and two
-    // nodes joining their lists.
-    let o = &faucet.owed;
-    let leaf_a = authority_leaf("faucet authority leaf", first.authority, &aggregation::authority::position_of(first.manifest).expect("the manifest"));
-    let fa = vault_step::econ_final_program::authority_fact_of(first.authority).expect("Core's authority");
-    let succ = vault_step::econ_final_program::faucet_successor_fact_unchecked(first.successor, &o[3].key, &o[3].message);
-    let b = timed(
-        "faucet successor leaf",
-        || work(&[], EconomicWork::Facts(&EconomicFacts { faucet_successor: Some((first.successor.to_vec(), o[3].key, o[3].message)), ..facts(vec![]) })),
-    );
     let rc = {
         let siblings = vault_step::history::Fixed::default().siblings(1);
-        let x = aggregation::reserve::extend::<StableProver>(None, release, &siblings).unwrap_or_else(|e| panic!("RC_1: {e:?}"));
-        println!("faucet reserve-lineage carry RC_1 (release leaf, reserve step, authority leaf, reserve discharge) made");
-        x.carry
+        let (x, s) = aggregation::reserve::extend::<StableProver>(None, release, &siblings).unwrap_or_else(|e| panic!("RC_1: {e:?}"));
+        println!("faucet reserve-lineage carry RC_1 in its one proof: committed={} peak {:.0} MB", s.total_committed, peak_mb());
+        x
     };
-    let n2 = timed("faucet facts 1-2", || work(&[leaf_a, b], EconomicWork::Facts(&facts(vec![(0, vec![fa]), (1, vec![succ])]))));
-    let all = timed("faucet facts 1-3", || work(&[n2, rc], EconomicWork::Facts(&EconomicFacts { reserve: Some(1), ..facts(vec![(0, vec![fa, succ])]) })));
-    let k1 = timed("faucet discharge", || work(&[carry1, all], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
+    let claim = EconomicTransition {
+        owed: Owed::of_faucet(&faucet),
+        step: EconomicStepKind::Faucet(faucet),
+        position_prev: 0,
+        root_prev: first.root_prev,
+        claim: first.claim,
+        history: vault_step::history::Fixed::default().siblings(1),
+        successor: first.successor,
+        source: Some(0),
+    };
+    let k1 = timed("faucet claim", || aggregate_economic_work::<StableProver>(&[rc], 1, EconomicWork::Transition(&claim)));
     println!("faucet (position 1) in {:.2} s, peak {:.0} MB", t.elapsed().as_secs_f64(), peak_mb());
     k1
 }

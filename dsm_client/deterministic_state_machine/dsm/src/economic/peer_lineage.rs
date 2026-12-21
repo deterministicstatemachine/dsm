@@ -33,11 +33,6 @@
 //! again from the peer's newest carry. What the check hands back is the carry
 //! it accepted (`Checked::accepted_carries`).
 //!
-//! [`replay_own_lineage`] re-verifies a wallet's OWN register from its
-//! activation root when it is restored from its phrase (DSM Amendment A40);
-//! it reads no other peer's positions: each credit's source in it is accepted
-//! through its payer's carry, as above.
-//!
 //! [`peer_root_at`], [`peer_claim_at`] and [`scan_offline_boundaries`] read one
 //! named position: they read `K_root(position)` at every
 //! member (discovery: nothing found there is authority), take each claim found
@@ -47,8 +42,8 @@
 //!
 //! ## Sources
 //!
-//! A credit's source, in a step checked through a carry or replayed at
-//! restore, is accepted the same way, through its payer's carry. It is an
+//! A credit's source, in a step checked through a carry, is accepted the same
+//! way, through its payer's carry. It is an
 //! online transfer, a debit that names no source of its own.
 //!
 //! ## Conditional positions
@@ -341,16 +336,6 @@ pub trait ConditionalPositionResolver {
         held: &SofiResolutionClaim,
     ) -> Result<(ValidatedEconomicRoot, AcceptedClaim), PeerLineageFailure>;
 
-    /// The same position of a wallet's OWN lineage, replayed by that wallet
-    /// restored from its phrase (DSM Amendment A40): what [`Self::resolve`]
-    /// answers, with the leaves and vault states the resolution installed,
-    /// derived from the same facts as the trader's device derived them.
-    fn replay(
-        &self,
-        previous: &ValidatedEconomicRoot,
-        parent: &ParentClaimRef,
-        held: &SofiResolutionClaim,
-    ) -> Result<crate::sofi::lineage::ResolvedAdvance, PeerLineageFailure>;
 }
 
 /// What one check of a peer cost, in lookup stages: one carry verified for
@@ -444,101 +429,6 @@ pub fn validate_peer_step(
     let verifier = Verifier::new(fetcher, expected_network_id, records, conditional)?.carried();
     let step = verifier.step_at(peer_genesis, peer_devid, target_position, StepRole::Offered)?;
     Ok(verifier.checked(step))
-}
-
-/// Why a replay of a wallet's own register stopped.
-#[derive(Debug)]
-pub enum HeadStop {
-    /// No claim holds the register's next cell: the replay reached its head.
-    Head,
-    /// A position is not decided yet. What the replay proved before it stands.
-    Short(String),
-}
-
-/// How far a replay of a wallet's own register went.
-struct OwnReplay {
-    reached: u64,
-    stop: HeadStop,
-}
-
-/// A wallet's own lineage as its register holds it, re-verified from the
-/// activation root with the predicate any device runs for a peer (DSM
-/// Amendment A14), and the leaves its validated steps installed, folded from
-/// each step's witness. What a wallet restored from its phrase admits as its
-/// own head: nothing it held locally is read.
-#[derive(Debug)]
-pub struct OwnLineage {
-    reached: u64,
-    admitted: Vec<crate::economic::lineage::AdmittedEconomicPosition>,
-    rows: Vec<crate::economic::lineage::LeafRow>,
-    balances: std::collections::BTreeMap<[u8; 32], u64>,
-    vault_heads: Vec<crate::sofi::validation::VaultPostState>,
-    stop: HeadStop,
-}
-
-impl OwnLineage {
-    /// The state each vault a realized SoFi position of this lineage moved is
-    /// in after it, in the order the positions were taken: what the wallet's
-    /// device recorded when it admitted each one.
-    pub fn vault_heads(&self) -> &[crate::sofi::validation::VaultPostState] {
-        &self.vault_heads
-    }
-
-    /// The last position the replay proved; 0 when the wallet admitted nothing.
-    pub fn reached(&self) -> u64 {
-        self.reached
-    }
-
-    /// The admitted position at the head, `None` when the wallet admitted
-    /// nothing.
-    pub fn head(&self) -> Option<&crate::economic::lineage::AdmittedEconomicPosition> {
-        self.admitted.last()
-    }
-
-    /// Every position the replay proved, from position 1 to the head, as the
-    /// wallet's device admitted each: what a later step of its own names, and
-    /// what a vault walk reads of this wallet at a position before its head.
-    pub fn admitted(&self) -> &[crate::economic::lineage::AdmittedEconomicPosition] {
-        &self.admitted
-    }
-
-    /// Every leaf the head root holds: `(leaf key, leaf value, state bytes)`.
-    pub fn rows(&self) -> &[crate::economic::lineage::LeafRow] {
-        &self.rows
-    }
-
-    /// Every balance the head root holds, by policy commit.
-    pub fn balances(&self) -> &std::collections::BTreeMap<[u8; 32], u64> {
-        &self.balances
-    }
-
-    /// Why the replay stopped: only `Head` is the wallet's whole lineage.
-    pub fn stop(&self) -> &HeadStop {
-        &self.stop
-    }
-}
-
-/// Re-verify the lineage of `(genesis, device_id)` from its activation root to
-/// its head, and fold the leaves its steps installed. Each step is read at the
-/// cell routed from the root proved before it and validated from that root,
-/// its credits' sources each through its payer's carry; every leaf comes from a
-/// validated witness, or, at a SoFi position that realized, from what its
-/// resolution installed, derived from SoFi's public objects as the trader's
-/// device derived it ([`ConditionalPositionResolver::replay`]). The folded
-/// leaves must recompute every root the replay proved. A position nothing
-/// decides yet ends the replay short.
-pub fn replay_own_lineage<R: OfflineRecords>(
-    fetcher: &dyn PeerEvidenceFetcher,
-    expected_network_id: &[u8],
-    genesis: &[u8; 32],
-    device_id: &[u8; 32],
-    records: &R,
-    conditional: &dyn ConditionalPositionResolver,
-) -> Result<Checked<OwnLineage>, PeerLineageFailure> {
-    let verifier = Verifier::new(fetcher, expected_network_id, records, conditional)?.carried();
-    let replay = verifier.own_toward_head(genesis, device_id)?;
-    let lineage = verifier.fold_own(genesis, device_id, replay)?;
-    Ok(verifier.checked(lineage))
 }
 
 /// The root a peer selected AT `position`, and the reference a later `P`
@@ -915,27 +805,6 @@ struct Verifier<'a> {
     /// root before it the carry proved: what a credit funded by it is bound
     /// to.
     bound_debits: std::cell::RefCell<BoundDebits>,
-    /// What each step this check validated changed: its witness, or the claim a
-    /// conditional position's resolution accepted. A wallet restored from its
-    /// phrase folds its own (`replay_own_lineage`).
-    replayed: std::cell::RefCell<std::collections::BTreeMap<(PeerKey, u64), Replayed>>,
-}
-
-/// What one validated step changed, as a replay of the lineage folds it.
-#[derive(Debug, Clone)]
-enum Replayed {
-    /// An ordinary step: its witness, validated against its parent.
-    Witnessed(crate::economic::witness::EconomicTransitionWitness),
-    /// A conditional SoFi position, by the claim its resolution accepted, and
-    /// what it was resolved from: the root and claim proved before it and the
-    /// claim final at its root cell.
-    Resolved {
-        claim_ref: [u8; 32],
-        fulfillment_id: [u8; 32],
-        previous: ValidatedEconomicRoot,
-        parent: ParentClaimRef,
-        held: SofiResolutionClaim,
-    },
 }
 
 /// A claim's identity at its cell: the entry digest the register recognizes
@@ -978,7 +847,6 @@ impl<'a> Verifier<'a> {
             proved: std::cell::RefCell::new(std::collections::BTreeMap::new()),
             accepted_carries: std::cell::RefCell::new(Vec::new()),
             bound_debits: std::cell::RefCell::new(std::collections::BTreeMap::new()),
-            replayed: std::cell::RefCell::new(std::collections::BTreeMap::new()),
         })
     }
 
@@ -1082,32 +950,6 @@ impl Verifier<'_> {
                 "position {position}: the root cell is not decided yet: {missing:?}"
             ))),
         }
-    }
-
-    /// Whether any claim holds `position`'s root cell routed from `previous`.
-    /// An open cell is the peer's head; the claim's state is left to
-    /// [`Self::final_claim`].
-    fn cell_is_held(
-        &self,
-        genesis: &[u8; 32],
-        device_id: &[u8; 32],
-        position: u64,
-        previous: &ValidatedEconomicRoot,
-    ) -> Result<bool, PeerLineageFailure> {
-        let cell = RootCell::new(
-            genesis,
-            device_id,
-            position,
-            &previous.economic_root(),
-            &self.register.set,
-            &self.register.profile.storage_set_id,
-        )
-        .map_err(|e| incomplete(format!("root cell at {position}: {e:?}")))?;
-        let evidence = self.fetcher.register_cell(&cell)?;
-        Ok(!matches!(
-            read_root_cell(&cell, &evidence),
-            Ok(CellReading::Open)
-        ))
     }
 
     /// Authenticate a single-root claim: its manifest by content address,
@@ -1236,12 +1078,6 @@ impl Verifier<'_> {
         )?;
         let witness = crate::economic::decode::decode_transition_witness(&witness_bytes)
             .map_err(|e| invalid(format!("witness at {position}: {e}")))?;
-        if let StepRole::Offered = role {
-            self.replayed.borrow_mut().insert(
-                ((*genesis, *device_id), position),
-                Replayed::Witnessed(witness.clone()),
-            );
-        }
         let (accepted, substrate) = match &manifest.substrate {
             AdmissionSubstrate::DsmSuccessor {
                 evidence_addr: successor_addr,
@@ -2108,288 +1944,6 @@ impl Verifier<'_> {
             .insert(position, state);
     }
 
-    /// The claim final at `position` at the cell routed from `point`'s root,
-    /// counted as one routed read.
-    fn claim_after(
-        &self,
-        genesis: &[u8; 32],
-        device_id: &[u8; 32],
-        position: u64,
-        point: &ChainPoint,
-    ) -> Result<RegisteredEconomicClaim, PeerLineageFailure> {
-        self.count(|c| c.routed_reads += 1);
-        self.final_claim(genesis, device_id, position, &point.root)
-    }
-
-    /// A wallet's own register replayed from its activation root toward its
-    /// head, at restore (DSM Amendment A40; [`replay_own_lineage`]). Its own
-    /// positions only; each credit's source in it is accepted through its
-    /// payer's carry.
-    fn own_toward_head(
-        &self,
-        genesis: &[u8; 32],
-        device_id: &[u8; 32],
-    ) -> Result<OwnReplay, PeerLineageFailure> {
-        let mut point = ChainPoint {
-            root: authenticated_root(
-                0,
-                crate::economic::tree::empty_economic_root(),
-                crate::economic::lineage::activation_parent(),
-            ),
-            accepted: None,
-        };
-        let mut reached = 0u64;
-        loop {
-            let position = reached.checked_add(1).ok_or_else(|| {
-                invalid("the wallet's register is past every position")
-            })?;
-            let stepped = self
-                .cell_is_held(genesis, device_id, position, &point.root)
-                .and_then(|held| {
-                    if !held {
-                        return Ok(None);
-                    }
-                    self.own_step(genesis, device_id, position, &point).map(Some)
-                });
-            point = match stepped {
-                Ok(Some(next)) => next,
-                Ok(None) => {
-                    return Ok(OwnReplay {
-                        reached,
-                        stop: HeadStop::Head,
-                    })
-                }
-                Err(PeerLineageFailure::Incomplete(m) | PeerLineageFailure::Unresolved(m)) => {
-                    return Ok(OwnReplay {
-                        reached,
-                        stop: HeadStop::Short(m),
-                    })
-                }
-                Err(PeerLineageFailure::CarryRefused(r)) => {
-                    return Ok(OwnReplay {
-                        reached,
-                        stop: HeadStop::Short(r.to_string()),
-                    })
-                }
-                Err(other) => return Err(other),
-            };
-            self.prove(genesis, device_id, position, &point);
-            reached = position;
-        }
-    }
-
-    /// The leaves the steps of `(genesis, device_id)` this check validated
-    /// installed, from its activation root through `replay.reached`, each step
-    /// folded from its witness over the root the step before left.
-    fn fold_own(
-        &self,
-        genesis: &[u8; 32],
-        device_id: &[u8; 32],
-        replay: OwnReplay,
-    ) -> Result<OwnLineage, PeerLineageFailure> {
-        use crate::economic::lineage::AdmittedEconomicPosition;
-        let own = (*genesis, *device_id);
-        let replayed = self.replayed.borrow();
-        let proved = self.proved.borrow();
-        // Each leaf the folded root holds: its value and its state's bytes.
-        let mut leaves: std::collections::BTreeMap<[u8; 32], ([u8; 32], Vec<u8>)> =
-            std::collections::BTreeMap::new();
-        let mut root = crate::economic::tree::empty_economic_root();
-        let mut admitted = Vec::new();
-        let mut vault_heads = Vec::new();
-        for position in 1..=replay.reached {
-            let kept = proved
-                .get(&own)
-                .and_then(|states| states.get(&position))
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "own position {position}: the replay proved no state there"
-                    ))
-                })?;
-            match replayed.get(&(own, position)) {
-                Some(Replayed::Witnessed(witness)) => {
-                    if witness.pre_economic_root != root {
-                        return Err(invalid(format!(
-                            "own position {position}: the witness is not built on the root the \
-                             step before left"
-                        )));
-                    }
-                    for mutation in &witness.mutations {
-                        let key = mutation
-                            .leaf_key(genesis, device_id)
-                            .map_err(|e| invalid(format!("own position {position}: {e:?}")))?;
-                        match &mutation.post_state {
-                            Some(post) => {
-                                let row = post
-                                    .leaf_value()
-                                    .and_then(|value| Ok((value, post.encode()?)))
-                                    .map_err(|e| {
-                                        invalid(format!(
-                                            "own position {position}: a witnessed leaf has no \
-                                             canonical bytes: {e:?}"
-                                        ))
-                                    })?;
-                                leaves.insert(key, row);
-                            }
-                            None => {
-                                leaves.remove(&key);
-                            }
-                        }
-                    }
-                    root = witness.post_economic_root;
-                    let ParentClaimRef::SingleRoot { claim_ref } = kept.accepted else {
-                        return Err(invalid(format!(
-                            "own position {position}: a witnessed step accepted as conditional"
-                        )));
-                    };
-                    admitted.push(AdmittedEconomicPosition::SingleRoot {
-                        economic_position: position,
-                        economic_root: root,
-                        claim_ref,
-                        claim_entry: kept.claim_entry,
-                    });
-                }
-                Some(Replayed::Resolved {
-                    claim_ref,
-                    fulfillment_id,
-                    previous,
-                    parent,
-                    held,
-                }) => {
-                    if kept.economic_root != root {
-                        // A position that realized: the leaves it installed,
-                        // derived from SoFi's public objects as the trader's
-                        // device derived them, over the leaves the step before
-                        // left, and refused unless they recompute the root the
-                        // register holds.
-                        let advanced = self
-                            .conditional
-                            .replay(previous, parent, held)
-                            .map_err(|failure| at_position(position, failure))?;
-                        if advanced.root.economic_position() != position
-                            || advanced.root.economic_root() != kept.economic_root
-                            || advanced.claim.claim_ref() != *claim_ref
-                        {
-                            return Err(invalid(format!(
-                                "own position {position}: the replayed resolution is not the one \
-                                 the replay accepted"
-                            )));
-                        }
-                        let installed = advanced
-                            .installed_leaves(
-                                leaves
-                                    .iter()
-                                    .map(|(key, (value, ccb))| (*key, *value, ccb.clone()))
-                                    .collect(),
-                            )
-                            .map_err(|e| {
-                                invalid(format!(
-                                    "own position {position}: the leaves the resolution \
-                                     installed: {e}"
-                                ))
-                            })?;
-                        leaves = installed
-                            .rows()
-                            .iter()
-                            .map(|(key, value, ccb)| (*key, (*value, ccb.clone())))
-                            .collect();
-                        root = kept.economic_root;
-                        vault_heads.extend(advanced.vault_generations().iter().cloned());
-                    }
-                    admitted.push(AdmittedEconomicPosition::ResolvedSofi {
-                        economic_position: position,
-                        selected_root: root,
-                        fulfillment_id: *fulfillment_id,
-                        claim_ref: *claim_ref,
-                        claim_entry: kept.claim_entry,
-                    });
-                }
-                None => {
-                    return Err(invalid(format!(
-                        "own position {position}: the replay validated nothing there"
-                    )))
-                }
-            }
-            if kept.economic_root != root {
-                return Err(invalid(format!(
-                    "own position {position}: the folded leaves do not reach the root the replay \
-                     proved there"
-                )));
-            }
-        }
-        let rows: Vec<crate::economic::lineage::LeafRow> = leaves
-            .into_iter()
-            .map(|(key, (value, ccb))| (key, value, ccb))
-            .collect();
-        let balances = crate::economic::lineage::balances_of_rows(&rows, &root)
-            .map_err(|e| invalid(format!("the folded leaves: {e}")))?;
-        Ok(OwnLineage {
-            reached: replay.reached,
-            admitted,
-            rows,
-            balances,
-            vault_heads,
-            stop: replay.stop,
-        })
-    }
-
-    /// The state a wallet's own step at `position` installed, validated from
-    /// `point`, the state its replay proved before it; a conditional position
-    /// is resolved from it. A wallet's own register at restore only (DSM
-    /// Amendment A40), never a peer's.
-    fn own_step(
-        &self,
-        genesis: &[u8; 32],
-        device_id: &[u8; 32],
-        position: u64,
-        point: &ChainPoint,
-    ) -> Result<ChainPoint, PeerLineageFailure> {
-        Ok(
-            match self.claim_after(genesis, device_id, position, point)? {
-                RegisteredEconomicClaim::SingleRoot(claim) => {
-                    let step = self.full_step(
-                        genesis,
-                        device_id,
-                        position,
-                        point,
-                        &claim,
-                        StepRole::Offered,
-                    )?;
-                    ChainPoint {
-                        root: *step.validated_root(),
-                        accepted: Some(ParentClaimRef::SingleRoot {
-                            claim_ref: step.accepted_claim().claim_ref(),
-                        }),
-                    }
-                }
-                RegisteredEconomicClaim::ConditionalSofi(held, _) => {
-                    self.count(|c| c.conditional_hops += 1);
-                    let (root, accepted) =
-                        self.resolve_conditional(genesis, device_id, position, point, &held)?;
-                    if let Some(parent) = point.accepted {
-                        self.replayed.borrow_mut().insert(
-                            ((*genesis, *device_id), position),
-                            Replayed::Resolved {
-                                claim_ref: accepted.claim_ref(),
-                                fulfillment_id: held.fulfillment_id,
-                                previous: point.root,
-                                parent,
-                                held,
-                            },
-                        );
-                    }
-                    ChainPoint {
-                        accepted: Some(ParentClaimRef::Conditional {
-                            fulfillment_id: held.fulfillment_id,
-                            claim_entry: root.claim_entry(),
-                        }),
-                        root,
-                    }
-                }
-            },
-        )
-    }
-
     /// `positions` of a peer, each read by register key, with only its offline boundaries validated (the owner's receive rule,
     /// 2026-10-22). A position nothing decides yet ends the scan short.
     fn offline_boundaries(
@@ -3012,18 +2566,6 @@ mod tests {
                 held.position,
                 previous.economic_position()
             )))
-        }
-
-        fn replay(
-            &self,
-            previous: &ValidatedEconomicRoot,
-            parent: &ParentClaimRef,
-            held: &SofiResolutionClaim,
-        ) -> Result<crate::sofi::lineage::ResolvedAdvance, PeerLineageFailure> {
-            self.resolve(previous, parent, held)?;
-            Err(PeerLineageFailure::Incomplete(
-                "no conditional resolution in this test".to_string(),
-            ))
         }
     }
 
@@ -3867,19 +3409,6 @@ mod tests {
                     [0xC1; 32],
                 ),
             ))
-        }
-
-        fn replay(
-            &self,
-            _previous: &ValidatedEconomicRoot,
-            _parent: &ParentClaimRef,
-            held: &SofiResolutionClaim,
-        ) -> Result<crate::sofi::lineage::ResolvedAdvance, PeerLineageFailure> {
-            Err(PeerLineageFailure::Incomplete(format!(
-                "these tests check the coordinates a resolution answers for, and replay none \
-                 (position {})",
-                held.position
-            )))
         }
     }
 

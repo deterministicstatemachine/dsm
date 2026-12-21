@@ -1,22 +1,22 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The prover's store after a restore (24 words, the storage nodes and the device's own Pico; never another device or
-//! person). The store is not part of any backup: what the device's next carry rests on is recovered from what the
-//! device itself published on the storage nodes, under its own locators, and verified before it is kept.
+//! A restore's head carry (24 words, the storage nodes and the device's own Pico; never another device or person). The
+//! prover's store is not part of any backup: what the device's next carry rests on is read from what the device itself
+//! published on the storage nodes, under its own locators, and verified before the restore installs anything (DSM
+//! Amendment A49).
 //!
-//! - The carry at the register's head: the record under the device's locator at its head position whose carry, verified
-//!   with the economic engine, owes nothing and states this device's genesis, device and register set, the head's root,
-//!   and the entry digest of the claim the register holds at the head (read from the register itself, by the claim
-//!   reference the restore's replay admitted).
+//! - The carry at the register's head: the record under the device's locator at its head position whose carry,
+//!   verified with the economic engine, owes nothing and states this device's genesis, device and register set, the
+//!   head's root, and the entry digest of the claim Core's one-hop check accepted at the head. It stands for every step
+//!   before the head: nothing earlier is read.
 //! - The history witness for the next position: the 32 siblings of the next leaf in the register's fixed history tree,
 //!   which the device published with its head carry under its witness locator. They are kept only when they fold, with
 //!   the next leaf empty, to the history root the verified head carry states; that fold authenticates them. No earlier
 //!   position's carry or entry is read.
 //!
-//! Nothing here accepts anything: acceptance stays Core's, through carries, and a recovered carry is only the parent the
+//! Nothing here accepts anything: acceptance stays Core's, through carries, and a kept carry is only the parent the
 //! device's next carry is proven from.
 
-use dsm::economic::lineage::AdmittedEconomicPosition;
 use econ_aggregation::EconomicKind;
 
 use super::bind::{self, NativeOwn};
@@ -24,57 +24,17 @@ use super::engine::{self, Node, D32};
 use super::store::{self, MetricsRow, Verdict};
 use super::{history, transport};
 
-/// What a restore recovered for the prover: the head position whose carry is kept, with the witness for the next.
+/// The head carry a restore verified, with the witness for the next position: what [`keep`] writes to the prover's
+/// store once the restore installed the wallet.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Recovered {
+pub struct HeadCarry {
     pub head: u64,
+    node: Vec<u8>,
+    next_history: Vec<u8>,
 }
 
-/// Recovers this device's head carry and next history witness from the storage nodes, after a restore installed the
-/// wallet whose replayed register is `admitted` (position 1 to the head, in order). Records a row for the head position
-/// either way: on failure, the reason every later carry of this register names.
-pub async fn after_restore(
-    set: &crate::sdk::storage_set::StorageSet,
-    genesis: D32,
-    device: D32,
-    admitted: &[AdmittedEconomicPosition],
-) -> Result<Option<Recovered>, String> {
-    let files = store::Files::of_this_device()?;
-    let (set, admitted) = (set.clone(), admitted.to_vec());
-    let runtime = tokio::runtime::Handle::current();
-    tokio::task::spawn_blocking(move || {
-        let head = admitted.last().map(position_of);
-        let outcome = engine::init().and_then(|()| recover(&set, &runtime, &files, genesis, device, &admitted));
-        if let Some(head) = head {
-            let mut row = MetricsRow::new("restore", head);
-            match &outcome {
-                Ok(_) => row.verdict = Verdict::Pass,
-                Err(why) => {
-                    row.verdict = Verdict::Fail;
-                    row.reason = format!("the carries were not recovered after the restore: {why}");
-                }
-            }
-            if let Err(why) = store::at(&files, |s| s.record(&row)) {
-                log::error!("[econ-proof] the restore's row was not stored: {why}");
-            }
-        }
-        outcome
-    })
-    .await
-    .map_err(|e| format!("the recovery did not finish: {e}"))?
-}
-
-fn position_of(a: &AdmittedEconomicPosition) -> u64 {
-    match a {
-        AdmittedEconomicPosition::SingleRoot { economic_position, .. }
-        | AdmittedEconomicPosition::ResolvedSofi { economic_position, .. }
-        | AdmittedEconomicPosition::UnresolvedSofi { economic_position, .. } => *economic_position,
-    }
-}
-
-/// The carries under this device's locator at `position` that verify as carries owing nothing of its register at that
-/// position with the root the replay admitted there, in index order. Cheap checks only: the proof is verified once,
-/// for the head (`recover`), and the fold authenticates every other entry.
+/// The carries under this device's locator at `position` that state a carry owing nothing with the root Core's
+/// one-hop check accepted there, in index order. Cheap checks only: the proof is verified once, in [`head_carry`].
 fn published_at(
     set: &crate::sdk::storage_set::StorageSet,
     runtime: &tokio::runtime::Handle,
@@ -98,70 +58,23 @@ fn published_at(
         .collect())
 }
 
-/// The entry digest of the single-root claim the register holds at `position` of this device whose envelope digest
-/// is `claim_ref` (what the restore's replay admitted there).
-fn claim_entry_at(
+/// The carry this device published at its register's head `head` (`root`, the root Core's one-hop check accepted
+/// there, and `claim_entry`, the entry digest of the claim it accepted), verified with the economic engine and bound
+/// to that head, with the history witness for the next position, which must fold to the history the carry states.
+/// Refused, with every candidate's reason, when no published carry is the head's.
+pub fn head_carry(
     set: &crate::sdk::storage_set::StorageSet,
     runtime: &tokio::runtime::Handle,
-    genesis: &D32,
-    device: &D32,
-    position: u64,
-    claim_ref: &D32,
-) -> Result<D32, String> {
-    let held = runtime
-        .block_on(crate::sdk::economic_registers::register_key_values(set, genesis, device, position))
-        .map_err(|e| format!("this device's register at position {position}: {e}"))?;
-    let key = dsm::economic::register::economic_root_register_key(genesis, device, position);
-    held.iter()
-        .filter_map(|bytes| dsm::route_chain::RouteEntry::decode(bytes))
-        .filter_map(|entry| dsm::economic::register::root_claim_naming(&entry.value, &key))
-        .find_map(|claim| match claim {
-            dsm::economic::claim_envelope::RegisteredEconomicClaim::SingleRoot(claim) => {
-                let envelope = claim.envelope_bytes();
-                (dsm::economic::claim_envelope::economic_root_claim_envelope_digest(envelope) == *claim_ref)
-                    .then(|| dsm::storage_cell::entry_digest(envelope))
-            }
-            dsm::economic::claim_envelope::RegisteredEconomicClaim::ConditionalSofi(..) => None,
-        })
-        .ok_or(format!("the register holds no claim at position {position} with the reference the replay admitted"))
-}
-
-/// Recovers and keeps the head carry and the next witness (see the module's comment).
-pub fn recover(
-    set: &crate::sdk::storage_set::StorageSet,
-    runtime: &tokio::runtime::Handle,
-    files: &store::Files,
     genesis: D32,
     device: D32,
-    admitted: &[AdmittedEconomicPosition],
-) -> Result<Option<Recovered>, String> {
-    let Some(head) = admitted.last() else {
-        return Ok(None);
-    };
-    let (q, root, claim_ref) = match head {
-        AdmittedEconomicPosition::SingleRoot { economic_position, economic_root, claim_ref, .. } => {
-            (*economic_position, *economic_root, *claim_ref)
-        }
-        AdmittedEconomicPosition::ResolvedSofi { economic_position, .. } => {
-            return Err(format!("the head position {economic_position} is a resolved SoFi position, which no carry proves yet"))
-        }
-        AdmittedEconomicPosition::UnresolvedSofi { economic_position, .. } => {
-            return Err(format!("the head position {economic_position} is a SoFi position that has not resolved"))
-        }
-    };
-
-    // The head carry, verified with the economic engine and bound to the register's head; the witness kept only if it
-    // folds to the history root that carry states.
-    let native = NativeOwn {
-        set_id: set.id(),
-        genesis,
-        device,
-        position: q,
-        root,
-        claim_entry: claim_entry_at(set, runtime, &genesis, &device, q, &claim_ref)?,
-    };
+    head: u64,
+    root: D32,
+    claim_entry: D32,
+) -> Result<HeadCarry, String> {
+    engine::init()?;
+    let native = NativeOwn { set_id: set.id(), genesis, device, position: head, root, claim_entry };
     let mut reasons = Vec::new();
-    for node in published_at(set, runtime, &genesis, &device, q, &root)? {
+    for node in published_at(set, runtime, &genesis, &device, head, &root)? {
         let s = match bind::check_own_carry(&node, &native) {
             Ok(s) => s,
             Err(why) => {
@@ -169,23 +82,36 @@ pub fn recover(
                 continue;
             }
         };
-        let next = match head_witness(set, runtime, &genesis, &device, q, &s.history) {
+        let next = match head_witness(set, runtime, &genesis, &device, head, &s.history) {
             Ok(w) => w,
             Err(why) => {
                 reasons.push(why);
                 continue;
             }
         };
-        let bytes = engine::encode_node(&node)?;
-        store::at(files, |st| st.put_carry(q, "recovered", &bytes, &history::to_bytes(&next)))?;
-        log::info!("[econ-proof] recovered the carry at position {q} and the history witness for {} after the restore", q + 1);
-        return Ok(Some(Recovered { head: q }));
+        return Ok(HeadCarry { head, node: engine::encode_node(&node)?, next_history: history::to_bytes(&next) });
     }
     Err(if reasons.is_empty() {
-        format!("no carry of the head position {q} with the register's root is published under this device's locator")
+        format!("no carry of the head position {head} with the register's root is published under this device's locator")
     } else {
-        format!("no published carry of the head position {q} is this device's: {}", reasons.join("; "))
+        format!("no published carry of the head position {head} is this device's: {}", reasons.join("; "))
     })
+}
+
+/// Keeps `carry`, which [`head_carry`] verified, in this device's prover store as the parent its next carry is proven
+/// from, and records the restore's row.
+pub fn keep(carry: &HeadCarry) -> Result<(), String> {
+    let files = store::Files::of_this_device()?;
+    store::at(&files, |st| st.put_carry(carry.head, "recovered", &carry.node, &carry.next_history))?;
+    let mut row = MetricsRow::new("restore", carry.head);
+    row.verdict = Verdict::Pass;
+    store::at(&files, |s| s.record(&row))?;
+    log::info!(
+        "[econ-proof] kept the carry at position {} and the history witness for {} after the restore",
+        carry.head,
+        carry.head + 1
+    );
+    Ok(())
 }
 
 /// The history witness the device published with its carry at `q` (the siblings of leaf `q + 1`), the first under its
@@ -212,4 +138,3 @@ fn head_witness(
             found.read
         ))
 }
-

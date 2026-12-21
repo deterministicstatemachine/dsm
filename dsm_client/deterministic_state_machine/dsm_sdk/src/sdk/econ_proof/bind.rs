@@ -19,8 +19,9 @@ pub const CARRY_MAGIC: &[u8] = b"DSM/economic-proof/carry-record/v2";
 /// The debit objects record's leading bytes.
 pub const OBJECTS_MAGIC: &[u8] = b"DSM/economic-proof/debit-objects/v1";
 
-/// The exact claim and objects of the payer's debit, published as soon as Core admits the debit: the payee proves its
-/// own credit step from them while the payer is still proving its carry.
+/// The exact claim and objects of the payer's debit, published as soon as Core admits the debit: the payee reads its
+/// credit's inputs from them while the payer is still proving its carry, and proves the credit's one proof once the
+/// carry arrives.
 #[derive(Clone)]
 pub struct DebitObjects {
     pub claim: Vec<u8>,
@@ -130,8 +131,7 @@ fn same(what: &str, carry: &D32, native: &D32) -> Result<(), String> {
 /// payer's genesis and device, at the debit's position, with the payer's post-debit root and the accepted claim; every
 /// object is the accepted claim's by address; the source fact the carry gives is the one recomputed from that debit's
 /// terms. Returns the payer's debit as the credit proof reads it. The payee runs the two halves apart, the objects
-/// before it proves its credit step from them and the carry once it arrives: [`check_payer_objects`], then
-/// [`check_payer_carry`].
+/// first and the carry once it arrives: [`check_payer_objects`], then [`check_payer_carry`].
 pub fn check_payer_bundle(b: &Bundle, n: &NativeDebit) -> Result<RawStep, String> {
     let debit = check_payer_objects(&b.objects, n)?;
     check_payer_carry(&b.carry, n, &debit)?;

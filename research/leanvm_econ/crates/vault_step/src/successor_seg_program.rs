@@ -372,7 +372,7 @@ pub struct Image {
     pub od: Hash,
     pub policy: Hash,
     /// Research build: the read of a payment's one proof (`ss_segment_of(1)`): its carried policy is a run of bytes
-    /// the decode does not read ([`Plan::payment`]). Not a cell of the state: a payment's read is one segment, and
+    /// the decode does not read ([`Plan::transition`]). Not a cell of the state: a payment's read is one segment, and
     /// hands no state on.
     pub pay: bool,
 }
@@ -615,7 +615,15 @@ impl Image {
             RUN_SYMBOL => AT_DEC_META,
             RUN_META => AT_SIG_LEN,
             RUN_PAID_POLICY => {
-                if self.kind == OP_BURN { AT_MSG_LEN } else { AT_SIG_LEN }
+                if self.kind == OP_BURN {
+                    AT_MSG_LEN
+                } else if crate::econ::is_sofi(self.kind) && self.phase == 1 {
+                    // A market vault creation's second funding policy follows, not parsed either.
+                    self.phase = 2;
+                    AT_POLICY_LEN
+                } else {
+                    AT_SIG_LEN
+                }
             }
             RUN_MESSAGE => {
                 self.operation_digest = self.od.finalize();
@@ -1252,9 +1260,10 @@ impl Plan {
         Self::from_start(Image::start(), e, cuts)
     }
 
-    /// Research build: the read of a payment's successor evidence `e` in its one proof (`ec_payment`, one segment): its
-    /// carried policy a run of bytes the decode does not read.
-    pub fn payment(e: &[u8]) -> Plan {
+    /// Research build: the read of a transition's successor evidence `e` in its one proof (`ec_transition`, one
+    /// segment): any token policy it carries (a transfer's or a burn's, a SoFi vault creation's funding policies) a
+    /// run of bytes the decode does not read.
+    pub fn transition(e: &[u8]) -> Plan {
         Self::from_start(Image { pay: true, ..Image::start() }, e, &[])
     }
 

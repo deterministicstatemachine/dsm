@@ -273,20 +273,17 @@ def ef_subtree(ch, base: Const, k: Const):
 
 # ======================================================================== finality: main
 
-def ef_carry(step, sd0, sd1, carry):
-    # The merge's carry (ef_carry_of, pay 0): the claim's signature verified, the carry owing what stays owed.
-    ow0, ow1 = ef_carry_of(step, sd0, sd1, carry, 0)
-    return
-
-
-def ef_carry_of(step, sd0, sd1, carry, pay):
+def ef_carry_of(step, sd0, sd1, carry, act):
     # The window tables are read at TAB (spx256f.py), T_0 the plain one.
     #
-    # Research build: with pay (ec_payment alone; every other caller passes the constant 0) the step is a debit or a
-    # burn merged in the same trace as its step, with its authority inherited; the claim's signature S1 is hinted to
-    # the cells its check would write and not verified (the claim id still hashes those exact bytes); the carry is
-    # written owing nothing, and the list it would owe is returned for ec_payment to discharge in its own trace
-    # against the successor evidence's fact. Returned in every mode: the list of the facts the carry owes otherwise.
+    # Research build: the merge of a transition's one proof (ec_transition): the step (a debit or a burn, a credit, a
+    # faucet claim, a token creation or a SoFi step) merged in the same trace as its step. The claim's signature S1
+    # is hinted to the cells its check would write and not verified (the claim id still hashes those exact bytes):
+    # the device's own signature is the receiver's to verify natively in Core. No authority evidence is read: a
+    # first step (act 1) states its authority fact, every later step inherits it (its parent carry's, the step's
+    # cells 20-21, is this one), and Core checks the current claim's authority natively. The carry is written owing
+    # nothing; the list of the facts its step's evidence must give is returned for ec_transition to close in its own
+    # trace (the successor evidence's fact, and a credit's source or a faucet claim's reserve fact).
     cm = HeapBuf(EF_PREFIX)
     dm = HeapBuf(128)
     km = HeapBuf(128)
@@ -295,7 +292,6 @@ def ef_carry_of(step, sd0, sd1, carry, pay):
     ip = HeapBuf(32)
     ct = HeapBuf(50)
     ich = HeapBuf(100)
-    sgm = HeapBuf(352)
     om = HeapBuf(544)
     fab = HeapBuf(28)
     fub = HeapBuf(24)
@@ -356,20 +352,13 @@ def ef_carry_of(step, sd0, sd1, carry, pay):
     ep[GEN ** (102 + 3)] = 3
     ef_copy(ep, 106, cm, 0, EF_PREFIX)
 
-    # ---- S1: the claim's key signed the claim's signing digest of the claim's body. The signature is the claim's
-    # last 49,856 bytes; its check writes the signature it verified to the cells the claim id then reads.
-    for k in unroll(0, len(EF_TAG_SIGN)):
-        sgm[GEN ** k] = EF_TAG_SIGN[k]
-    ef_copy(sgm, len(EF_TAG_SIGN), cm, 3, 306)
-    sg0, sg1 = fo_hash(sgm, len(EF_TAG_SIGN) + 306)
+    # ---- S1, the claim's signature: its last 49,856 bytes, hinted to the cells the claim id reads in place, not
+    # verified (Core verifies the current claim's signature natively). The claim's key, as cells, for the facts.
     ky = StackBuf(4)
     for k in unroll(0, 4):
         ky[k] = ef_cell(cm, 181 + 16 * k)
     sb = fx_srcbuf(3116)
-    if pay == 1:
-        ss_sig_cells(sb * GEN ** 3)
-    else:
-        sx_verify(ky[0], ky[1], ky[2], ky[3], sg0, sg1, sb * GEN ** 3)
+    ss_sig_cells(sb * GEN ** 3)
 
     # ---- the claim's id: I = the entry tag || the claim, 50 chunks. Its own cells are the tag and the claim's
     # bytes before the signature (the head's from its byte 112: I's byte 32 on), zero under the signature, which
@@ -438,23 +427,12 @@ def ef_carry_of(step, sd0, sd1, carry, pay):
     for k in unroll(0, 12):
         fab[GEN ** (16 + k)] = au[GEN ** k]
     fa = ef_chunk(fab, 0, GEN ** 7, 64, 10)
-    # The authority is proven once per authority fact: when the parent carry's (the step's cells 20-21) is this one,
-    # the same evidence at the same address proved this key for this register, and its three facts are not owed
-    # again. Otherwise it is listed first. No signature is owed: each is verified where its bytes are (S1 above, the
-    # others by the leaf that opens their evidence, whose fact names the key and the digest signed).
-    inh = hint_witness("ef_inherit")
-    assert inh * inh == inh
-    if pay == 1:
-        # A payment's one proof: a debit or a burn (the debit arm below), its authority inherited from its parent.
-        assert kind == 0
-        assert credit == 0
-        assert cre == 0
-        assert sofi == 0
-        assert inh == 1
-    else:
-        # A merge of a step's statement: a faucet claim, a credit, a token creation or a SoFi step. A debit or a burn
-        # is no step: it is merged only in its payment's one proof (pay 1).
-        assert kind + credit + cre + sofi == 1
+    # The authority fact is stated at the register's first step and inherited at every later one: the parent carry's
+    # (the step's cells 20-21) is this one, the same evidence at the same address for the same key. No authority
+    # evidence is read and no authority fact is owed: Core checks the current claim's authority natively.
+    if act == 0:
+        assert fa[0] == step[GEN ** 20]
+        assert fa[1] == step[GEN ** 21]
     if kind == 1:
         # A faucet claim's statement (es_faucet).
         for k in unroll(0, 33):
@@ -519,19 +497,10 @@ def ef_carry_of(step, sd0, sd1, carry, pay):
         for k in unroll(0, 4):
             frb[GEN ** (16 + k)] = ky[k]
         f6 = ef_chunk(frb, 0, GEN ** 5, 64, 10)
-        if inh == 1:
-            assert fa[0] == step[GEN ** 20]
-            assert fa[1] == step[GEN ** 21]
-            b0, b1 = fx_append(FX_L0_0, FX_L0_1, f5[0], f5[1])
-            b0, b1 = fx_append(b0, b1, f6[0], f6[1])
-            oh[1] = b0
-            oh[GEN] = b1
-        else:
-            a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
-            a0, a1 = fx_append(a0, a1, f5[0], f5[1])
-            a0, a1 = fx_append(a0, a1, f6[0], f6[1])
-            oh[1] = a0
-            oh[GEN] = a1
+        b0, b1 = fx_append(FX_L0_0, FX_L0_1, f5[0], f5[1])
+        b0, b1 = fx_append(b0, b1, f6[0], f6[1])
+        oh[1] = b0
+        oh[GEN] = b1
     else:
         if credit == 1:
             # A credit's statement (es_credit): the common fields, then the payer's terms, genesis and device (crv), the
@@ -611,20 +580,11 @@ def ef_carry_of(step, sd0, sd1, carry, pay):
             for k in unroll(21, 24):
                 fcs[GEN ** k] = 0
             fc = ef_chunk(fcs, 0, GEN ** 6, 32, 10)
-            # The authority's fact unless inherited, F_succ, F_src.
-            if inh == 1:
-                assert fa[0] == step[GEN ** 20]
-                assert fa[1] == step[GEN ** 21]
-                b0, b1 = fx_append(FX_L0_0, FX_L0_1, fc[0], fc[1])
-                b0, b1 = fx_append(b0, b1, fsr_[0], fsr_[1])
-                oh[1] = b0
-                oh[GEN] = b1
-            else:
-                a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
-                a0, a1 = fx_append(a0, a1, fc[0], fc[1])
-                a0, a1 = fx_append(a0, a1, fsr_[0], fsr_[1])
-                oh[1] = a0
-                oh[GEN] = a1
+            # F_succ, then F_src.
+            b0, b1 = fx_append(FX_L0_0, FX_L0_1, fc[0], fc[1])
+            b0, b1 = fx_append(b0, b1, fsr_[0], fsr_[1])
+            oh[1] = b0
+            oh[GEN] = b1
         else:
             if cre == 1:
                 # A creation's statement (econ_create_program::create_statement): the common fields, the token and
@@ -670,32 +630,11 @@ def ef_carry_of(step, sd0, sd1, carry, pay):
                 for k in unroll(17, 20):
                     fub[GEN ** k] = 0
                 fcr = ef_chunk(fub, 0, GEN ** 5, 32, 10)
-                # F_policy (facts::anchored_policy): the policy anchored at the token re-hashes to it, releases all its
-                # supply at creation, names this register (the step's genesis and device) as its creator, admits its
-                # device, and its genesis supply is this supply.
-                frb[1] = FX_KPOLICY0
-                frb[GEN] = FX_KPOLICY1
-                frb[GEN ** 2] = ov[GEN ** 10]
-                frb[GEN ** 3] = ov[GEN ** 11]
-                for i in unroll(4, 8):
-                    frb[GEN ** i] = step[GEN ** i]
-                frb[GEN ** 8] = sup
-                for k in unroll(9, 12):
-                    frb[GEN ** k] = 0
-                fpo = ef_chunk(frb, 0, GEN ** 3, 32, 10)
-                if inh == 1:
-                    assert fa[0] == step[GEN ** 20]
-                    assert fa[1] == step[GEN ** 21]
-                    b0, b1 = fx_append(FX_L0_0, FX_L0_1, fcr[0], fcr[1])
-                    b0, b1 = fx_append(b0, b1, fpo[0], fpo[1])
-                    oh[1] = b0
-                    oh[GEN] = b1
-                else:
-                    a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
-                    a0, a1 = fx_append(a0, a1, fcr[0], fcr[1])
-                    a0, a1 = fx_append(a0, a1, fpo[0], fpo[1])
-                    oh[1] = a0
-                    oh[GEN] = a1
+                # No policy fact: the token policy is not parsed in the proof. Core checks the policy the creation
+                # anchors natively when the creation is current.
+                b0, b1 = fx_append(FX_L0_0, FX_L0_1, fcr[0], fcr[1])
+                oh[1] = b0
+                oh[GEN] = b1
             else:
                 if sofi == 1:
                     # A SoFi step's statement (econ_sofi_program::sofi_statement): the common fields and the values
@@ -738,17 +677,9 @@ def ef_carry_of(step, sd0, sd1, carry, pay):
                     fub[GEN ** 14] = ov[GEN ** 10]
                     fub[GEN ** 15] = ov[GEN ** 11]
                     fsf = ef_chunk(fub, 0, GEN ** 4, 64, 10)
-                    if inh == 1:
-                        assert fa[0] == step[GEN ** 20]
-                        assert fa[1] == step[GEN ** 21]
-                        b0, b1 = fx_append(FX_L0_0, FX_L0_1, fsf[0], fsf[1])
-                        oh[1] = b0
-                        oh[GEN] = b1
-                    else:
-                        a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
-                        a0, a1 = fx_append(a0, a1, fsf[0], fsf[1])
-                        oh[1] = a0
-                        oh[GEN] = a1
+                    b0, b1 = fx_append(FX_L0_0, FX_L0_1, fsf[0], fsf[1])
+                    oh[1] = b0
+                    oh[GEN] = b1
                 else:
                     for k in unroll(0, 32):
                         om[GEN ** k] = EF_TAG_DEBIT[k]
@@ -804,10 +735,7 @@ def ef_carry_of(step, sd0, sd1, carry, pay):
                     for k in unroll(22, 24):
                         fub[GEN ** k] = 0
                     f5 = ef_chunk(fub, 0, GEN ** 6, 32, 10)
-                    # A transfer's own fact: F_succ (its leaf verified the device's signature). Its authority is
-                    # inherited (pay 1 asserted it): the parent carry's fact is this one.
-                    assert fa[0] == step[GEN ** 20]
-                    assert fa[1] == step[GEN ** 21]
+                    # A debit's own fact: F_succ.
                     b0, b1 = fx_append(FX_L0_0, FX_L0_1, f5[0], f5[1])
                     oh[1] = b0
                     oh[GEN] = b1
@@ -833,12 +761,8 @@ def ef_carry_of(step, sd0, sd1, carry, pay):
     carry[GEN ** 29] = sd1
     carry[GEN ** 30] = cid[0]
     carry[GEN ** 31] = cid[1]
-    if pay == 1:
-        carry[GEN ** 32] = 0
-        carry[GEN ** 33] = 0
-    else:
-        carry[GEN ** 32] = ow0
-        carry[GEN ** 33] = ow1
+    carry[GEN ** 32] = 0
+    carry[GEN ** 33] = 0
     # ---- the history: this position's leaf (the register, the position, the claim, the root after) written into
     # the empty leaf q of the step's history root before, by the same siblings (`guests/history.py`).
     he = HeapBuf(11)
@@ -2037,15 +1961,17 @@ def rs_bound(n, xm):
 
 
 def rs_step(cv, ncg, cpi, own, stride: Const, off: Const):
-    # Research build: the reserve step RS_n (crates/vault_step/src/reserve.rs, reserve_step). Release n, whose fact
-    # F_rel' a facts child states as its whole list, extends the reserve-lineage carry RC_{n-1} (a child of mark 8
-    # owing nothing) or, at n = 1, R_0 of the reserve under the release's set. As Core's release_constructible checks
+    # Research build: the reserve step RS_n (crates/vault_step/src/reserve.rs, reserve_step), one proof. Release n,
+    # read whole in this trace (rr_segment: the release read as Core reads it, the faucet claimant's two signatures,
+    # its entry's and its release's, verified where their bytes are, the one place they are checked), its fact F_rel'
+    # the one the values below give, extends the reserve-lineage carry RC_{n-1} (a child of mark 8 owing nothing) or,
+    # at n = 1, R_0 of the reserve under the release's set. As Core's release_constructible checks
     # it against the parent: n = g + 1 (n = 1 from R_0), n at most 800,000,000 (the remaining supply covers the
     # payout), the release's parent root X_{n-1}, its set the parent's. It states RC_n's cells: mark 8, n, the set,
     # X_n (the state of remaining supply S - 10,000 n, generation n, predecessor the release's address), d_n, the
     # release's address, step_{n-1}, the recipient, operation digest, position and key, the entry's authority fact,
-    # the parent's statement digest, owing that authority fact, the history with leaf n written. It holds no
-    # signature and no evidence bytes.
+    # the parent's statement digest, the history with leaf n written, owing nothing: the entry's authority fact is
+    # stated, not proven (no authority evidence is read; Core checks the release's entry natively).
     rl = HeapBuf(26)
     au = HeapBuf(12)
     fr = HeapBuf(28)
@@ -2065,14 +1991,11 @@ def rs_step(cv, ncg, cpi, own, stride: Const, off: Const):
     for i in unroll(0, 26):
         fr[GEN ** (2 + i)] = rl[GEN ** i]
     fq = ef_chunk(fr, 0, GEN ** 7, 64, 10)
-    xf = hint_witness("rs_facts")
-    assert ncg != 1
-    assert log(xf) < log(ncg)
-    fac = cv * xf ** stride * GEN ** off
-    assert fac[GEN ** 0] == 4
-    l0, l1 = fx_append(FX_L0_0, FX_L0_1, fq[0], fq[1])
-    assert fac[GEN ** 2] == l0
-    assert fac[GEN ** 3] == l1
+    rf, rz, ri0, ri1, ro0, ro1 = rr_segment()
+    assert rf == 1
+    assert rz == 1
+    assert ro0 == fq[0]
+    assert ro1 == fq[1]
     en = rs_bound(rl[GEN ** 4], xm)
     # X_n's message: the tag, the reserve id, the policy commit; r, n; the set; the release's address.
     for i in unroll(0, 92):
@@ -2141,8 +2064,8 @@ def rs_step(cv, ncg, cpi, own, stride: Const, off: Const):
     fo_put32(dm, 110, x0, x1)
     ef_copy(dm, 142, xm, 140, 32)
     d0, d1 = fo_hash(dm, 174)
-    # The entry's authority fact, owed: its evidence's address, the recipient, its authority position, the network,
-    # the key (all the release fact's), and the authority values hinted, which the authority leaf states.
+    # The entry's authority fact, stated: its evidence's address, the recipient, its authority position, the network,
+    # the key (all the release fact's), and the authority values hinted.
     hint_witness(au[0:12], "rs_au")
     fa[1] = FX_KAUTH0
     fa[GEN] = FX_KAUTH1
@@ -2159,7 +2082,6 @@ def rs_step(cv, ncg, cpi, own, stride: Const, off: Const):
     for i in unroll(0, 12):
         fa[GEN ** (16 + i)] = au[GEN ** i]
     ff = ef_chunk(fa, 0, GEN ** 7, 64, 10)
-    o0, o1 = fx_append(FX_L0_0, FX_L0_1, ff[0], ff[1])
     # Leaf n of the history: the set, X_n, the release's address, n, d_n, the reserve id.
     e[1] = rl[GEN ** 12]
     e[GEN] = rl[GEN ** 13]
@@ -2195,8 +2117,8 @@ def rs_step(cv, ncg, cpi, own, stride: Const, off: Const):
     own[GEN ** 25] = ff[1]
     for i in unroll(28, 32):
         own[GEN ** i] = 0
-    own[GEN ** 32] = o0
-    own[GEN ** 33] = o1
+    own[GEN ** 32] = 0
+    own[GEN ** 33] = 0
     own[GEN ** 34] = h0
     own[GEN ** 35] = h1
     own[GEN ** 36] = 0
@@ -2241,7 +2163,9 @@ def main():
     hint_witness(step[0:38], "ef_step")
     sd = StackBuf(2)
     hint_witness(sd, "ef_step_digest")
-    ef_carry(step, sd[0], sd[1], carry)
+    act = hint_witness("ef_act")
+    assert act * act == act
+    ow0, ow1 = ef_carry_of(step, sd[0], sd[1], carry, act)
     carry[GEN ** 38] = 0
     carry[GEN ** 39] = 0
     o = ef_chunk(carry, 0, GEN ** 10, 32, 10)

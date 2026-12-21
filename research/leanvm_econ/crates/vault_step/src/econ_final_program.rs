@@ -331,17 +331,14 @@ pub fn native_policy_commit() -> D32 {
     crate::reference::h(crate::econ::TAG_POLICY, &[&crate::econ::ERA_POLICY])
 }
 
-/// The facts a carry owes, in the merge's order: the authority fact unless the step inherits it, then the successor
-/// evidence's (a faucet claim's, then its release's; a credit's, then the payer's carry). No signature is owed: the
-/// merge verifies the claim's, and each leaf the signatures in the evidence it opens, its fact naming the key and
-/// the digest signed. `key` is the claim's.
+/// The facts a transition's one proof closes in its own trace, in the merge's order: the successor evidence's (a
+/// faucet claim's, then its reserve fact; a credit's, then the payer's carry). No authority fact (stated at the first
+/// step, inherited after), no token policy's fact and no signature: Core checks the current claim's authority, its
+/// policies and the device's own signatures natively. `key` is the claim's.
 pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
     use crate::facts as fx;
     let key = &claim.key;
-    let mut facts = Vec::with_capacity(3);
-    if !inherits(step, owed, claim) {
-        facts.push(authority_fact(step, owed, claim));
-    }
+    let mut facts = Vec::with_capacity(2);
     if owed.sofi {
         // Research build: a SoFi step's: its successor (the operation's head, whose values the step proved, and
         // what only the evidence holds: the funding policies, an escrow's terms).
@@ -357,8 +354,7 @@ pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
     }
     if owed.create {
         // Research build: a creation's: its successor (the token and supply the operation carries, its fee the
-        // protocol's), then its anchored policy's (re-hashing to the token, releasing all at creation, naming this
-        // register as creator, admitting its device, funding exactly the supply).
+        // protocol's).
         facts.push(fx::create_successor(
             &owed.successor_addr,
             &owed.c_dsm_plus,
@@ -368,7 +364,6 @@ pub fn owed_facts(step: &Slot, owed: &Owed, claim: &Claim) -> Vec<D32> {
             &owed.policy_commit,
             owed.amount,
         ));
-        facts.push(fx::anchored_policy(&owed.policy_commit, &digest_at(step, 4), &digest_at(step, 6), owed.amount));
         return facts;
     }
     if let Some(c) = &owed.credit {
@@ -432,7 +427,7 @@ pub fn slot_position(step: &Slot) -> u64 {
     lo
 }
 
-/// What a carry owes: the digest of [`owed_facts`].
+/// The digest of the list [`owed_facts`] gives: what a transition's one proof closes.
 pub fn carry_owed(step: &Slot, owed: &Owed, claim: &Claim) -> D32 {
     owed_facts(step, owed, claim).iter().fold(crate::facts::empty(), |l, f| crate::facts::append(&l, f))
 }
@@ -1564,10 +1559,9 @@ pub fn carry_history(step: &Slot, claim: &Claim, siblings: &[D32]) -> D32 {
 }
 
 /// The carry the merge makes of a step slot whose statement digest is `step_digest`, with the claim registered for
-/// it: kind 3, the step's fields, the step's terms (cells 20-21), the step's digest as its proof, the claim id, what
-/// stays owed, the history root with this position written, and cells 36-37 zero.
+/// it: kind 3, the step's fields, the step's terms (cells 20-21), the step's digest as its proof, the claim id, owing
+/// nothing (its one proof closes the facts), the history root with this position written, and cells 36-37 zero.
 pub fn carry(step: &Slot, step_digest: &D32, owed: &Owed, claim: &Claim, siblings: &[D32]) -> Slot {
-    let owes = carry_owed(step, owed, claim);
     let mut out = *step;
     out[0] = F128::from(3u128);
     // The step's terms (its owed statement, which the merge opens), for a payee to open from the carry.
@@ -1575,7 +1569,7 @@ pub fn carry(step: &Slot, step_digest: &D32, owed: &Owed, claim: &Claim, sibling
     out[24..26].copy_from_slice(&cells(&authority_fact(step, owed, claim)));
     out[28..30].copy_from_slice(&cells(step_digest));
     out[30..32].copy_from_slice(&cells(&claim.entry_digest));
-    out[32..34].copy_from_slice(&cells(&owes));
+    out[32..34].copy_from_slice(&[F128::from(0u128); 2]);
     out[34..36].copy_from_slice(&cells(&carry_history(step, claim, siblings)));
     // Cells 36-37: unused (zero) since the carry holds no EK keys.
     out[36..38].copy_from_slice(&[F128::from(0u128); 2]);
@@ -1708,14 +1702,10 @@ pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblin
         ]
         .concat(),
     );
-    // S1, verified in the claim's own bytes: the key and the signing digest of the body as the program reads them.
-    let key: [u8; crate::spx::PK_BYTES] = claim[181..245].try_into().expect("the claim's key");
-    s.spx(&key, &crate::reference::h(crate::econ::TAG_ROOT_CLAIM_SIGN, &[&claim[3..309]]), at_sig(claim, CLAIM_SIG_AT));
-    let inherit = match crate::econ::claim(claim) {
-        Ok((decoded, _)) => inherits(step, owed, &decoded),
-        Err(_) => false,
-    };
-    s.one("ef_inherit", F128::from(u128::from(inherit)));
+    // S1 is not verified (Core checks the current claim's signature natively): its cells are hinted where the
+    // claim's id reads them in place. The standalone program's first-step flag.
+    s.push("ss_sig", at_sig(claim, CLAIM_SIG_AT).chunks(16).map(part).collect());
+    s.one("ef_act", F128::from(u128::from(slot_position(step) == 1)));
     for c in claim[..PREFIX].chunks(16) {
         s.one("ef_bytes", part(c));
     }

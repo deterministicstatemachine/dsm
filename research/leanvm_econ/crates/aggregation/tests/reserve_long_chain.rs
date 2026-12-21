@@ -2,10 +2,10 @@
 //! release leaf's varint widths. The lineage is reserve_vectors' `core_establishes_a_long_lineage` (one register
 //! claiming generation g at position g, so the generation and the recipient position both cross from one varint byte
 //! to two at 128), written outside the repository at `DSM_LONG_LINEAGE` (about 200 KB a release). Each RC_g extends
-//! RC_{g-1} through `reserve::extend` (its five proofs), verifies, and states Core's X_g and d_g, generation g,
+//! RC_{g-1} through `reserve::extend` (its one proof), verifies, and states Core's X_g and d_g, generation g,
 //! position g, its parent's statement and the history holding RC_1 .. RC_g.
 //!
-//! `CHAIN` lines: generation, widths, the five proofs' time, RC_g's proof bytes, the time to verify it.
+//! `CHAIN` lines: generation, widths, the one proof's time, RC_g's proof bytes, the time to verify it.
 
 use aggregation::reserve;
 use isa::Prover;
@@ -40,7 +40,7 @@ fn the_reserve_carry_proves_a_long_lineage_across_varint_widths() {
         let x = reserve::extend::<StableProver>(parent.as_ref().map(|(p, _)| p), envelope, &h.siblings(g))
             .unwrap_or_else(|e| panic!("RC_{g}: {e:?}"));
         let ms = t.elapsed().as_millis();
-        let rc = x.carry;
+        let rc = x.0;
         let t = std::time::Instant::now();
         let c = reserve::verify(&rc.0, &rc.1).unwrap_or_else(|| panic!("RC_{g} verifies"));
         let vms = t.elapsed().as_micros();

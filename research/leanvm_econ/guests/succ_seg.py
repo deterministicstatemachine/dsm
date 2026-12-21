@@ -1188,10 +1188,12 @@ def ss_len(src, kb, s, t, k: Const, ns):
     # empty (parse_token_policy takes no empty policy) and its parse begins; a run of the others' bytes begins, or,
     # empty, has ended.
     #
-    # Research build: in a payment's one proof (ns 1, ec_payment) the carried policy is not parsed: whether the token
-    # may move is Core's own check (moved_token_policy), and the claim's signature covers the operation. Its bytes
-    # are a run the decode does not read (SR_PAID), hashed with the rest of the evidence (its address, the tip, the
-    # operation digest) and by nothing else; the policy commit the operation carries stays bound as its 32 bytes.
+    # Research build: in a transition's one proof (ns 1, ec_transition) no token policy is parsed: a transfer's or a
+    # burn's carried policy, or a SoFi vault creation's funding policies. Whether the token may move, and whether a
+    # policy re-hashes to its commit, is Core's own check of the current operation (moved_token_policy,
+    # funded_tokens_permitted), and the claim's signature covers the operation. Its bytes are a run the decode does
+    # not read (SR_PAID), hashed with the rest of the evidence (its address, the tip, the operation digest) and by
+    # nothing else; the policy commits the operation carries stay bound as their 32 bytes.
     p = s[1]
     ope = s[GEN ** SQ_OPE]
     last = s[GEN ** SQ_LAST]
@@ -1213,10 +1215,12 @@ def ss_len(src, kb, s, t, k: Const, ns):
     ss_le(p2 * n, ope)
     if const(k == 0):
         if ns == 1:
-            # A transfer's or a burn's: its signature field's length, or a burn's message's, follows the run.
+            # A transfer's or a burn's: its signature field's length, or a burn's message's, follows the run. A SoFi
+            # vault creation's funding policy: the second's length, or the signature field's (ss_piece).
             kd = s[GEN ** SQ_KIND]
-            assert (kd + 39) * (kd + 5) == 0
+            assert (kd + 39) * (kd + 5) * (kd + 35) * (kd + 38) == 0
             if n == 1:
+                assert (kd + 39) * (kd + 5) == 0
                 nx = StackBuf(1)
                 if kd == 5:
                     nx[0] = GEN ** SA_MSGLEN
@@ -1361,7 +1365,8 @@ def ss_piece(src, kb, s, t):
     r2 = run / tk
     p2 = p * tk
     c = StackBuf(5)
-    c[4] = s[GEN ** SQ_ONL]
+    # The count of a market vault creation's funding policies after this piece (SQ_ONL), written once on each path.
+    on = s[GEN ** SQ_ONL]
     if r2 == 1:
         c[1] = 1
         if rk == GEN ** SR_IDS:
@@ -1375,27 +1380,43 @@ def ss_piece(src, kb, s, t):
             c[3] = s[GEN ** SQ_POL]
             if rk == GEN ** SR_OPSIG:
                 c[0] = GEN ** SA_OPEND
+                c[4] = on
             else:
                 if rk == GEN ** SR_TID:
+                    c[4] = on
                     if s[GEN ** SQ_KIND] == 20:
                         c[0] = GEN ** SA_AMOUNT
                     else:
                         c[0] = GEN ** SA_PC
                 else:
                     if rk == GEN ** SR_PAID:
-                        # A payment's carried policy: a burn's message's length follows, a transfer's signature
-                        # field's.
-                        if s[GEN ** SQ_KIND] == 5:
+                        # A policy not parsed: after a burn's its message's length follows; after a market vault
+                        # creation's first of two funding policies, the second's length (SQ_ONL 1, then 2, as
+                        # ss_polfin counts them); else the signature field's.
+                        pk = s[GEN ** SQ_KIND]
+                        if pk == 5:
                             c[0] = GEN ** SA_MSGLEN
+                            c[4] = on
                         else:
-                            c[0] = GEN ** SA_SIGLEN
+                            if (pk + 35) * (pk + 38) == 0:
+                                if on == 1:
+                                    c[0] = GEN ** SA_POLLEN
+                                    c[4] = 2
+                                else:
+                                    c[0] = GEN ** SA_SIGLEN
+                                    c[4] = on
+                            else:
+                                c[0] = GEN ** SA_SIGLEN
+                                c[4] = on
                     else:
                         c[0] = 1
+                        c[4] = on
     else:
         c[0] = GEN ** SA_RUN
         c[1] = rk
         c[2] = s[GEN ** SQ_POLF]
         c[3] = s[GEN ** SQ_POL]
+        c[4] = on
     ss_ctl(t, p2, c[0], s[GEN ** SQ_LAST], s[GEN ** SQ_OPE], r2, c[1])
     ss_strs(t, s[GEN ** SQ_TIPF], s[GEN ** SQ_ODF], c[2], s[GEN ** SQ_TIP], s[GEN ** SQ_OD], c[3])
     t[GEN ** SQ_ONL] = c[4]

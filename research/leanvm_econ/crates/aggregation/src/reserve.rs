@@ -1,17 +1,16 @@
 //! Research build: the faucet reserve's lineage carry RC_g (`vault_step::reserve`) as the second program proves it,
 //! and the calls an SDK makes:
 //!
-//! - [`extend`]: build RC_n for a new release from RC_{n-1} (or from R_0 at n = 1): the release's head and its leaf,
-//!   the reserve step, the authority leaf over the release's entry's evidence, the reserve discharge. Five proofs.
-//! - [`claim_fact`]: the facts node that proves a faucet claim's F_res from RC_n (and the claim's other owed facts
-//!   from a facts child): what discharges the claim's carry together with the register discharge.
+//! - [`extend`]: build RC_n for a new release from RC_{n-1} (or from R_0 at n = 1), in one proof: the release read
+//!   whole and its two signatures (the faucet claimant's) verified, the reserve step. A faucet claim's one proof takes
+//!   RC_n as its source child (F_res).
 //! - [`verify`]: a carry's proof verified, a reserve-lineage carry owing nothing.
 //! - `crate::endpoint::accept_reserve_head` and `accept_reserve_head_from`: a carry authenticated as DSM's current
 //!   reserve state from the head's two successor cells as Core's `resolve_successor` reads them.
 //!
 //! Proving is the prover's `P`. Nothing here reads storage or a cell: the endpoint takes Core's readings as given.
 
-use crate::{AggregateError, AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts, EconomicKind, EconomicStatement, EconomicWork, aggregate_economic_work};
+use crate::{AggregateError, AggregateProof, EconomicClaims, EconomicKind, EconomicStatement, EconomicWork, aggregate_economic_work};
 use crate::node::EconomicReserveStep;
 use isa::Prover;
 use vault_step::facts;
@@ -57,16 +56,6 @@ pub fn carry_of(s: &EconomicStatement) -> Option<Carry> {
     Carry::of_digests(s.position, &s.digests().map(|d| *d))
 }
 
-/// F_res as the facts node builds it from a child's cells, whatever the child is: the program refuses a child that is
-/// not a reserve-lineage carry owing nothing.
-pub(crate) fn claim_fact_of_cells(s: &EconomicStatement) -> D32 {
-    let mut key = [0u8; vault_step::spx::PK_BYTES];
-    key[..32].copy_from_slice(&s.anchors);
-    key[32..].copy_from_slice(&s.manifest);
-    let position = u64::from_le_bytes(s.witness[..8].try_into().expect("8 bytes"));
-    facts::reserve_claim(&s.root_prev, s.position, &s.network, &s.claim_prev, &s.proof_prev, position, &s.operation, &key)
-}
-
 /// Why a carry cannot be built or used.
 #[derive(Debug)]
 pub enum ReserveError {
@@ -83,43 +72,13 @@ pub enum ReserveError {
     Node(&'static str, AggregateError),
 }
 
-/// The proofs [`extend`] makes, each with its claims: the release's run (its segments, `crate::release::prove`) and
-/// its leaf, the reserve step, the authority leaf, and RC_n.
-pub struct Extended {
-    pub release_run: crate::release::Proofs,
-    pub release_leaf: Proven,
-    pub step: Proven,
-    pub authority_leaf: Proven,
-    pub carry: Proven,
-}
-
-fn work<P: Prover>(what: &'static str, children: &[Proven], w: EconomicWork<'_>) -> Result<Proven, ReserveError> {
-    aggregate_economic_work::<P>(children, 1, w)
-        .map(|(claims, proof, _)| (claims, proof))
-        .map_err(|e| ReserveError::Node(what, e))
-}
-
-fn facts_of() -> EconomicFacts {
-    EconomicFacts {
-        kids: vec![],
-        authority: None,
-        successor: None,
-        credit_successor: None,
-        faucet_successor: None,
-        release_run: None,
-        source: None,
-        successor_run: None,
-        reserve: None,
-    }
-}
-
 /// RC_n for the release `envelope` (Core's encoding, as written to the reserve's successor cell): extending `parent`,
 /// RC_{n-1} owing nothing, or R_0 when `parent` is None (n = 1). `siblings` are the 32 siblings of leaf n under the
 /// parent's history root (under the empty tree at n = 1): the left ones are the parent lineage's frontier, the right
 /// ones empty subtrees; the program refuses siblings that do not fold to the parent's root, so they may come from
 /// anywhere. The reference checks the step first (Core's `release_constructible` against the parent's state), so a
-/// release Core refuses is refused here before anything is proven.
-pub fn extend<P: Prover>(parent: Option<&Proven>, envelope: &[u8], siblings: &[D32]) -> Result<Extended, ReserveError> {
+/// release Core refuses is refused here before anything is proven. One proof: RC_n owing nothing.
+pub fn extend<P: Prover>(parent: Option<&Proven>, envelope: &[u8], siblings: &[D32]) -> Result<(Proven, isa::Stats), ReserveError> {
     use vault_step::econ;
     let (r, parts) = econ::release(envelope).map_err(|_| ReserveError::NotARelease)?;
     if r.reserve_id != econ::era_reserve_id(facts::NETWORK) {
@@ -149,43 +108,14 @@ pub fn extend<P: Prover>(parent: Option<&Proven>, envelope: &[u8], siblings: &[D
         }
     };
     rv::reserve_step(parent_carry.as_ref().map(|(c, d)| (c, d)), &read, &authority, siblings).map_err(|e| ReserveError::Refused(e.0))?;
-    // The release read in segments, each signature verified in the segment holding its bytes, then the leaf over the
-    // whole run (F_rel).
-    let release_run = crate::release::prove::<P>(envelope).map_err(|e| ReserveError::Node("the release's segments", e))?;
-    let release_leaf = work::<P>(
-        "the release leaf",
-        std::slice::from_ref(release_run.run()),
-        EconomicWork::Facts(&EconomicFacts { release_run: Some(0), ..facts_of() }),
-    )?;
-    let (children, rs) = match parent {
-        None => (vec![release_leaf.clone()], EconomicReserveStep { parent: None, facts: 0, release: read, authority, history: siblings.to_vec() }),
-        Some(p) => (
-            vec![p.clone(), release_leaf.clone()],
-            EconomicReserveStep { parent: Some(0), facts: 1, release: read, authority, history: siblings.to_vec() },
-        ),
+    let (children, parent) = match parent {
+        None => (vec![], None),
+        Some(p) => (vec![p.clone()], Some(0)),
     };
-    let step = work::<P>("the reserve step", &children, EconomicWork::ReserveStep(&rs))?;
-    let authority_leaf =
-        crate::authority::leaf::<P>(parts.entry_evidence, &r.entry.genesis, &r.entry.device, &r.entry.authority_position)
-            .map_err(|e| ReserveError::Node("the entry's authority leaf", e))?;
-    let carry = work::<P>(
-        "the reserve discharge",
-        &[step.clone(), authority_leaf.clone()],
-        EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }),
-    )?;
-    Ok(Extended { release_run, release_leaf, step, authority_leaf, carry })
-}
-
-/// The facts node that proves a faucet claim's F_res from `carry` (RC_n owing nothing), after the facts `kid` states
-/// (`kid_facts`, its list): the claim's authority and successor facts, or its successor fact alone when it inherits
-/// its authority. Its list is the claim's owed list when RC_n is the release's carry at the claim's generation,
-/// recipient and position.
-pub fn claim_fact<P: Prover>(kid: &Proven, kid_facts: &[D32], carry: &Proven) -> Result<Proven, ReserveError> {
-    work::<P>(
-        "the claim's reserve fact",
-        &[kid.clone(), carry.clone()],
-        EconomicWork::Facts(&EconomicFacts { kids: vec![(0, kid_facts.to_vec())], reserve: Some(1), ..facts_of() }),
-    )
+    let rs = EconomicReserveStep { parent, envelope, release: read, authority, history: siblings.to_vec() };
+    aggregate_economic_work::<P>(&children, 1, EconomicWork::ReserveStep(&rs))
+        .map(|(claims, proof, stats)| ((claims, proof), stats))
+        .map_err(|e| ReserveError::Node("the reserve step", e))
 }
 
 /// A carry's proof verified, a reserve-lineage carry owing nothing: its statement's carry.

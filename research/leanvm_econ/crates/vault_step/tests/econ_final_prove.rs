@@ -34,8 +34,12 @@ fn step_digest(q: u64) -> D32 {
     h(b"test/step-digest", &[&q.to_le_bytes()])
 }
 
+/// A's credit at `q` as its one proof merges it: a step after the register's first, its parent carry naming the
+/// register's authority fact (cells 20-21), which the step inherits.
 fn merged(c: &Credit) -> (Slot, vault_step::econ_final_program::Owed, Witness, [F128; 2]) {
-    let (step, owed) = credit_slot(c);
+    let (mut step, owed) = credit_slot(c);
+    let fact = authority_fact(&step, &owed, &c.fin);
+    step[20..22].copy_from_slice(&vault_step::program::cells(&fact));
     let (w, public) = hints(&c.claim, &step, &step_digest(c.fin.position), &owed, &siblings(c));
     (step, owed, w, public)
 }
@@ -51,15 +55,15 @@ fn the_carry_names_the_step_and_the_claim() {
     let (step, owed, _, _) = merged(&c);
     let fin = &c.fin;
     let carried = carry(&step, &step_digest(3), &owed, fin, &siblings(&c));
-    // The carry owes no signature: the merge verifies S1 in the claim, the authority leaf the delegation and the
-    // transition, the successor leaf the device's. It owes the authority's fact, then the successor's (the very fact
-    // the successor leaf states of Core's evidence for the claim's key and the substrate signing digest), then the
-    // payer's carry.
+    // The facts the credit's one proof closes: the successor's (the very fact the successor read states of Core's
+    // evidence for the claim's key and the substrate signing digest), then the payer's carry. No authority fact (stated
+    // at the first step, inherited after) and no signature: Core checks the current claim's natively.
     let owes = owed_facts(&step, &owed, fin);
     let leaf = vault_step::econ_final_program::credit_successor_fact_of(successor_evidence(&c), &c.inputs.genesis, &c.inputs.device, &fin.key)
         .expect("Core's evidence");
     let credit = owed.credit.as_ref().expect("a credit");
-    assert_eq!(owes, [authority_fact(&step, &owed, fin), leaf, credit.source(&vault_step::econ_final_program::digest_at(&step, 2))]);
+    assert_eq!(owes, [leaf, credit.source(&vault_step::econ_final_program::digest_at(&step, 2))]);
+    assert_eq!(carried[32..34], [F128::from(0u128); 2], "the carry owes nothing: its one proof closes the facts");
     assert_eq!(carried[0], F128::from(3u128));
     assert_eq!(carried[1..20], step[1..20]);
     assert_eq!(carried[22..24], step[22..24]);
@@ -173,48 +177,24 @@ fn the_merge_refuses_a_claim_that_does_not_name_the_step() {
     // The step's owed statement opened with another C.
     let w = with(&witness, "ef_owed", 0, |e| e[0] = e[0] + F128::new(1, 0));
     refused(&p, "an owed statement opened with another C", &w, public);
-    // Another root key than the authority evidence's, stating the carry the real key makes.
+    // Another root key than the one the parent's authority fact names, stating the carry the real key makes.
     let w = with(&witness, "ef_authority", 0, |e| e[0] = e[0] + F128::new(1, 0));
     refused(&p, "another root key", &w, public);
     // A carry offered as the step.
     let w = with(&witness, "ef_step", 0, |e| e[0] = F128::from(3u128));
     refused(&p, "a carry offered as the step", &w, public);
-    // A changed signature cell: the claim's own check refuses it. (That the id reads the checked cells, and no
-    // others, is the_merge_verifies_the_claims_own_signature's and zz_review_facts_hash's.)
-    let w = with(&witness, "sx_wots", 0, |e| e[0] = e[0] + F128::new(1, 0));
+    // A changed signature cell: the claim's id reads the cells in place, so the carry's id is not the claim's.
+    let w = with(&witness, "ss_sig", 0, |e| e[0] = e[0] + F128::new(1, 0));
     refused(&p, "a changed signature cell", &w, public);
     // A claim field byte.
     let w = with(&witness, "ef_bytes", 3, |e| e[0] = e[0] + F128::new(1, 0));
     refused(&p, "a changed claim field", &w, public);
 }
 
-/// S1 is verified in the claim's own bytes, the ones its id hashes. A claim whose signature bytes are changed (its id
-/// that of the changed bytes, as the carry states it), proven with the check's streams of Core's valid signature, is
-/// refused: the signature the check verified is not the one the claim carries.
-#[test]
-fn the_merge_verifies_the_claims_own_signature() {
-    let p = program();
-    let c = at(3);
-    let (step, owed, witness, _) = merged(&c);
-    let digest = step_digest(3);
-    for offset in [0, 20_000, vault_step::spx::SIG_BYTES - 1] {
-        let mut other = c.claim.clone();
-        other[vault_step::econ_final_program::CLAIM_SIG_AT + offset] ^= 1;
-        let (fin, _) = vault_step::econ::claim(&other).expect("Core decodes it (the signature is checked, not decoded)");
-        let mut w = witness_of(&other, &step, &digest, &owed, &siblings(&c));
-        for (name, entries) in w.iter_mut() {
-            if name.starts_with("sx_") {
-                let honest = witness.iter().find(|(n, _)| n == name).expect("the honest stream");
-                entries.clone_from(&honest.1);
-            }
-        }
-        refused(&p, "another signature's check for the claim's bytes", &w, statement(&carry(&step, &digest, &owed, &fin, &siblings(&c))));
-    }
-}
-
-/// The authority is proven once per authority fact. A step whose parent carry names this step's authority fact owes
-/// only its successor evidence's fact and the payer's carry, and the merge proves it; the carry names the same fact
-/// for the next step. Told to inherit from a parent that names another authority, the merge is refused.
+/// The authority fact is stated at the register's first step and inherited after. A step whose parent carry names
+/// this step's authority fact closes only its successor evidence's fact and the payer's carry, and the merge proves
+/// it; the carry names the same fact for the next step. A step after the first whose parent names another authority
+/// is refused.
 #[test]
 fn the_authority_is_proven_once_and_inherited_while_it_stays() {
     let p = program();
@@ -237,9 +217,9 @@ fn the_authority_is_proven_once_and_inherited_while_it_stays() {
     };
     verify(&p, &public, &proof).expect("verifies");
     eprintln!("ECON-MERGE inherited cycles={}", stats.cycles);
-    // Another parent authority, the merge told to inherit, stating the carry that owes only the two facts.
+    // Another parent authority, at a step after the first (so it inherits), stating the carry with the parent's.
     let (other, _) = credit_slot(&c);
-    let w = with(&witness_of(&c.claim, &other, &step_digest(5), &owed, &siblings(&c)), "ef_inherit", 0, |e| e[0] = F128::from(1u128));
+    let w = witness_of(&c.claim, &other, &step_digest(5), &owed, &siblings(&c));
     let mut stated = carry(&step, &step_digest(5), &owed, fin, &siblings(&c));
     stated[20..22].copy_from_slice(&other[20..22]);
     refused(&p, "inheriting another parent's authority", &w, statement(&stated));
@@ -277,6 +257,6 @@ fn the_successor_leaf_states_the_fact_the_merge_owes() {
     // The facts node reads the evidence as Core does: the stream reference states this fact of it.
     assert_eq!(Some(fact), vault_step::successor_stream::credit_successor_fact(evidence, &g, &d, &key));
     let (step, owed) = credit_slot(&c);
-    // After the authority's fact, the credit's.
-    assert_eq!(Some(&fact), owed_facts(&step, &owed, &c.fin).get(1));
+    // The credit's, first: no authority fact is owed.
+    assert_eq!(Some(&fact), owed_facts(&step, &owed, &c.fin).first());
 }

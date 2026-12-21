@@ -55,8 +55,10 @@ fn vault_head(d: &TestDevice, m: &Market) -> sofi_vault_head::VaultHead {
 /// root holds, and trades again from there: the next position realizes on top
 /// of the restored one.
 ///
-/// MUTATION CONTROL: with the replay of a realized position refused, as before
-/// it was built (`fold_own`), the restore is refused and this goes red.
+/// Under DSM Amendment A49 the restore takes a head only through its carry:
+/// until a carry proves a resolved SoFi position, a head there refuses the
+/// restore, and this goes red. It is not rerun until every transition kind is
+/// converted (owner's rule, 2026-12-21).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_wallet_restored_after_a_realized_trade_holds_both_tokens_and_trades_on() {

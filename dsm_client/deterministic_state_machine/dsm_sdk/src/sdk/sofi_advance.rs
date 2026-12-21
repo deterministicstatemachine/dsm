@@ -533,7 +533,7 @@ pub(crate) async fn own_closure_objects(
                 position,
                 ..
             } => {
-                let Some(built_on) = own_root_before(*position)? else {
+                let Some(built_on) = own_root_before(genesis, device_id, *position).await? else {
                     continue;
                 };
                 if let Some(bytes) =
@@ -549,25 +549,38 @@ pub(crate) async fn own_closure_objects(
 }
 
 /// The root this device's position `position` was built on — the root its
-/// admitted position `position - 1` selected — which routes the cells of
+/// position `position - 1` selected — which routes the cells of
 /// `position` (`s(q)` from the parent root, as [`crate::sdk::sofi_register::cells_of`] routes `F.q` by
-/// `P.void_root`). `None` when this device admitted no position there that
-/// selected a root.
-fn own_root_before(position: u64) -> Result<Option<D32>, DsmError> {
+/// `P.void_root`). `None` when position `position - 1` selected no root or
+/// was not admitted. The admitted head is read as this device admitted it; a
+/// position before it is read one hop, Core's check of it from its own parent
+/// (DSM Amendment A49).
+async fn own_root_before(
+    genesis: &D32,
+    device_id: &D32,
+    position: u64,
+) -> Result<Option<D32>, DsmError> {
     let Some(before) = position.checked_sub(1) else {
         return Ok(None);
     };
-    Ok(
-        match economic_lineage::get_admitted_at(before)
-            .map_err(|e| storage("admitted history", e))?
-        {
-            Some(AdmittedEconomicPosition::SingleRoot { economic_root, .. }) => Some(economic_root),
-            Some(AdmittedEconomicPosition::ResolvedSofi { selected_root, .. }) => {
-                Some(selected_root)
-            }
-            Some(AdmittedEconomicPosition::UnresolvedSofi { .. }) | None => None,
+    if before == 0 {
+        return Ok(None);
+    }
+    Ok(match crate::sdk::head_rows::own_position(before)? {
+        crate::sdk::head_rows::OwnPosition::Head(admitted) => match admitted {
+            AdmittedEconomicPosition::SingleRoot { economic_root, .. } => Some(economic_root),
+            AdmittedEconomicPosition::ResolvedSofi { selected_root, .. } => Some(selected_root),
+            AdmittedEconomicPosition::UnresolvedSofi { .. } => None,
         },
-    )
+        crate::sdk::head_rows::OwnPosition::NotAdmitted => None,
+        crate::sdk::head_rows::OwnPosition::BeforeHead => {
+            match crate::sdk::economic_registers::own_root_one_hop(*genesis, *device_id, before).await {
+                Ok((root, _)) => Some(root.economic_root()),
+                Err(dsm::economic::provenance::PeerLineageFailure::Unresolved(_)) => None,
+                Err(e) => return Err(storage("the register at the position before", e)),
+            }
+        }
+    })
 }
 
 /// The bytes final at `K_root(position)` of `(genesis, device_id)`, routed

@@ -133,12 +133,11 @@ fn entry_authority(envelope: &[u8]) -> EntryAuthority {
     EntryAuthority::of(&a)
 }
 
-/// The step from `parent` by the release of `row`, then discharged.
+/// The step from `parent` by the release of `row`: RC_n, owing nothing.
 fn extend(history: &mut Fixed, parent: Option<(&Carry, &D32)>, envelope: &[u8]) -> Result<Carry, rv::Refused> {
     let read = rv::release_read(envelope).expect("Core's release decodes");
     let n = read.generation;
-    let step = rv::reserve_step(parent, &read, &entry_authority(envelope), &history.siblings(n))?;
-    let rc = rv::discharge(&step, &step.owed)?;
+    let rc = rv::reserve_step(parent, &read, &entry_authority(envelope), &history.siblings(n))?;
     history.append(&rc.entry());
     Ok(rc)
 }
@@ -205,9 +204,9 @@ fn the_carry_chain_is_cores_lineage() {
         rv::reserve_step(Some((&rc1, &[0; 32])), &read, &entry_authority(field(&f, "g2", "release")), &Fixed::default().siblings(2)),
         Err(rv::Refused("the history siblings do not show leaf n empty under the parent's history"))
     );
-    // A discharge with another list than the step owes.
+    // The step owes nothing: its release is read and its signatures verified in its one proof.
     let step = rv::reserve_step(Some((&rc1, &[0; 32])), &read, &entry_authority(field(&f, "g2", "release")), &h1.siblings(2)).expect("the step");
-    assert_eq!(rv::discharge(&step, &[0; 32]), Err(rv::Refused("the facts proven are not what the reserve step owes")));
+    assert_eq!(step.owed, [0; 32], "RC_2 owes nothing");
 }
 
 /// A carry standing at generation `g` with the state `at_generation(g, predecessor)`: the reference proves nothing,

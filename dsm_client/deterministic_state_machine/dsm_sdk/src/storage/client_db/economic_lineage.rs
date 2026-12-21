@@ -461,11 +461,10 @@ pub fn record_admitted_with_conn(
 }
 
 /// Record `admitted` in this device's admitted history alone, INSIDE the
-/// caller's transaction: what [`get_admitted_at`] reads. A wallet restored from
-/// its phrase writes every position its register's replay proved before its
-/// head this way (DSM Amendment A40), as its device recorded each when it
-/// admitted it.
-pub fn record_admitted_history_with_conn(
+/// caller's transaction: what [`get_admitted_at`] reads. A restored wallet's
+/// history starts at its head (DSM Amendment A49): a position before it is read
+/// one hop when it is asked for, never written at restore.
+fn record_admitted_history_with_conn(
     tx: &Transaction<'_>,
     admitted: &AdmittedEconomicPosition,
 ) -> Result<()> {

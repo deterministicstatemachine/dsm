@@ -109,21 +109,21 @@ fn u64_le(n: u64) -> [u8; 8] {
 }
 
 /// What a wallet restored from its phrase admits of its register (DSM
-/// Amendment A40), inside the restore's transaction: every position the
-/// replay proved before the head into the admitted history, as the wallet's
-/// device recorded each when it admitted it, then the head with its leaves.
-fn record_restored_lineage(
+/// Amendment A49), inside the restore's transaction: its head, with the leaves
+/// that recompute the head's root. Nothing before the head is written: a
+/// position before it is read one hop when it is asked for.
+fn record_restored_head(
     tx: &rusqlite::Transaction<'_>,
-    lineage: &dsm::economic::peer_lineage::OwnLineage,
+    head: Option<&crate::sdk::head_rows::RestoredHead>,
 ) -> anyhow::Result<()> {
-    use crate::storage::client_db::economic_lineage;
-    let Some((head, before)) = lineage.admitted().split_last() else {
-        return Ok(());
-    };
-    for admitted in before {
-        economic_lineage::record_admitted_history_with_conn(tx, admitted)?;
+    match head {
+        Some(head) => crate::storage::client_db::economic_lineage::record_admitted_with_conn(
+            tx,
+            &head.admitted,
+            &head.rows,
+        ),
+        None => Ok(()),
     }
-    economic_lineage::record_admitted_with_conn(tx, head, lineage.rows())
 }
 
 /// Why `operation` may not move value out of this device now, if it may not:
@@ -725,17 +725,22 @@ impl CoreSDK {
     }
 
     /// A wallet restored from its phrase takes its own register's head as its
-    /// admitted position: the head Core re-verified and folded
-    /// (`replay_own_lineage`), its leaves as the leaf cache, and the balances
-    /// they hold on the genesis head, in ONE transaction. Refused unless this
-    /// device holds its genesis head and nothing admitted.
+    /// admitted position (DSM Amendment A49): the head Core validated one hop,
+    /// whose carry verified, its leaves (which recompute its root) as the leaf
+    /// cache, and the balances they hold on the genesis head, in ONE
+    /// transaction. A register holding no claim leaves the genesis head as it
+    /// is. Refused unless this device holds its genesis head and nothing
+    /// admitted.
     pub(crate) fn restore_admitted_head(
         &self,
-        lineage: &dsm::economic::peer_lineage::OwnLineage,
+        restored: Option<&crate::sdk::head_rows::RestoredHead>,
     ) -> Result<(), DsmError> {
         use crate::storage::client_db::{get_connection, update_bcr_device_head_with_conn};
         let storage = |what: &str, e: String| {
             DsmError::storage(format!("restore: {what}: {e}"), None::<std::io::Error>)
+        };
+        let Some(restored) = restored else {
+            return Ok(());
         };
         let mut sm = self.state_machine.lock();
         let head = sm.device_head().cloned().ok_or_else(|| {
@@ -745,7 +750,8 @@ impl CoreSDK {
             .map_err(|e| storage("the admitted position", e.to_string()))?;
         if admitted.is_some() {
             // A restore that stopped after this write and runs again finds the same head.
-            if admitted.as_ref() == lineage.head() && head.balances_snapshot() == lineage.balances()
+            if admitted.as_ref() == Some(&restored.admitted)
+                && head.balances_snapshot() == restored.tree.balances()
             {
                 return Ok(());
             }
@@ -753,7 +759,7 @@ impl CoreSDK {
                 "restore: this device already admitted a position of its own",
             ));
         }
-        let restored = head.restored_from_register(lineage)?;
+        let next = head.restored_from_register(&restored.tree)?;
         {
             let binding = get_connection().map_err(|e| storage("db", e.to_string()))?;
             let mut conn = binding
@@ -762,62 +768,37 @@ impl CoreSDK {
             let tx = conn
                 .transaction()
                 .map_err(|e| storage("tx", e.to_string()))?;
-            record_restored_lineage(&tx, lineage)
-                .map_err(|e| storage("the admitted positions", e.to_string()))?;
-            // The vault states its realized SoFi positions left, as its device
-            // recorded them when it admitted each (MR-DSM-0331).
-            for post in lineage.vault_heads() {
-                if let Some(replaced) =
-                    crate::storage::client_db::sofi_vault_head::record_resolved_with_conn(&tx, post)
-                        .map_err(|e| storage("a vault head", e.to_string()))?
-                {
-                    log::warn!("[restore] {replaced}");
-                }
-            }
-            update_bcr_device_head_with_conn(&tx, &restored)
+            record_restored_head(&tx, Some(restored))
+                .map_err(|e| storage("the admitted head", e.to_string()))?;
+            update_bcr_device_head_with_conn(&tx, &next)
                 .map_err(|e| storage("the head", e.to_string()))?;
             tx.commit().map_err(|e| storage("commit", e.to_string()))?;
         }
-        sm.set_device_head(restored);
+        sm.set_device_head(next);
         Ok(())
     }
 
     /// A wallet restored from its phrase takes the latest backup it kept on the
     /// nodes (DSM Amendment A40) — its contacts, their chain state and the
     /// device head — only when that backup was taken at exactly the register
-    /// position `lineage` re-verified, and its head holds exactly the balances
-    /// the register holds there. The backup's tables, its head and the
+    /// position the restore established (`restored`, DSM Amendment A49), and
+    /// its head holds exactly the balances the register holds there. The backup's tables, its head and the
     /// register's admitted position are written in ONE transaction. Refused,
     /// with nothing written, otherwise.
     pub(crate) fn restore_from_backup(
         &self,
-        lineage: &dsm::economic::peer_lineage::OwnLineage,
+        restored: Option<&crate::sdk::head_rows::RestoredHead>,
         body: &crate::sdk::wallet_backup_flow::Body,
     ) -> Result<(), DsmError> {
         use crate::storage::client_db::get_connection;
         let storage = |what: &str, e: String| {
             DsmError::storage(format!("restore: {what}: {e}"), None::<std::io::Error>)
         };
-        let registered = match lineage.head() {
-            None => None,
-            Some(dsm::economic::lineage::AdmittedEconomicPosition::SingleRoot {
-                economic_position,
-                economic_root,
-                ..
-            })
-            | Some(dsm::economic::lineage::AdmittedEconomicPosition::ResolvedSofi {
-                economic_position,
-                selected_root: economic_root,
-                ..
-            }) => Some((*economic_position, *economic_root)),
-            Some(dsm::economic::lineage::AdmittedEconomicPosition::UnresolvedSofi {
-                economic_position,
-                ..
-            }) => {
-                return Err(DsmError::invalid_operation(format!(
-                    "restore: the register's head at {economic_position} is unresolved"
-                )))
-            }
+        let registered = restored.map(crate::sdk::head_rows::RestoredHead::coordinate);
+        let no_balances = std::collections::BTreeMap::new();
+        let balances = match restored {
+            Some(restored) => restored.tree.balances(),
+            None => &no_balances,
         };
         if body.admitted != registered {
             return Err(DsmError::invalid_operation(format!(
@@ -845,7 +826,7 @@ impl CoreSDK {
                 "restore: the backup's head is another wallet's",
             ));
         }
-        if head.balances_snapshot() != lineage.balances() {
+        if head.balances_snapshot() != balances {
             return Err(DsmError::invalid_operation(
                 "restore: the backup's head holds other balances than the register's head",
             ));
@@ -876,8 +857,8 @@ impl CoreSDK {
                 .transaction()
                 .map_err(|e| storage("tx", e.to_string()))?;
             crate::sdk::wallet_backup_flow::install(&tx, body)?;
-            record_restored_lineage(&tx, lineage)
-                .map_err(|e| storage("the admitted positions", e.to_string()))?;
+            record_restored_head(&tx, restored)
+                .map_err(|e| storage("the admitted head", e.to_string()))?;
             tx.commit().map_err(|e| storage("commit", e.to_string()))?;
         }
         sm.set_device_head(head);

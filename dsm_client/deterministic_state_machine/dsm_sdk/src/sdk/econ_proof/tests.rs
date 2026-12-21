@@ -77,7 +77,6 @@ fn each_engine_refuses_the_others_proof() {
         OutputClaims::All,
         1,
         std::slice::from_ref(&step2),
-        None,
     )
     .expect("the economic engine proves");
     assert!(econ_node.1.verify_economic(&econ_node.0), "the economic engine accepts its own proof");
@@ -222,29 +221,15 @@ fn credit_of(r: RawStep) -> RawCredit {
 }
 
 /// A's faucet claim at position 1 in Core's vector, a generation-1 release from R_0, as the wallet proves it: RC_1
-/// from R_0 ([`engine::extend_reserve`]), then A's carry of the claim discharged against it ([`engine::prove_faucet`]).
+/// from R_0 in its one proof ([`engine::extend_reserve`]), then A's carry of the claim in its one proof over it
+/// ([`engine::prove_faucet`]).
 fn vector_faucet_carry(f: &BTreeMap<&'static str, &'static [u8]>) -> Node {
     let (_, release) = vs::econ_program::vector_faucet(f, vs::econ_program::Side::A).expect("the faucet claim");
     let mut rec = Recorder::new("faucet position=1".into());
     let rc1 = engine::extend_reserve(None, release, &history::first(), &mut rec).expect("RC_1 from R_0");
     let a1 = engine::prove_faucet(&raw(f, "a", 1), release, &rc1, None, &history::first(), &mut rec).expect("A's faucet carry");
     let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
-    assert_eq!(
-        names,
-        [
-            "reserve 1 release leaf",
-            "reserve 1 step",
-            "reserve 1 entry authority leaf",
-            "reserve 1 discharge",
-            "faucet step",
-            "faucet merge",
-            "faucet successor leaf",
-            "authority leaf",
-            "facts",
-            "reserve fact",
-            "discharge",
-        ]
-    );
+    assert_eq!(names, ["reserve 1 step", "faucet claim"], "RC_1 and the claim, one proof each");
     a1
 }
 
@@ -322,7 +307,7 @@ fn a_payment_carried_end_to_end_and_every_unbound_carry_refused() {
     let b1 = engine::prove_credit(&credit_of(b1_raw.clone()), &payer_debit, || Ok(a2.clone()), None, &history::first(), &mut rec)
         .expect("B's credit carry");
     let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
-    assert_eq!(names, ["credit step", "credit merge", "credit successor leaf", "authority leaf", "credit facts", "fold", "discharge"]);
+    assert_eq!(names, ["credit"], "the credit is one proof, the payer's carry its source child");
     let b1_own = NativeOwn {
         set_id: set_id(&b1_raw),
         genesis: b1_raw.genesis,
@@ -841,7 +826,7 @@ fn core_accepts_a_faucet_claim_at_any_position_only_through_its_own_bound_carry(
     engine::prove_faucet(&g3, rel3, &rc2, Some(&k1), &w2, &mut rec).expect_err("RC_2 is another release's carry");
     let k2 = engine::prove_faucet(&g3, rel3, &rc3, Some(&k1), &w2, &mut rec).expect("A's second claim from K_1 and RC_3");
     let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
-    assert!(names.ends_with(&["reserve fact", "discharge"]), "{names:?}");
+    assert_eq!(names, ["faucet claim"], "the claim at 2 is one proof over K_1 and RC_3");
     let s = carried_statement(&k2);
     assert_eq!((s.position, s.root_prev), (2, g3.root_prev), "K_2 extends K_1");
 
@@ -938,7 +923,7 @@ fn core_accepts_a_creation_and_a_burn_only_through_their_own_bound_carries() {
     assert!(rec.stages.is_empty(), "nothing was proven for a policy that is not the token's");
     let k2 = engine::prove_create(&a2, policy, Some(&k1), &w2, &mut rec).expect("the creation's carry");
     let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
-    assert!(names.contains(&"anchored policy") && names.ends_with(&["discharge"]), "{names:?}");
+    assert_eq!(names, ["creation"], "the creation is one proof");
     let w3 = next(&w2, &k2);
     let k3 = engine::prove_payment(&a3, &k2, &w3, &mut Recorder::new("payer position=3".into())).expect("the transfer's carry");
     let w4 = next(&w3, &k3);
@@ -1032,7 +1017,7 @@ fn core_accepts_each_sofi_step_only_through_its_own_bound_carry() {
         let mut rec = Recorder::new(format!("sofi position={}", q + 1));
         let k = engine::prove_sofi(raw, Some(&carries[q - 1]), &witness, &mut rec).expect("the SoFi step's carry");
         let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
-        assert!(names.first() == Some(&"sofi step") && names.ends_with(&["discharge"]), "{names:?}");
+        assert_eq!(names, ["sofi"], "the SoFi step is one proof");
         carries.push(k);
     }
 

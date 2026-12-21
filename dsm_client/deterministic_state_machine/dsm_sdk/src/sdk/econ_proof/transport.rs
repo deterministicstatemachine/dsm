@@ -69,9 +69,14 @@ pub async fn publish(set: &StorageSet, locator: &D32, record: &[u8]) -> Result<P
     publish_under(set, NS_BUNDLE, NS_LOCATOR, locator, record).await
 }
 
-/// Put a history witness record at every member and append its address under its witness locator.
+/// Put a history witness record at every member and append its address under its witness locator, then the head's
+/// sealed leaf rows beside it once a member took the witness (DSM Amendment A49, [`crate::sdk::head_rows`]).
 pub async fn publish_witness(set: &StorageSet, locator: &D32, record: &[u8]) -> Result<Published, DsmError> {
-    publish_under(set, NS_WITNESS, NS_WITNESS_LOCATOR, locator, record).await
+    let published = publish_under(set, NS_WITNESS, NS_WITNESS_LOCATOR, locator, record).await?;
+    if published.took_object > 0 && published.took_index > 0 {
+        crate::sdk::head_rows::publish_beside_witness(set, locator).await?;
+    }
+    Ok(published)
 }
 
 /// Put the debit objects record at every member and append its address under the payer's objects locator.

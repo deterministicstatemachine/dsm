@@ -129,12 +129,12 @@ fn program_payment_any_end() -> &'static isa::Program {
 const PAYMENT_STATEMENT: &str = "    fi, la, i0, i1, o0, o1 = ss_segment_of(1)\n    o[1] = 7\n    o[GEN] = 0\n    o[GEN ** 2] = i0\n    \
     o[GEN ** 3] = i1\n    o[GEN ** 4] = o0\n    o[GEN ** 5] = o1\n    o[GEN ** 6] = fi\n    o[GEN ** 7] = la\n";
 
-/// The payment's read of `e` as `aggregation`'s node hints it: the one segment of `Plan::payment`, the signature
+/// The payment's read of `e` as `aggregation`'s node hints it: the one segment of `Plan::transition`, the signature
 /// check's streams left out, the device's signature hinted as its cells (`ss_sig`). `None` when the node refuses the
 /// evidence before proving: one segment does not hold it (`PAYMENT_PAST_ONE_SEGMENT`), or it is shorter than a
 /// signature.
 fn payment_entries(e: &[u8], signer: &Signer) -> Option<Entries> {
-    let plan = Plan::payment(e);
+    let plan = Plan::transition(e);
     if hashed(e, &plan)[0] > BUDGET.single || e.len() < stream::SIG_BYTES as usize {
         return None;
     }
@@ -1382,7 +1382,7 @@ fn every_evidence_core_refuses_fails_in_the_payments_read() {
     assert_eq!(controls.len(), 31);
     let (mut stated, mut refused, mut before) = (Vec::new(), 0usize, Vec::new());
     for (e, verdict) in &controls {
-        let plan = Plan::payment(e.bytes);
+        let plan = Plan::transition(e.bytes);
         let end = &plan.segments[0].to;
         let signed = econ::substrate_sign_digest(&e.genesis, &e.device, &end.c_dsm_plus, &end.operation_digest);
         let signer = Signer { key: &e.key, signed: &signed, credit: false };

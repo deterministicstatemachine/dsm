@@ -116,7 +116,7 @@ impl EntryAuthority {
     }
 }
 
-/// RC_g, or the reserve step's statement before its entry's authority is discharged (`owed` nonzero).
+/// RC_g: the reserve step's carry, owing nothing (its release read and its signatures verified in its one proof).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Carry {
     pub generation: u64,
@@ -246,7 +246,8 @@ pub fn entry_authority_fact(r: &facts::Release, a: &EntryAuthority) -> D32 {
 /// `release_constructible` checks against the parent: the parent owes nothing, n = g + 1 (n = 1 from R_0), n is a
 /// generation the reserve has (`amount <= remaining`: n ≤ 800,000,000), the release's parent root is X_{n-1}, its set
 /// the parent's. The state it installs: X_n of the remaining supply S − n·10,000 and predecessor the release's
-/// address; d_n; the entry's authority fact owed; leaf n written by `siblings`, the 32 siblings of leaf n under the
+/// address; d_n; the entry's authority fact stated (no authority evidence is read: Core checks the release's entry
+/// natively), owing nothing, its release read and its signatures verified in the same proof; leaf n written by `siblings`, the 32 siblings of leaf n under the
 /// parent's history root (the empty tree's at n = 1), which must hold no leaf there.
 pub fn reserve_step(
     parent: Option<(&Carry, &D32)>,
@@ -321,17 +322,9 @@ pub fn reserve_step_unchecked(
         key: r.key,
         authority: authority_fact,
         parent: parent_digest,
-        owed: facts::list(&[authority_fact]),
+        owed: [0; 32],
         history: history::fold(history::leaf(&entry), n, siblings),
     }
-}
-
-/// The reserve discharge: the step's carry owing nothing once a facts proof states its owed list.
-pub fn discharge(step: &Carry, facts_list: &D32) -> Result<Carry, Refused> {
-    if *facts_list != step.owed {
-        return Err(Refused("the facts proven are not what the reserve step owes"));
-    }
-    Ok(Carry { owed: [0; 32], ..*step })
 }
 
 /// F_res of a faucet claim, from RC_n owing nothing: the release at step_n is the reserve's step at generation n under

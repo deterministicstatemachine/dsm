@@ -229,16 +229,6 @@ impl ValidatedEconomicRoot {
     }
 }
 
-/// Every balance the leaves `rows` hold, once they recompute `root` under the
-/// same check [`ValidatedEconomicRoot::admitted_tree`] makes of a leaf cache:
-/// for leaves a replay of a lineage folded, whose root its walk proved.
-pub(crate) fn balances_of_rows(
-    rows: &[LeafRow],
-    root: &[u8; 32],
-) -> Result<std::collections::BTreeMap<[u8; 32], u64>, LeafCacheError> {
-    Ok(balances_of(tree_of_rows(rows, root)?.1))
-}
-
 /// The balances among `states`, by policy commit.
 fn balances_of(states: Vec<EconomicLeafState>) -> std::collections::BTreeMap<[u8; 32], u64> {
     let mut balances = std::collections::BTreeMap::new();

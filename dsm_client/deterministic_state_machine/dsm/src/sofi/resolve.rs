@@ -56,8 +56,8 @@ use super::facts::{
     LegReads, NotEstablished, ResolvedParent, TraderAtParent,
 };
 use super::lineage::{
-    advance_own_replayed, advance_peer_resolved, AdvanceError, PeerResolvedAdvance,
-    ResolvedAdvance, genesis_accepted, kept_genesis_accepted, AcceptedVaultGenesis,
+    advance_peer_resolved, AdvanceError, PeerResolvedAdvance,
+    genesis_accepted, kept_genesis_accepted, AcceptedVaultGenesis,
     KeptOwnerCreation, GenesisInvalid, GenesisMissing, GenesisRefusal,
 };
 use super::publication::{recognize_setup, Signed};
@@ -3473,16 +3473,6 @@ impl<R: SofiReads + ?Sized> crate::economic::peer_lineage::ConditionalPositionRe
             .peer_position(previous, parent, held)?;
         Ok((advanced.root, advanced.claim))
     }
-
-    fn replay(
-        &self,
-        previous: &crate::economic::lineage::ValidatedEconomicRoot,
-        parent: &ParentClaimRef,
-        held: &SofiResolutionClaim,
-    ) -> Result<ResolvedAdvance, PeerLineageFailure> {
-        self.after(previous, parent)
-            .own_position_replayed(previous, parent, held)
-    }
 }
 
 impl<R: SofiReads + ?Sized> PeerPositionResolver<'_, R> {
@@ -3539,27 +3529,6 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
     ) -> Result<PeerResolvedAdvance, PeerLineageFailure> {
         let facts = self.position_facts(previous, held)?;
         advance_peer_resolved(
-            previous,
-            &facts.precommit,
-            &facts.fulfillment,
-            parent_claim,
-            &facts.established,
-        )
-        .map_err(|e| advance_failure(held.position, e))
-    }
-
-    /// The trader's OWN position `q`, replayed by a wallet restored from its
-    /// phrase (DSM Amendment A40): the same stages and the same facts as
-    /// [`Self::peer_position`], and what the realization installed, derived as
-    /// the trader's device derived it ([`advance_own_replayed`]).
-    pub fn own_position_replayed(
-        &self,
-        previous: &crate::economic::lineage::ValidatedEconomicRoot,
-        parent_claim: &ParentClaimRef,
-        held: &SofiResolutionClaim,
-    ) -> Result<ResolvedAdvance, PeerLineageFailure> {
-        let facts = self.position_facts(previous, held)?;
-        advance_own_replayed(
             previous,
             &facts.precommit,
             &facts.fulfillment,

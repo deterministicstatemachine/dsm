@@ -819,44 +819,54 @@ impl SofiReads for LiveSofiReads<'_> {
         device_id: &D32,
         position: u64,
     ) -> Result<AcceptedClaim, PeerLineageFailure> {
-        if self.own != Some((*genesis, *device_id)) {
-            // Another trader's position: the claim accepted there, its step
-            // validated from its own parent (SoFi Amendment
-            // S15, MR-SOFI-0347) — a SoFi position's by its resolution, since
-            // a setup made right after one names that claim — or the walk's
-            // failure in the class it gave it. This operation's contexts keep
-            // each claim Core established.
-            let members = as_ccb_members(self.set)
-                .map_err(|e| PeerLineageFailure::Incomplete(format!("the storage set: {e}")))?;
-            let conditional = PeerPositionResolver {
-                reads: self,
-                members: &members,
-                set_id: self.set.id(),
-                network_id: &self.network,
-                programs: crate::sdk::outcome_programs::registry(),
-            };
-            return established_once(
-                &self.once.peer_claims,
-                (*genesis, *device_id, position),
-                || {
-                    resolve_peer_claim(
-                        &self.peer_resolver(),
-                        &self.network,
-                        genesis,
-                        device_id,
-                        position,
-                        &conditional,
-                    )
-                },
-            );
+        // This device's own head, as it admitted it; a position of its own past
+        // the head was not admitted. One before the head is read one hop, as
+        // any trader's is (DSM Amendment A49).
+        if self.own == Some((*genesis, *device_id)) {
+            match crate::sdk::head_rows::own_position(position)
+                .map_err(|e| PeerLineageFailure::Incomplete(format!("the admitted head: {e}")))?
+            {
+                crate::sdk::head_rows::OwnPosition::Head(admitted) => {
+                    return AcceptedClaim::rehydrate_from_admitted_store(*genesis, *device_id, admitted)
+                        .map_err(|unresolved| PeerLineageFailure::Unresolved(unresolved.to_string()));
+                }
+                crate::sdk::head_rows::OwnPosition::NotAdmitted => {
+                    return Err(PeerLineageFailure::Incomplete(format!(
+                        "no admitted position at {position}"
+                    )));
+                }
+                crate::sdk::head_rows::OwnPosition::BeforeHead => {}
+            }
         }
-        let admitted = economic_lineage::get_admitted_at(position)
-            .map_err(|e| PeerLineageFailure::Incomplete(format!("admitted history: {e}")))?
-            .ok_or_else(|| {
-                PeerLineageFailure::Incomplete(format!("no admitted position at {position}"))
-            })?;
-        AcceptedClaim::rehydrate_from_admitted_store(*genesis, *device_id, admitted)
-            .map_err(|unresolved| PeerLineageFailure::Unresolved(unresolved.to_string()))
+        // Another trader's position, or one of this device's own before its
+        // head: the claim accepted there, its step validated from its
+        // own parent (SoFi Amendment S15, MR-SOFI-0347) — a SoFi position's by
+        // its resolution, since a setup made right after one names that claim
+        // — or the check's failure in the class it gave it. This operation's
+        // contexts keep each claim Core established.
+        let members = as_ccb_members(self.set)
+            .map_err(|e| PeerLineageFailure::Incomplete(format!("the storage set: {e}")))?;
+        let conditional = PeerPositionResolver {
+            reads: self,
+            members: &members,
+            set_id: self.set.id(),
+            network_id: &self.network,
+            programs: crate::sdk::outcome_programs::registry(),
+        };
+        established_once(
+            &self.once.peer_claims,
+            (*genesis, *device_id, position),
+            || {
+                resolve_peer_claim(
+                    &self.peer_resolver(),
+                    &self.network,
+                    genesis,
+                    device_id,
+                    position,
+                    &conditional,
+                )
+            },
+        )
     }
 
     fn record_proven(

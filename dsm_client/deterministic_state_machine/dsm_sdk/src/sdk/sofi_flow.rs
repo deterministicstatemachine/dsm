@@ -2013,14 +2013,14 @@ pub(crate) async fn own_setup_ref(
         &derive::relationship_index_key(genesis, device_id, vault_id),
         &dsm::sofi::publication::recognize_setup_by_relationship,
     )?;
-    if let Some(setup_ref) = admitted_setup(&own)? {
+    if let Some(setup_ref) = admitted_setup(genesis, device_id, &own).await? {
         return Ok(setup_ref);
     }
     let (setups, complete) = match fetch_setup_for(set, genesis, device_id, vault_id).await? {
         Discovered::Complete(setups) => (setups, true),
         Discovered::Partial(setups) => (setups, false),
     };
-    if let Some(setup_ref) = admitted_setup(&setups)? {
+    if let Some(setup_ref) = admitted_setup(genesis, device_id, &setups).await? {
         return Ok(setup_ref);
     }
     // A setup the scan could not establish may be the one this device
@@ -2038,18 +2038,38 @@ pub(crate) async fn own_setup_ref(
 }
 
 /// The reference of the setup among `setups` that this device admitted: the
-/// one whose root is the economic root its admitted history holds at the
-/// position after the setup's.
-fn admitted_setup(setups: &[Signed<SofiSetupBody>]) -> Result<Option<D32>, DsmError> {
+/// one whose root is the economic root this device's register selected at the
+/// position after the setup's. The admitted head is read as this device
+/// admitted it; a position before it is read one hop, Core's check of it from
+/// its own parent (DSM Amendment A49).
+async fn admitted_setup(
+    genesis: &D32,
+    device_id: &D32,
+    setups: &[Signed<SofiSetupBody>],
+) -> Result<Option<D32>, DsmError> {
     for signed in setups {
         let admitted_at = next_position(signed.body.position()).map_err(refuse)?;
-        if let Some(AdmittedEconomicPosition::SingleRoot { economic_root, .. }) =
-            economic_lineage::get_admitted_at(admitted_at)
-                .map_err(|e| storage("admitted history", e))?
-        {
-            if economic_root == *signed.body.setup_root() {
-                return Ok(Some(derive::setup_ref(&signed.body)));
+        let root = match crate::sdk::head_rows::own_position(admitted_at)? {
+            crate::sdk::head_rows::OwnPosition::Head(AdmittedEconomicPosition::SingleRoot {
+                economic_root,
+                ..
+            }) => Some(economic_root),
+            crate::sdk::head_rows::OwnPosition::Head(_) => None,
+            crate::sdk::head_rows::OwnPosition::NotAdmitted => None,
+            crate::sdk::head_rows::OwnPosition::BeforeHead => {
+                match crate::sdk::economic_registers::own_root_one_hop(*genesis, *device_id, admitted_at)
+                    .await
+                {
+                    Ok((root, dsm::sofi::wire::ParentClaimRef::SingleRoot { .. })) => {
+                        Some(root.economic_root())
+                    }
+                    Ok((_, dsm::sofi::wire::ParentClaimRef::Conditional { .. })) => None,
+                    Err(e) => return Err(storage("the register at the setup's position", e)),
+                }
             }
+        };
+        if root.as_ref() == Some(signed.body.setup_root()) {
+            return Ok(Some(derive::setup_ref(&signed.body)));
         }
     }
     Ok(None)

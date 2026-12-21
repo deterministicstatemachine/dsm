@@ -40,6 +40,7 @@ pub mod payment_finalization; // an admitted payment installed once (DSM Amendme
 pub mod runtime_config;
 pub mod sdk_context;
 pub mod wallet_backup_flow; // a wallet's sealed backups (DSM Amendment A40)
+pub mod head_rows; // a wallet's head leaves, sealed beside its carry, and the restore from them (DSM Amendment A49)
 
 // Re-export SdkContext for convenient access
 pub use sdk_context::SdkContext;

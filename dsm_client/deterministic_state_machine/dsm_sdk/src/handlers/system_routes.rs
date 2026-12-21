@@ -173,10 +173,11 @@ pub(crate) fn handle_create_genesis_v2(args: &[u8]) -> AppResult {
 /// its 24 words (owner, 2026-11-19: "It needs to come back from the network then."). The SAME
 /// identity: the phrase re-derives the wallet's genesis, device id and keys exactly as
 /// `system.createGenesisV2` derived them. Before anything is installed, the network must hold this
-/// wallet's directory entry naming exactly that identity. Then its own register is re-verified from
-/// its activation root to its head and its leaves folded from every step's witness, so the wallet
-/// comes back at its last online balance; a register that does not reach its head rolls the
-/// identity back. Its contacts come back from the latest backup taken at exactly the register's
+/// wallet's directory entry naming exactly that identity. Then its register's head is validated one
+/// hop, its carry verified and the leaves it published beside that carry taken only when they
+/// recompute the head's root (DSM Amendment A49), so the wallet comes back at its last online
+/// balance with nothing before its head read; a head not decided yet, or one whose carry or leaves
+/// are not in hand, rolls the identity back. Its contacts come back from the latest backup taken at exactly the register's
 /// head, and each offline account from that backup advanced through its origin cells; Connect
 /// sessions, local history and anything since the last backup do not.
 pub(crate) async fn handle_restore_from_phrase(args: &[u8]) -> AppResult {
@@ -260,7 +261,7 @@ pub(crate) async fn handle_restore_from_phrase(args: &[u8]) -> AppResult {
     }
 
     // 3. Install: the seed cached and sealed, the identity, and the published directory entry as
-    //    this device's own. The register's walk below keeps what it reads under this identity.
+    //    this device's own. The register's reads below keep what they read under this identity.
     use crate::generated::genesis_lifecycle_event::Kind as LifecycleKind;
     let emit = |kind: LifecycleKind, progress: u32| emit_lifecycle(ROUTE, kind, progress);
     let _securing = Securing::begin();
@@ -279,27 +280,13 @@ pub(crate) async fn handle_restore_from_phrase(args: &[u8]) -> AppResult {
             "{ROUTE}: keeping this wallet's directory entry: {e}"
         ));
     }
-    // 4. Its last online balance: its own register re-verified to its head, its leaves folded.
-    let lineage = match crate::sdk::economic_registers::replay_own_register(
-        network_id.as_bytes().to_vec(),
-        g,
-        devid,
-    )
-    .await
-    {
-        Ok(lineage) => lineage,
+    // 4. Its last online balance: its register's head, validated one hop, its carry verified and its published
+    //    leaves taken only when they recompute the head's root (DSM Amendment A49). Nothing before the head is read.
+    let restored = match crate::sdk::head_rows::restore_head(&set, network_id.as_bytes(), g, devid).await {
+        Ok(restored) => restored,
         Err(e) => return rolled_back_error(format!("{ROUTE}: this wallet's register: {e}")),
     };
-    match lineage.stop() {
-        dsm::economic::peer_lineage::HeadStop::Head => {}
-        dsm::economic::peer_lineage::HeadStop::Short(why) => {
-            return rolled_back_error(format!(
-                "{ROUTE}: this wallet's register is not decided past position {}: {why}; try \
-                 again shortly",
-                lineage.reached()
-            ))
-        }
-    }
+    let reached = restored.as_ref().map(|h| h.admitted.economic_position());
 
     // 5. Its contacts: the backup its device keeps in its one slot on the nodes (DSM Amendment
     //    A40), installed only when it is the wallet as it stood at the register's head. A slot the
@@ -322,7 +309,7 @@ pub(crate) async fn handle_restore_from_phrase(args: &[u8]) -> AppResult {
             if let Err(e) = crate::sdk::wallet_backup_flow::record_latest(n) {
                 return rolled_back_error(format!("{ROUTE}: {e}"));
             }
-            match installed.core.restore_from_backup(&lineage, &body) {
+            match installed.core.restore_from_backup(restored.as_ref(), &body) {
                 Ok(()) => Some(n),
                 Err(e) => {
                     log::warn!("{ROUTE}: backup {n} not installed, contacts stay off: {e}");
@@ -336,7 +323,7 @@ pub(crate) async fn handle_restore_from_phrase(args: &[u8]) -> AppResult {
         }
     };
     if installed_backup.is_none() {
-        if let Err(e) = installed.core.restore_admitted_head(&lineage) {
+        if let Err(e) = installed.core.restore_admitted_head(restored.as_ref()) {
             return rolled_back_error(format!("{ROUTE}: installing the register's head: {e}"));
         }
     }
@@ -381,19 +368,13 @@ pub(crate) async fn handle_restore_from_phrase(args: &[u8]) -> AppResult {
             );
         }
     }
-    // 7. Its prover: the carry at its register's head and the history witness for its next position, recovered from
-    //    the carries it published on the storage nodes and verified before they are kept (DSM Amendment A47). The
-    //    wallet is restored either way; a recovery that fails is the reason its next carry names.
+    // 7. Its prover: the head carry the restore verified, with the history witness for its next position, kept as the
+    //    parent its next carry is proven from (DSM Amendment A49).
     #[cfg(feature = "econ-proof")]
-    match crate::sdk::econ_proof::recover::after_restore(&set, g, devid, lineage.admitted()).await {
-        Ok(Some(recovered)) => {
-            log::info!(
-                "{ROUTE}: the carry at position {} recovered",
-                recovered.head
-            )
+    if let Some(head) = &restored {
+        if let Err(e) = crate::sdk::econ_proof::recover::keep(&head.carry) {
+            return rolled_back_error(format!("{ROUTE}: keeping the head's carry: {e}"));
         }
-        Ok(None) => log::info!("{ROUTE}: the register is at its activation; no carry to recover"),
-        Err(e) => log::error!("{ROUTE}: the carries were not recovered: {e}"),
     }
     emit(LifecycleKind::GenesisKindSecuringProgress, 85);
     let device_id_b32 = crate::util::text_id::encode_base32_crockford(&devid);
@@ -401,9 +382,9 @@ pub(crate) async fn handle_restore_from_phrase(args: &[u8]) -> AppResult {
         return rolled_back_error(e);
     }
     log::info!(
-        "{ROUTE}: wallet {} restored at register position {}, contacts from backup {:?}",
+        "{ROUTE}: wallet {} restored at register position {:?}, contacts from backup {:?}",
         &device_id_b32[..8.min(device_id_b32.len())],
-        lineage.reached(),
+        reached,
         installed_backup
     );
     emit(LifecycleKind::GenesisKindSecuringComplete, 0);

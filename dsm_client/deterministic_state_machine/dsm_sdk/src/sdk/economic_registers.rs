@@ -548,47 +548,54 @@ pub(crate) fn resolve_peer<F: PeerEvidenceFetcher>(
     record_established("step", peer_devid, peer_economic_position, checked)
 }
 
-/// This wallet's own lineage as the register on `network_id` holds it,
-/// re-verified from its activation root and its leaves folded from every
-/// step's witness (`replay_own_lineage`): what a wallet restored from its
-/// phrase admits as its own head, once its identity is installed. Nothing local
-/// is read but what this device recorded of other peers.
-pub(crate) async fn replay_own_register(
-    network_id: Vec<u8>,
+/// The root this wallet's register selected at `position` and the reference a
+/// later step names it by, validated one hop from its own parent by Core (DSM
+/// Amendment A14), over `set` and the live register: what a restored wallet
+/// (DSM Amendment A49) reads of a position before its head when it is asked
+/// for one, and what its restore reads of the head itself. Nothing before the
+/// position is read. To be called off the async runtime.
+pub(crate) fn own_root_at(
+    set: &StorageSet,
+    runtime: &tokio::runtime::Handle,
+    network_id: &[u8],
+    genesis: &[u8; 32],
+    device_id: &[u8; 32],
+    position: u64,
+) -> Result<(ValidatedEconomicRoot, ParentClaimRef), PeerLineageFailure> {
+    let live = LiveRegisterResolver {
+        set,
+        runtime: runtime.clone(),
+        expected_network_id: network_id.to_vec(),
+        checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
+    };
+    let sofi = crate::sdk::sofi_reads::VerifierContext::new(set, None, None)
+        .map_err(|e| PeerLineageFailure::Incomplete(format!("SoFi reads: {e}")))?;
+    resolve_peer_root(
+        &live,
+        network_id,
+        genesis,
+        device_id,
+        position,
+        &sofi.peer_position_resolver(),
+    )
+}
+
+/// [`own_root_at`] on the committed network's register set, from async code.
+pub(crate) async fn own_root_one_hop(
     genesis: [u8; 32],
     device_id: [u8; 32],
-) -> Result<dsm::economic::peer_lineage::OwnLineage, String> {
+    position: u64,
+) -> Result<(ValidatedEconomicRoot, ParentClaimRef), PeerLineageFailure> {
+    let network_id = crate::sdk::economic_admission_flow::committed_network_id()
+        .map_err(|e| PeerLineageFailure::Incomplete(format!("the committed network: {e}")))?;
     let set = crate::sdk::storage_set::canonical_set(&network_id)
-        .map_err(|e| format!("the register set: {e}"))?;
+        .map_err(|e| PeerLineageFailure::Incomplete(format!("the register set: {e}")))?;
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
-        let live = LiveRegisterResolver {
-            set: &set,
-            runtime,
-            expected_network_id: network_id.clone(),
-            checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
-        };
-        let sofi = crate::sdk::sofi_reads::VerifierContext::new(&set, None, None)
-            .map_err(|e| format!("SoFi reads: {e}"))?;
-        let checked = dsm::economic::peer_lineage::replay_own_lineage(
-            &live,
-            &network_id,
-            &genesis,
-            &device_id,
-            &StoredOfflineRecords,
-            &sofi.peer_position_resolver(),
-        )
-        .map_err(|e| e.to_string())?;
-        log_cost(
-            "own lineage",
-            &device_id,
-            checked.answer().reached(),
-            &checked.cost(),
-        );
-        Ok(checked.into_answer())
+        own_root_at(&set, &runtime, &network_id, &genesis, &device_id, position)
     })
     .await
-    .map_err(|e| format!("the replay of this wallet's register did not finish: {e}"))?
+    .map_err(|e| PeerLineageFailure::Incomplete(format!("the one-hop read did not finish: {e}")))?
 }
 
 /// The root a trader selected at a position and the reference a later `P`

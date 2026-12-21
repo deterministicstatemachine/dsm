@@ -53,12 +53,8 @@ fn second_source(first: &str) -> String {
         (
             "\ndef main():".to_string(),
             format!(
-                "{econ_defs}\n{merge_defs}\n{create_defs}\n{sofi_defs}\n{PAYMENT_DEFS}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
+                "{econ_defs}\n{merge_defs}\n{create_defs}\n{sofi_defs}\n{TRANSITION_DEFS}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
             ),
-        ),
-        (
-            "    vs_outs = HeapBuf(VS_ALL)\n".to_string(),
-            "    vs_outs = HeapBuf(VS_ALL)\n    ec_out = HeapBuf(29)\n".to_string(),
         ),
         (
             "    own_0, own_1 = statement_digest(".to_string(),
@@ -174,321 +170,87 @@ const BOUND_PAD: &str = "    dbg_pad = StackBuf(5)
             dpe = dpe * dpm
 ";
 
-/// The node's economic slot (DSM Amendment A46, not in force). A slot with a step holds the step's statement, kind 2.
-/// The step is either the first, from the activation root at position 0, and names A46's `c_0` as its parent and as
-/// the commitment before it; or it extends a child that is a **carry** (kind 3) of the same network, genesis and
-/// device, at the step's position before and root before, under the same authority, owing nothing. It then takes the
-/// carry's claim and proof commitment as the ones before it, its authority fact, and names the statement digest this node rebuilt
-/// for that child, and verified it against, as its parent. A child stated as a step is never taken. The cells, two a
-/// digest after the mark and the position: 2 network, 4 genesis, 6 device, 8 root before, 10 root, 12 claim before,
-/// 14 proof before, 16 operation, 18 witness, 20 (a step: its parent's authority fact; a carry: zero), 22 manifest, 24 authority, 26 parent, 28 proof, 30 claim,
-/// 32 owed, 34 history (a step: its parent carry's history root, the empty tree's at the first step; a carry: the
-/// root after its own position's leaf is written), 36 zero (once the EK keys; the carry holds none since the acceptance
-/// bundle's signatures left it).
+/// The node's economic slot (DSM Amendment A46, not in force). Each economic node is one proof of one transition, and
+/// there is no other economic node:
 ///
-/// A slot with a successor segment (`ec_sseg`) holds a run of successor evidence's segments (kind 7,
-/// `claims::EconomicKind::Successor`): cells 2, 3 the digest of the state the run starts from, 4, 5 the digest of the
-/// state it ends at or, ended, the successor fact, 6 whether it starts the evidence, 7 whether it ends it. A segment
-/// that is not the evidence's first extends a child that is such a run.
+/// - a register's transition (`ec_pay`, `ec_transition`): a debit or a burn, a credit, a faucet claim, a token creation
+///   or a SoFi step, its parent carry verified as a child (none at the register's first step, from the activation
+///   root), its step, its merge and its successor evidence's read in one trace, and a credit's source (the payer's
+///   carry) or a faucet claim's reserve fact (the reserve-lineage carry RC_n) verified as a second child. It states
+///   the carry (kind 3) owing nothing. The cells, two a digest after the mark and the position: 2 network, 4 genesis,
+///   6 device, 8 root before, 10 root, 12 claim before, 14 proof before, 16 operation, 18 witness, 20 the step's
+///   terms (its statement), 22 manifest, 24 authority fact, 26 parent, 28 proof (the step's statement digest), 30
+///   claim, 32 owed (zero), 34 history (the root after its own position's leaf is written), 36 zero;
+/// - a reserve step (`ec_rstep`, research build): release n read whole in the trace (both its signatures, the
+///   faucet claimant's, verified there, where they first occur), extending the child that is RC_{n-1} owing nothing,
+///   or R_0 at n = 1. It states RC_n (kind 8, `claims::EconomicKind::Reserve`; `vault_step::reserve`) owing nothing.
 ///
-/// A slot with a reserve step (`ec_rstep`, research build) holds a **reserve-lineage carry** (kind 8,
-/// `claims::EconomicKind::Reserve`; `vault_step::reserve`): release n's fact from a facts child, extending the child that
-/// is RC_{n-1} owing nothing, or R_0 at n = 1; owing its release's entry's authority fact until a discharge proves it.
-/// No other arm takes a child of mark 8, and the reserve step takes no child of another mark.
-///
-/// A slot with an authority segment (`ec_aseg`, research build) holds a run of authority evidence's segments (kind 10,
-/// `claims::EconomicKind::AuthoritySegment`; `guests/auth_seg.py`), as a successor segment's slot: cells 2, 3 the
-/// digest of the state the run starts from, 4, 5 the digest of the state it ends at or, ended, the authority fact, 6
-/// whether it starts the evidence, 7 whether it ends it. With `ag_rel` the slot holds a run of a reserve release's
-/// segments instead (kind 11, `claims::EconomicKind::ReleaseSegment`; `guests/rel_seg.py`), the same cells, ended the
-/// release fact; a node's children are of its own mark. Only a facts node takes a run that both starts and ends the
-/// read, as its fact (`fx_facts`).
-///
-/// A slot with a merge holds a **carry** (kind 3): the node verified a child stated as a step, and the registered
-/// claim names that step's fields (`ef_carry`). It takes no storage evidence: which claim DSM accepted is the
-/// receiving endpoint's reading of the head's cell. The carry is the step's fields, cell 20 zero, the digest this node
-/// rebuilt for the step child as its proof, the claim's entry digest as its claim, and as owed the step's owed with
-/// the claim's signature.
+/// A node doing neither states zeros.
 const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     own_econ = own_vault * GEN ** EC_OFF
-    ec_on = hint_witness("ec_on")
-    assert ec_on * ec_on == ec_on
-    ec_merge = hint_witness("ec_merge")
-    assert ec_merge * ec_merge == ec_merge
-    assert ec_on * ec_merge == 0
-    ec_facts = hint_witness("ec_facts")
-    assert ec_facts * ec_facts == ec_facts
-    ec_disch = hint_witness("ec_discharge")
-    assert ec_disch * ec_disch == ec_disch
-    assert (ec_on + ec_merge) * ec_facts == 0
-    assert (ec_on + ec_merge + ec_facts) * ec_disch == 0
-    ec_sseg = hint_witness("ec_sseg")
-    assert ec_sseg * ec_sseg == ec_sseg
-    assert (ec_on + ec_merge + ec_facts + ec_disch) * ec_sseg == 0
     ec_rstep = hint_witness("ec_rstep")
     assert ec_rstep * ec_rstep == ec_rstep
-    assert (ec_on + ec_merge + ec_facts + ec_disch + ec_sseg) * ec_rstep == 0
-    ec_aseg = hint_witness("ec_aseg")
-    assert ec_aseg * ec_aseg == ec_aseg
-    assert (ec_on + ec_merge + ec_facts + ec_disch + ec_sseg + ec_rstep) * ec_aseg == 0
     ec_pay = hint_witness("ec_pay")
     assert ec_pay * ec_pay == ec_pay
-    assert (ec_on + ec_merge + ec_facts + ec_disch + ec_sseg + ec_rstep + ec_aseg) * ec_pay == 0
-    # The window tables (TAB), filled where a node reads them: T_0, the SPX constants and T_1..T_3 in a merge, a facts
-    # list, a successor evidence segment, a reserve step, and an authority evidence or release segment. The flags are
+    assert ec_rstep * ec_pay == 0
+    # The window tables (TAB), filled where a node reads them: T_0, the SPX constants and T_1..T_3. The flags are
     # exclusive, so their sum is one or zero.
-    ec_tab = ec_merge + ec_facts + ec_sseg + ec_rstep + ec_aseg + ec_pay
+    ec_tab = ec_rstep + ec_pay
     if ec_tab == 1:
         sx_tab_fill0(tabs)
         sx_tab_fill123(tabs)
-    if ec_merge == 1:
-        ec_xm = hint_witness("ec_merges")
-        assert n_children_g != 1
-        assert log(ec_xm) < log(n_children_g)
-        ec_st = child_vaults * ec_xm ** VS_ALL * GEN ** EC_OFF
-        ec_mi = ec_xm * ec_xm
-        ef_carry(ec_st, child_pi[ec_mi], child_pi[ec_mi * GEN], own_econ)
+    if ec_pay == 1:
+        ec_transition(child_vaults, n_children_g, child_pi, own_econ, VS_ALL, EC_OFF)
     else:
-        if ec_on == 1:
-            # Research build: a token creation (es_create), which reads the stream functions and so the window
-            # tables, filled here (no other flag that fills them is set with ec_on); else a credit or a faucet claim.
-            ec_cr = hint_witness("ec_create")
-            assert ec_cr * ec_cr == ec_cr
-            # Research build: a SoFi setup or vault creation (es_sofi), which reads them too.
-            ec_sf = hint_witness("ec_sofi")
-            assert ec_sf * ec_sf == ec_sf
-            assert ec_cr * ec_sf == 0
-            if ec_cr + ec_sf == 1:
-                sx_tab_fill0(tabs)
-                sx_tab_fill123(tabs)
-            if ec_cr == 1:
-                es_create(ec_out)
-            else:
-                if ec_sf == 1:
-                    es_sofi(ec_out)
-                else:
-                    # A credit of a peer's debit or a faucet claim (es_step). A debit or a burn is no step node: its
-                    # one proof is ec_payment's.
-                    es_step(ec_out)
-            own_econ[GEN ** 0] = 2
-            own_econ[GEN ** 1] = ec_out[GEN ** 9]
-            own_econ[GEN ** 2] = ec_out[GEN ** 20]
-            own_econ[GEN ** 3] = ec_out[GEN ** 21]
-            for i in unroll(0, 8):
-                own_econ[GEN ** (4 + i)] = ec_out[GEN ** i]
-            own_econ[GEN ** 16] = ec_out[GEN ** 14]
-            own_econ[GEN ** 17] = ec_out[GEN ** 15]
-            own_econ[GEN ** 18] = ec_out[GEN ** 16]
-            own_econ[GEN ** 19] = ec_out[GEN ** 17]
-            own_econ[GEN ** 22] = ec_out[GEN ** 18]
-            own_econ[GEN ** 23] = ec_out[GEN ** 19]
-            own_econ[GEN ** 24] = ec_out[GEN ** 12]
-            own_econ[GEN ** 25] = ec_out[GEN ** 13]
-            for i in unroll(28, 32):
-                own_econ[GEN ** i] = 0
-            own_econ[GEN ** 32] = ec_out[GEN ** 10]
-            own_econ[GEN ** 33] = ec_out[GEN ** 11]
-            own_econ[GEN ** 36] = 0
-            own_econ[GEN ** 37] = 0
-            ec_act = ec_out[GEN ** 24]
-            if ec_act == 1:
-                # A first step's claim before: Core's activation parent, which its claim's field 10 names.
-                own_econ[GEN ** 12] = EF_ACT_PARENT0
-                own_econ[GEN ** 13] = EF_ACT_PARENT1
-                own_econ[GEN ** 14] = ec_out[GEN ** 22]
-                own_econ[GEN ** 15] = ec_out[GEN ** 23]
-                own_econ[GEN ** 20] = 0
-                own_econ[GEN ** 21] = 0
-                own_econ[GEN ** 26] = ec_out[GEN ** 22]
-                own_econ[GEN ** 27] = ec_out[GEN ** 23]
-                own_econ[GEN ** 34] = HX_EMPTY[2 * HX_DEPTH]
-                own_econ[GEN ** 35] = HX_EMPTY[2 * HX_DEPTH + 1]
-            else:
-                ec_xc = hint_witness("ec_extends")
-                assert n_children_g != 1
-                assert log(ec_xc) < log(n_children_g)
-                ec_prev = child_vaults * ec_xc ** VS_ALL * GEN ** EC_OFF
-                assert ec_prev[GEN ** 0] == 3
-                assert ec_prev[GEN ** 1] == ec_out[GEN ** 8]
-                for i in unroll(2, 8):
-                    assert ec_prev[GEN ** i] == own_econ[GEN ** i]
-                assert ec_prev[GEN ** 10] == ec_out[GEN ** 4]
-                assert ec_prev[GEN ** 11] == ec_out[GEN ** 5]
-                assert ec_prev[GEN ** 32] == 0
-                assert ec_prev[GEN ** 33] == 0
-                own_econ[GEN ** 12] = ec_prev[GEN ** 30]
-                own_econ[GEN ** 13] = ec_prev[GEN ** 31]
-                own_econ[GEN ** 14] = ec_prev[GEN ** 28]
-                own_econ[GEN ** 15] = ec_prev[GEN ** 29]
-                own_econ[GEN ** 20] = ec_prev[GEN ** 24]
-                own_econ[GEN ** 21] = ec_prev[GEN ** 25]
-                ec_pi = ec_xc * ec_xc
-                own_econ[GEN ** 26] = child_pi[ec_pi]
-                own_econ[GEN ** 27] = child_pi[ec_pi * GEN]
-                own_econ[GEN ** 34] = ec_prev[GEN ** 34]
-                own_econ[GEN ** 35] = ec_prev[GEN ** 35]
+        if ec_rstep == 1:
+            rs_step(child_vaults, n_children_g, child_pi, own_econ, VS_ALL, EC_OFF)
         else:
-            if ec_facts == 1:
-                fx_facts(child_vaults, n_children_g, own_econ, VS_ALL, EC_OFF)
-            else:
-                if ec_disch == 1:
-                    fx_discharge(child_vaults, n_children_g, own_econ, VS_ALL, EC_OFF)
-                else:
-                    if ec_sseg == 1:
-                        # A segment of successor evidence (guests/succ_seg.py): the evidence's first,
-                        # with no child, or one that extends the child that is the run of the segments
-                        # before it: a successor run (mark 7), not ended, whose end
-                        # digest is the digest of the state this segment starts from. The run it states
-                        # starts where the child's does. Every value taken from the child is a cell of
-                        # the statement this node verified it against.
-                        sg_f, sg_l, sg_i0, sg_i1, sg_o0, sg_o1 = ss_segment()
-                        own_econ[GEN ** 0] = 7
-                        own_econ[GEN ** 1] = 0
-                        if sg_f == 1:
-                            own_econ[GEN ** 2] = sg_i0
-                            own_econ[GEN ** 3] = sg_i1
-                            own_econ[GEN ** 6] = 1
-                        else:
-                            sg_x = hint_witness("sg_extends")
-                            assert n_children_g != 1
-                            assert log(sg_x) < log(n_children_g)
-                            sg_c = child_vaults * sg_x ** VS_ALL * GEN ** EC_OFF
-                            assert sg_c[GEN ** 0] == 7
-                            assert sg_c[GEN ** 7] == 0
-                            assert sg_c[GEN ** 4] == sg_i0
-                            assert sg_c[GEN ** 5] == sg_i1
-                            own_econ[GEN ** 2] = sg_c[GEN ** 2]
-                            own_econ[GEN ** 3] = sg_c[GEN ** 3]
-                            own_econ[GEN ** 6] = sg_c[GEN ** 6]
-                        own_econ[GEN ** 4] = sg_o0
-                        own_econ[GEN ** 5] = sg_o1
-                        own_econ[GEN ** 7] = sg_l
-                        for i in unroll(8, EC_CELLS):
-                            own_econ[GEN ** i] = 0
-                    else:
-                        if ec_rstep == 1:
-                            # Research build: the reserve step (econ_final.py, rs_step): a reserve
-                            # release's fact, from a facts child, extending the reserve-lineage carry
-                            # among the children (mark 8) or R_0. It states mark 8.
-                            rs_step(child_vaults, n_children_g, child_pi, own_econ, VS_ALL, EC_OFF)
-                        else:
-                            if ec_aseg == 1:
-                                # Research build: authority evidence (guests/auth_seg.py, mark 10) or a reserve
-                                # release (guests/rel_seg.py, mark 11) read in segments, the prover naming which
-                                # (ag_rel), each node stating a range of the read: cells 2,3 the digest of the state
-                                # it starts from, 4,5 the digest of the state it ends at (the fact at the end), 6
-                                # whether it starts at the start state, 7 whether it ends the read. A segment node
-                                # reads one segment: the first, with no child; one that extends the child that is the
-                                # run before it (not ended, whose end digest is this segment's start); or one standing
-                                # alone, from the state it starts at. A join node reads nothing and states the range
-                                # of two children, the first not ended, ending at the digest the second, not at the
-                                # start, starts from. Every child is of the node's own mark. Only a facts node takes a
-                                # whole range (first and last) as the fact.
-                                ag_r = hint_witness("ag_rel")
-                                assert ag_r * ag_r == ag_r
-                                # 10 + ag_r: 10 or 11 (the field's sum of 1010 and 0001 is 1011).
-                                ag_m = 10 + ag_r
-                                ag_j = hint_witness("ag_join")
-                                own_econ[GEN ** 0] = ag_m
-                                own_econ[GEN ** 1] = 0
-                                if ag_j == 1:
-                                    ag_a = hint_witness("ag_left")
-                                    ag_b = hint_witness("ag_right")
-                                    assert n_children_g != 1
-                                    assert log(ag_a) < log(n_children_g)
-                                    assert log(ag_b) < log(n_children_g)
-                                    ag_ca = child_vaults * ag_a ** VS_ALL * GEN ** EC_OFF
-                                    ag_cb = child_vaults * ag_b ** VS_ALL * GEN ** EC_OFF
-                                    assert ag_ca[GEN ** 0] == ag_m
-                                    assert ag_cb[GEN ** 0] == ag_m
-                                    assert ag_ca[GEN ** 7] == 0
-                                    assert ag_cb[GEN ** 6] == 0
-                                    assert ag_ca[GEN ** 4] == ag_cb[GEN ** 2]
-                                    assert ag_ca[GEN ** 5] == ag_cb[GEN ** 3]
-                                    own_econ[GEN ** 2] = ag_ca[GEN ** 2]
-                                    own_econ[GEN ** 3] = ag_ca[GEN ** 3]
-                                    own_econ[GEN ** 6] = ag_ca[GEN ** 6]
-                                    own_econ[GEN ** 4] = ag_cb[GEN ** 4]
-                                    own_econ[GEN ** 5] = ag_cb[GEN ** 5]
-                                    own_econ[GEN ** 7] = ag_cb[GEN ** 7]
-                                else:
-                                    ag_o = StackBuf(6)
-                                    if ag_r == 1:
-                                        rg_f, rg_l, rg_i0, rg_i1, rg_o0, rg_o1 = rr_segment()
-                                        ag_o[0] = rg_f
-                                        ag_o[1] = rg_l
-                                        ag_o[2] = rg_i0
-                                        ag_o[3] = rg_i1
-                                        ag_o[4] = rg_o0
-                                        ag_o[5] = rg_o1
-                                    else:
-                                        as_f, as_l, as_i0, as_i1, as_o0, as_o1 = as_segment()
-                                        ag_o[0] = as_f
-                                        ag_o[1] = as_l
-                                        ag_o[2] = as_i0
-                                        ag_o[3] = as_i1
-                                        ag_o[4] = as_o0
-                                        ag_o[5] = as_o1
-                                    if ag_o[0] == 1:
-                                        own_econ[GEN ** 2] = ag_o[2]
-                                        own_econ[GEN ** 3] = ag_o[3]
-                                        own_econ[GEN ** 6] = 1
-                                    else:
-                                        ag_alone = hint_witness("ag_alone")
-                                        if ag_alone == 1:
-                                            own_econ[GEN ** 2] = ag_o[2]
-                                            own_econ[GEN ** 3] = ag_o[3]
-                                            own_econ[GEN ** 6] = 0
-                                        else:
-                                            ag_x = hint_witness("ag_extends")
-                                            assert n_children_g != 1
-                                            assert log(ag_x) < log(n_children_g)
-                                            ag_c = child_vaults * ag_x ** VS_ALL * GEN ** EC_OFF
-                                            assert ag_c[GEN ** 0] == ag_m
-                                            assert ag_c[GEN ** 7] == 0
-                                            assert ag_c[GEN ** 4] == ag_o[2]
-                                            assert ag_c[GEN ** 5] == ag_o[3]
-                                            own_econ[GEN ** 2] = ag_c[GEN ** 2]
-                                            own_econ[GEN ** 3] = ag_c[GEN ** 3]
-                                            own_econ[GEN ** 6] = ag_c[GEN ** 6]
-                                    own_econ[GEN ** 4] = ag_o[4]
-                                    own_econ[GEN ** 5] = ag_o[5]
-                                    own_econ[GEN ** 7] = ag_o[1]
-                                for i in unroll(8, EC_CELLS):
-                                    own_econ[GEN ** i] = 0
-                            else:
-                                if ec_pay == 1:
-                                    # Research build: a debit's or a burn's one proof (ec_payment): its parent
-                                    # carry verified as a child, its step, its merge and its successor evidence's
-                                    # read in this trace, stating the carry owing nothing.
-                                    ec_payment(child_vaults, n_children_g, child_pi, own_econ, VS_ALL, EC_OFF)
-                                else:
-                                    for i in unroll(0, EC_CELLS):
-                                        own_econ[GEN ** i] = 0
+            for i in unroll(0, EC_CELLS):
+                own_econ[GEN ** i] = 0
 "#;
 
-/// Research build: a debit's or a burn's one proof (`EconomicWork::Payment`), the only proof of one. In one trace:
+/// Research build: a transition's one proof (`EconomicWork::Transition`), the only proof of one. In one trace:
 ///
-/// - the step (`es_debit`, a transfer the device pays or a burn) and its statement, cell for cell as the step arm
-///   writes a step's; its parent the carry among the children (mark 3, the same network, genesis and device, at the
-///   step's position and root before, owing nothing), whose fields it takes as the step arm does. A debit is never the
-///   first step (its balance is never under the activation root), so there is no activation arm;
-/// - the merge (`ef_carry_of`, pay 1): Core's Final reading of the claim's cell, the claim decoded naming the step, its
-///   field 10 the step's claim before, the authority fact inherited from the parent, the debit statement opened, the
-///   carry with its history leaf written. The step's statement digest (BLAKE3 of its 38 cells) is what the carry names
-///   as its proof, there being no step proof;
+/// - the step: a debit or a burn (`es_debit`), a credit or a faucet claim (`es_step`), a token creation (`es_create`)
+///   or a SoFi step (`es_sofi`), and its statement. At the register's first step (the step's activation flag) it
+///   extends the activation root: its claim before Core's activation parent, its proof before and parent `c_0`, its
+///   history the empty tree's. Otherwise its parent is the carry among the children (mark 3, the same network,
+///   genesis and device, at the step's position and root before, owing nothing), whose claim, proof, authority fact
+///   and history it takes, naming the statement digest this node rebuilt for that child as its parent;
+/// - the merge (`ef_carry_of`): Core's Final reading of the claim's cell, the claim decoded naming the step, its field
+///   10 the step's claim before, the authority fact stated at the first step and inherited from the parent at every
+///   other, the step's statement opened, the carry with its history leaf written. The step's statement digest (BLAKE3
+///   of its 38 cells) is what the carry names as its proof, there being no step proof;
 /// - the successor evidence read in one segment as Core reads it (`ss_segment_of`, ns 1, the first segment and the
-///   last), its address, C, operation digest, recipient, token, amount and kind in the fact it computes, which must be
-///   the very fact the merge owes (the list of it alone).
+///   last), its fact the merge's first;
+/// - a credit's source (`fx_source_fact`, the payer's carry at its debit, owing nothing) or a faucet claim's reserve
+///   fact (`fx_reserve_fact`, RC_n owing nothing), from a second child: the merge's second fact.
 ///
-/// The device's own two signatures (the claim's S1 and the successor evidence's) are the only checks left out: each
-/// is hinted to the cells its check writes, so the hashes read the exact bytes, and the receiver verifies both natively
-/// in Core. The carry owes nothing. A debit not inheriting its authority, or whose evidence one segment does not hold,
-/// has no proof.
-const PAYMENT_DEFS: &str = r#"
-def ec_payment(cv, ncg, cpi, own, stride: Const, off: Const):
+/// The list of those facts must be the very list the merge computes. Not in it: the device's own two signatures (the
+/// claim's S1 and the successor evidence's), each hinted to the cells its check writes so the hashes read the exact
+/// bytes, which the receiver verifies natively in Core; any authority evidence; any token policy. The carry owes
+/// nothing.
+const TRANSITION_DEFS: &str = r#"
+def ec_transition(cv, ncg, cpi, own, stride: Const, off: Const):
     eo = HeapBuf(29)
-    es_debit(eo)
+    tc = hint_witness("ec_create")
+    assert tc * tc == tc
+    tf = hint_witness("ec_sofi")
+    assert tf * tf == tf
+    td = hint_witness("ec_debit")
+    assert td * td == td
+    assert tc * tf == 0
+    assert (tc + tf) * td == 0
+    if tc == 1:
+        es_create(eo)
+    else:
+        if tf == 1:
+            es_sofi(eo)
+        else:
+            if td == 1:
+                es_debit(eo)
+            else:
+                es_step(eo)
     ps = HeapBuf(40)
     ps[GEN ** 0] = 2
     ps[GEN ** 1] = eo[GEN ** 9]
@@ -510,41 +272,82 @@ def ec_payment(cv, ncg, cpi, own, stride: Const, off: Const):
     ps[GEN ** 33] = eo[GEN ** 11]
     for i in unroll(36, 40):
         ps[GEN ** i] = 0
-    # The parent: the carry among the children the step extends, exactly as the step arm takes it.
-    assert eo[GEN ** 24] == 0
-    xc = hint_witness("ec_extends")
-    assert ncg != 1
-    assert log(xc) < log(ncg)
-    pv = cv * xc ** stride * GEN ** off
-    assert pv[GEN ** 0] == 3
-    assert pv[GEN ** 1] == eo[GEN ** 8]
-    for i in unroll(2, 8):
-        assert pv[GEN ** i] == ps[GEN ** i]
-    assert pv[GEN ** 10] == eo[GEN ** 4]
-    assert pv[GEN ** 11] == eo[GEN ** 5]
-    assert pv[GEN ** 32] == 0
-    assert pv[GEN ** 33] == 0
-    ps[GEN ** 12] = pv[GEN ** 30]
-    ps[GEN ** 13] = pv[GEN ** 31]
-    ps[GEN ** 14] = pv[GEN ** 28]
-    ps[GEN ** 15] = pv[GEN ** 29]
-    ps[GEN ** 20] = pv[GEN ** 24]
-    ps[GEN ** 21] = pv[GEN ** 25]
-    pi = xc * xc
-    ps[GEN ** 26] = cpi[pi]
-    ps[GEN ** 27] = cpi[pi * GEN]
-    ps[GEN ** 34] = pv[GEN ** 34]
-    ps[GEN ** 35] = pv[GEN ** 35]
+    act = eo[GEN ** 24]
+    if act == 1:
+        # The register's first step, from the activation root: its claim before Core's activation parent, which its
+        # claim's field 10 names; c_0 its proof before and its parent; the empty history.
+        ps[GEN ** 12] = EF_ACT_PARENT0
+        ps[GEN ** 13] = EF_ACT_PARENT1
+        ps[GEN ** 14] = eo[GEN ** 22]
+        ps[GEN ** 15] = eo[GEN ** 23]
+        ps[GEN ** 20] = 0
+        ps[GEN ** 21] = 0
+        ps[GEN ** 26] = eo[GEN ** 22]
+        ps[GEN ** 27] = eo[GEN ** 23]
+        ps[GEN ** 34] = HX_EMPTY[2 * HX_DEPTH]
+        ps[GEN ** 35] = HX_EMPTY[2 * HX_DEPTH + 1]
+    else:
+        # The parent: the carry among the children the step extends.
+        xc = hint_witness("ec_extends")
+        assert ncg != 1
+        assert log(xc) < log(ncg)
+        pv = cv * xc ** stride * GEN ** off
+        assert pv[GEN ** 0] == 3
+        assert pv[GEN ** 1] == eo[GEN ** 8]
+        for i in unroll(2, 8):
+            assert pv[GEN ** i] == ps[GEN ** i]
+        assert pv[GEN ** 10] == eo[GEN ** 4]
+        assert pv[GEN ** 11] == eo[GEN ** 5]
+        assert pv[GEN ** 32] == 0
+        assert pv[GEN ** 33] == 0
+        ps[GEN ** 12] = pv[GEN ** 30]
+        ps[GEN ** 13] = pv[GEN ** 31]
+        ps[GEN ** 14] = pv[GEN ** 28]
+        ps[GEN ** 15] = pv[GEN ** 29]
+        ps[GEN ** 20] = pv[GEN ** 24]
+        ps[GEN ** 21] = pv[GEN ** 25]
+        pi = xc * xc
+        ps[GEN ** 26] = cpi[pi]
+        ps[GEN ** 27] = cpi[pi * GEN]
+        ps[GEN ** 34] = pv[GEN ** 34]
+        ps[GEN ** 35] = pv[GEN ** 35]
     # The step's statement digest: BLAKE3 of its 38 cells, the proof the carry names.
     sd = ef_chunk(ps, 0, GEN ** 10, 32, 10)
-    o0, o1 = ef_carry_of(ps, sd[0], sd[1], own, 1)
-    # The successor evidence, read in one segment, and the fact the merge owes, closed here.
+    o0, o1 = ef_carry_of(ps, sd[0], sd[1], own, act)
+    # The successor evidence, read in one segment: the merge's first fact.
     zf, zl, zi0, zi1, zo0, zo1 = ss_segment_of(1)
     assert zf == 1
     assert zl == 1
     l0, l1 = fx_append(FX_L0_0, FX_L0_1, zo0, zo1)
-    assert l0 == o0
-    assert l1 == o1
+    # A credit's source (1: the payer's carry) or a faucet claim's reserve fact (2: RC_n), from a second child: the
+    # merge's second fact. Whichever the prover names, the list is the merge's or the proof fails.
+    sk = hint_witness("ec_second")
+    assert sk * (sk + 1) * (sk + 2) == 0
+    lt = StackBuf(2)
+    # The second fact's work cells, on every path: a source fact takes 12 of them, a reserve fact 20.
+    so = HeapBuf(20)
+    if sk == 0:
+        lt[0] = l0
+        lt[1] = l1
+    else:
+        xs = hint_witness("ec_source")
+        assert ncg != 1
+        assert log(xs) < log(ncg)
+        sc = cv * xs ** stride * GEN ** off
+        fq = StackBuf(2)
+        if sk == 1:
+            fs = fx_source_fact(sc, so)
+            fq[0] = fs[0]
+            fq[1] = fs[1]
+        else:
+            fr = fx_reserve_fact(sc, so)
+            fq[0] = fr[0]
+            fq[1] = fr[1]
+        m0, m1 = fx_append(l0, l1, fq[0], fq[1])
+        lt[0] = m0
+        lt[1] = m1
+    assert lt[0] == o0
+    assert lt[1] == o1
     return
 "#;
 
