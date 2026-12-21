@@ -545,7 +545,12 @@ pub fn has_pending_settlement_work() -> anyhow::Result<bool> {
     if crate::storage::client_db::any_relationship_awaits_peer_finalization()? {
         return Ok(true);
     }
-    Ok(!crate::storage::client_db::pending_outbound_replies()?.is_empty())
+    // A received transfer staged and held (its payer's carry not yet
+    // published, say) is retried by the next sync, and nothing arrives in
+    // this device's inbox when the payer publishes: the poller keeps the
+    // settlement cadence while one is in flight.
+    let held = !crate::storage::client_db::recipient_staging::pairs_in_flight()?.is_empty();
+    Ok(held || !crate::storage::client_db::pending_outbound_replies()?.is_empty())
 }
 
 /// What the poller does when the app leaves the screen.

@@ -173,6 +173,16 @@ impl ValidatedEconomicRoot {
         }
     }
 
+    /// A resolved position's root at any coordinate, for a test that needs one as a parent.
+    #[cfg(test)]
+    pub(crate) fn resolved_at_for_test(
+        economic_position: u64,
+        economic_root: [u8; 32],
+        claim_entry: [u8; 32],
+    ) -> Self {
+        Self::from_resolved_sofi_position(economic_position, economic_root, claim_entry)
+    }
+
     /// A root the peer step verifier validates a step from: the root before
     /// a carried step, with the claim before it, both proven by the carry's
     /// recursion; or the root and claim a conditional position's own pair

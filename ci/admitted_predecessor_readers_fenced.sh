@@ -40,6 +40,7 @@ declare -a EXEMPT=(
   "$core/dsm/src/economic/peer_lineage.rs|builds a SingleRoot from this verifier's own settled memo, never from the admitted store"
   "$core/dsm/src/economic/lineage.rs|DEFINES the reader; the only production mention is its own doc"
   "$core/dsm_sdk/src/sdk/sofi_reads.rs|answers the verifier's read of the claim this lineage accepted at a setup's position (SoFi Amendment S9, SetupValid evidence); it creates no position, and an unresolved position yields no claim because the rehydration refuses it"
+  "$core/dsm_sdk/src/sdk/head_rows.rs|seal_head reads this device's admitted head only to check its leaf rows against the head's root before sealing them (DSM Amendment A50); it creates no position"
 )
 
 [[ -d "$core" ]] || { echo "[FAIL] $core not found"; exit 1; }

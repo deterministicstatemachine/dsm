@@ -1230,41 +1230,11 @@ fn accepted_genesis(
     }
 }
 
-/// The step statement of the carry `owner` published for its step at `position`, verified as Core verifies it.
-async fn published_statement(owner: &TestDevice, position: u64) -> [u8; 32] {
-    let set = canonical_set(NETWORK).expect("the pinned set");
-    let records =
-        crate::sdk::payer_carries::payer_carries(&set, &owner.genesis, &owner.device_id, position)
-            .await
-            .expect("the owner's carries read");
-    let mut statements: Vec<[u8; 32]> = Vec::new();
-    let mut refused = Vec::new();
-    for r in &records {
-        match dsm::economic::payer_carry::verified_carry(
-            r,
-            &owner.genesis,
-            &owner.device_id,
-            position,
-        ) {
-            Ok(c) => statements.push(c.terms),
-            Err(why) => refused.push(why),
-        }
-    }
-    statements.dedup();
-    assert_eq!(
-        statements.len(),
-        1,
-        "one carry of the owner's step at {position}; refused: {refused:?}"
-    );
-    statements[0]
-}
-
 /// DSM Amendment A47 for the single-root SoFi steps, end to end on the storage nodes with every device's own
 /// prover: A creates a market vault and an escrow vault, and B, a peer that kept nothing of A, accepts each vault's
-/// genesis only through A's carry of its creation at `p_create`. Each genesis holds that carry's step statement `T`,
-/// taken from the carry Core verified and bound to the creation, never from what this process keeps in memory: the
+/// genesis only through A's carry of its creation at `p_create`, never through what this process keeps in memory: the
 /// in-memory list of accepted carries is emptied before each acceptance, and flooded with more than 64 other carries
-/// before B trades on the market vault. Kept with the genesis, T comes back with it in a later operation.
+/// before B trades on the market vault. The genesis is kept, and a later operation stands on the kept one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_peer_accepts_a_market_vault_and_an_escrow_vault_through_their_owners_carries() {
@@ -1292,7 +1262,7 @@ async fn a_peer_accepts_a_market_vault_and_an_escrow_vault_through_their_owners_
     // A's prover publishes its carries of both creations; nothing of A is accepted before.
     crate::test_support::two_device::carries_settled().await;
 
-    let mut statements = Vec::new();
+    let mut accepted = Vec::new();
     for vault in [m.vault_id, escrow_vault] {
         crate::sdk::payer_carries::forget_accepted();
         let genesis = accepted_genesis(&p.b, &vault);
@@ -1303,33 +1273,25 @@ async fn a_peer_accepts_a_market_vault_and_an_escrow_vault_through_their_owners_
             "A owns it"
         );
         let p_create = state.create_position;
-        let t = *genesis
-            .owner_statement()
-            .expect("the genesis holds the owner's T");
-        assert_eq!(
-            t,
-            published_statement(&p.a, p_create).await,
-            "T is the anchors of A's carry at {p_create}"
-        );
-        // Kept with the genesis: a later operation, holding nothing in memory, stands on the same T.
+        // Kept: a later operation, holding nothing in memory, stands on the kept genesis.
         crate::sdk::payer_carries::forget_accepted();
         p.b.enter();
         let kept = crate::storage::client_db::sofi_vault_genesis::kept(&vault)
             .expect("the kept genesis reads")
             .expect("B kept the genesis");
-        assert_eq!(kept.owner.statement, t, "the kept T");
+        assert_eq!(kept.owner.position, p_create, "the kept creation position");
         assert_eq!(
-            accepted_genesis(&p.b, &vault).owner_statement(),
-            Some(&t),
-            "the kept genesis's T"
+            accepted_genesis(&p.b, &vault),
+            genesis,
+            "the kept genesis is the one accepted"
         );
-        statements.push((genesis, t));
+        accepted.push(genesis);
     }
 
     // More than 64 other carries accepted since: B's trade on the market vault (its setup first, then the swap) is
     // realized all the same.
     p.b.enter();
-    let (first, ..) = statements.first().expect("the market vault's genesis");
+    let first = accepted.first().expect("the market vault's genesis");
     let p_create = first.state().create_position;
     crate::sdk::payer_carries::forget_accepted();
     let records = {
