@@ -1752,7 +1752,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         // Item 1 for a conditional parent: the F whose id P names, by that
         // id. Its id is the hash of its body, so the kept bytes are that F.
         let parent_fulfillment = match objects.precommit.parent_claim_ref() {
-            ParentClaimRef::Conditional { fulfillment_id } => {
+            ParentClaimRef::Conditional { fulfillment_id, .. } => {
                 match self.reads.fulfillment(fulfillment_id)? {
                     Resolved::Kept(signed) => Some(signed.body),
                     Resolved::None | Resolved::Unavailable => None,
@@ -3824,6 +3824,7 @@ mod tests {
         for named in [
             ParentClaimRef::Conditional {
                 fulfillment_id: [0xF7; 32],
+                claim_entry: [0xE7; 32],
             },
             ParentClaimRef::SingleRoot {
                 claim_ref: [0xC7; 32],

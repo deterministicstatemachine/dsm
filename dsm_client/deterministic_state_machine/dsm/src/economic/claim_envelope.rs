@@ -301,8 +301,11 @@ pub enum RegisteredEconomicClaim {
     /// The ordinary claim: one root, one signature, one manifest.
     SingleRoot(VerifiedEconomicRootClaim),
     /// `C_q` — a conditional SoFi position. Carries no `post_economic_root`
-    /// FIELD, so there is nothing for a caller to read by mistake.
-    ConditionalSofi(crate::sofi::wire::SofiResolutionClaim),
+    /// FIELD, so there is nothing for a caller to read by mistake. With it,
+    /// the storage-cell entry digest of the exact value it was read from,
+    /// `F` under its one signature and `P`: what the next claim, or the next
+    /// `P`, names as its parent (DSM Amendment A48).
+    ConditionalSofi(crate::sofi::wire::SofiResolutionClaim, [u8; 32]),
 }
 
 /// Why a claim cannot supply a concrete root.
@@ -334,7 +337,7 @@ impl RegisteredEconomicClaim {
     pub fn trader(&self) -> ([u8; 32], [u8; 32]) {
         match self {
             Self::SingleRoot(c) => (c.body().trader_genesis, c.body().trader_devid),
-            Self::ConditionalSofi(c) => (c.genesis, c.device_id),
+            Self::ConditionalSofi(c, _) => (c.genesis, c.device_id),
         }
     }
 
@@ -343,7 +346,7 @@ impl RegisteredEconomicClaim {
     pub fn economic_position(&self) -> u64 {
         match self {
             Self::SingleRoot(c) => c.body().economic_position,
-            Self::ConditionalSofi(c) => c.position,
+            Self::ConditionalSofi(c, _) => c.position,
         }
     }
 
@@ -358,7 +361,7 @@ impl RegisteredEconomicClaim {
     pub fn single_root(&self) -> Result<&VerifiedEconomicRootClaim, ClaimIsConditional> {
         match self {
             Self::SingleRoot(c) => Ok(c),
-            Self::ConditionalSofi(c) => Err(ClaimIsConditional {
+            Self::ConditionalSofi(c, _) => Err(ClaimIsConditional {
                 economic_position: c.position,
                 fulfillment_id: c.fulfillment_id,
             }),
@@ -433,7 +436,10 @@ pub fn decode_registered_economic_claim(
     if leading_class == Some(class::SOFI_AUTHORIZED_RESOLUTION_CLAIM) {
         let authorized = crate::sofi::signature::authorized_resolution_claim(cell_bytes)
             .map_err(ClaimEnvelopeError::ConditionalClaim)?;
-        return Ok(RegisteredEconomicClaim::ConditionalSofi(authorized.claim));
+        return Ok(RegisteredEconomicClaim::ConditionalSofi(
+            authorized.claim,
+            crate::storage_cell::entry_digest(cell_bytes),
+        ));
     }
     decode_and_verify_economic_root_claim(cell_bytes).map(RegisteredEconomicClaim::SingleRoot)
 }
@@ -657,10 +663,14 @@ mod tests {
     #[test]
     fn a_conditional_cell_decodes_by_class() {
         let d = device([0xA7; 32]).unwrap();
-        let decoded = decode_registered_economic_claim(&signed_conditional(&d)).unwrap();
+        let cell = signed_conditional(&d);
+        let decoded = decode_registered_economic_claim(&cell).unwrap();
         assert_eq!(
             decoded,
-            RegisteredEconomicClaim::ConditionalSofi(derived(&d)),
+            RegisteredEconomicClaim::ConditionalSofi(
+                derived(&d),
+                crate::storage_cell::entry_digest(&cell)
+            ),
             "the cell holds C_q and says so"
         );
         assert_eq!(decoded.economic_position(), 7);

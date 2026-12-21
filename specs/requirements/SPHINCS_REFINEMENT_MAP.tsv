@@ -84,7 +84,7 @@ dsm_client/deterministic_state_machine/dsm/src/bilateral/identity_binding.rs	33	
 dsm_client/deterministic_state_machine/dsm/src/sofi/derive.rs	174	setup_signing_digest	domainInput + opaque CCB; unproved CCB refinement	13e9dc6668223c4873ef594dbfd4b0dc21e88cc2
 dsm_client/deterministic_state_machine/dsm/src/sofi/derive.rs	202	fulfillment_signing_digest	domainInput + opaque CCB; unproved CCB refinement	13e9dc6668223c4873ef594dbfd4b0dc21e88cc2
 dsm_client/deterministic_state_machine/dsm/src/economic/claim.rs	253	signing_digest	root claim canonical signing digest; unproved	c1ae847191c3c5335425dae482335d2465583a29
-dsm_client/deterministic_state_machine/dsm/src/economic/claim_envelope.rs	180	sign_economic_root_claim	claim auth + key binding; unproved	655cc68d5b6a4c70d8ab29159c176832c1680fb5
+dsm_client/deterministic_state_machine/dsm/src/economic/claim_envelope.rs	180	sign_economic_root_claim	claim auth + key binding; unproved	cafdb31d48b4e6af8bc6e0d5bf8a1f214ed463f6
 dsm_client/deterministic_state_machine/dsm/src/economic/successor_evidence.rs	102	substrate_signing_digest	substrate-bound digest; unproved	62dfe289f52a48a607313f2bd5138174cb832778
 dsm_client/deterministic_state_machine/dsm/src/types/operations.rs	2288	signing_bytes	operation-specific canonical signing bytes; unproved	c01438c79b12637d9e915b7f5a151c4b2a0c5c61
 dsm_client/deterministic_state_machine/dsm/src/types/receipt_types.rs	448	relationship_finalized_signing_target	finalized relationship digest; unproved	0aa140ba880124a9f2375d18ad7e309c9ffb9188

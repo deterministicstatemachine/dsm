@@ -598,6 +598,11 @@ pub mod schema {
         // digest of the exact claim holding the predecessor's root cell, so
         // each signature covers every earlier claim (CLAUDE.md, section 3).
         (super::class::ECONOMIC_ROOT_CLAIM_BODY, 2),
+        // Schema 1 of a conditional parent reference named the fulfillment by
+        // its body's id alone, which leaves out its signature. Schema 2 adds
+        // the entry digest of the exact root-cell value, `F` signed and `P`
+        // (DSM Amendment A48).
+        (super::class::SOFI_PARENT_CONDITIONAL_CLAIM, 1),
         (super::class::VAULT_STATE_V2, 1),
         (super::class::VAULT_STATE_V2, 2),
         // Schema 3 nested `0x0002` at schema 2, i.e. a storage set of bare

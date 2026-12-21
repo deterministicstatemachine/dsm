@@ -507,6 +507,14 @@ fn derive_resolved<'e>(
     if *parent_claim != *precommit.parent_claim_ref() {
         return Err(AdvanceError::ParentClaimMismatch);
     }
+    // A conditional parent is named by the exact value its root cell holds,
+    // F under its one signature and P: the predecessor's own claim entry
+    // (DSM Amendment A48), as a single-root claim's parent is.
+    if let ParentClaimRef::Conditional { claim_entry, .. } = precommit.parent_claim_ref() {
+        if *claim_entry != previous.claim_entry() {
+            return Err(AdvanceError::ParentClaimMismatch);
+        }
+    }
     // The facts must be THIS operation's: established for this F, bound to
     // this P's E. Facts of another exercise, however resolved, install
     // nothing here.
@@ -1399,6 +1407,63 @@ mod tests {
         (fx, receiver)
     }
 
+    /// DSM Amendment A48: a `P` on a conditional parent names the exact value
+    /// that parent's root cell holds, `F` under its one signature and `P`.
+    /// The predecessor's claim entry is that value's digest; a `P` naming the
+    /// same fulfillment under any other value is refused, and the one naming
+    /// it exactly advances.
+    #[test]
+    fn a_p_on_a_conditional_parent_names_its_exact_signed_value() {
+        let (fx, receiver) = realized_rig();
+        let base = &fx.precommit;
+        let held_entry = d(0x91);
+        let on_conditional = |claim_entry| {
+            TraderPrecommitBody::new(
+                *base.genesis(),
+                *base.device_id(),
+                base.position(),
+                ParentClaimRef::Conditional {
+                    fulfillment_id: d(0x90),
+                    claim_entry,
+                },
+                *base.external_commitment(),
+                base.legs().to_vec(),
+                *base.realize_root(),
+                *base.void_root(),
+                *base.storage_set_id(),
+                base.signature_alg(),
+                base.claimant_public_key(),
+            )
+            .unwrap()
+        };
+        let previous = ValidatedEconomicRoot::from_resolved_sofi_position(
+            base.position(),
+            *base.void_root(),
+            held_entry,
+        );
+        let advance = |p: &TraderPrecommitBody| {
+            let f = fulfillment(p);
+            advance_resolved(
+                &previous,
+                p,
+                &f,
+                p.parent_claim_ref(),
+                &established(p, &f, &fx.preimage, &fx.evidence, Shape::Realized),
+                &receiver,
+            )
+        };
+        assert_eq!(
+            advance(&on_conditional(d(0x92))).map(|a| a.resolution),
+            Err(AdvanceError::ParentClaimMismatch),
+            "the same fulfillment under another value is another parent"
+        );
+        assert_eq!(
+            advance(&on_conditional(held_entry)).map(|a| a.resolution),
+            Ok(Resolution::Realized),
+            "the exact value the parent's cell holds"
+        );
+    }
+
     #[test]
     fn a_realized_position_installs_the_realize_root() {
         let (fx, receiver) = realized_rig();
@@ -2131,6 +2196,7 @@ mod tests {
                 &f,
                 &ParentClaimRef::Conditional {
                     fulfillment_id: d(0x77),
+                    claim_entry: d(0x78),
                 },
                 &facts,
                 &bare_receiver()

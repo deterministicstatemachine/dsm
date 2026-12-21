@@ -844,11 +844,14 @@ pub(crate) fn own_parent_claim(
                 claim_ref: derive::claim_ref(&bytes),
             })
         }
-        AdmittedEconomicPosition::ResolvedSofi { fulfillment_id, .. } => {
-            Ok(ParentClaimRef::Conditional {
-                fulfillment_id: *fulfillment_id,
-            })
-        }
+        AdmittedEconomicPosition::ResolvedSofi {
+            fulfillment_id,
+            claim_entry,
+            ..
+        } => Ok(ParentClaimRef::Conditional {
+            fulfillment_id: *fulfillment_id,
+            claim_entry: *claim_entry,
+        }),
         AdmittedEconomicPosition::UnresolvedSofi {
             economic_position, ..
         } => Err(refuse(format!(

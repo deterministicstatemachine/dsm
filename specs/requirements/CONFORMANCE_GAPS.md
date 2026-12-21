@@ -7782,11 +7782,11 @@ Found on the developer storage set, 2026-11-17, by Sennite's shop suite (`test/r
 | Spec | Rows | Met | Partial | Missing | Violated | Not code | Deferred |
 |---|---|---|---|---|---|---|---|
 | DSM high-level (MR-DSM) | 425 | 278 | 51 | 28 | 0 | 41 | 27 |
-| SoFi (MR-SOFI) | 485 | 405 | 18 | 14 | 1 | 44 | 3 |
+| SoFi (MR-SOFI) | 487 | 407 | 18 | 14 | 1 | 44 | 3 |
 | dBTC (MR-DBTC) | 135 | 0 | 0 | 0 | 0 | 0 | 135 |
 | Storage node (MR-STOR) | 165 | 82 | 13 | 40 | 0 | 20 | 10 |
 | Storage §14 lines added after the pin (STOR-014) | 11 | 11 | 0 | 0 | 0 | 0 | 0 |
-| **All** | **1221** | **776** | **82** | **82** | **1** | **105** | **175** |
+| **All** | **1223** | **778** | **82** | **82** | **1** | **105** | **175** |
 
 ## 8 Per-requirement results
 
@@ -8709,6 +8709,8 @@ Found on the developer storage set, 2026-11-17, by Sennite's shop suite (`test/r
 | MR-SOFI-0483 | Missing | — | — | Adopted, not in force (SoFi Amendment S46, owner 2026-12-10). Nothing is built: Amendments S39, S43 and S45 read as written until the cutover. |
 | MR-SOFI-0484 | Missing | — | — | Adopted, not in force (SoFi Amendment S46, owner 2026-12-10). Nothing is built: Amendments S39, S43 and S45 read as written until the cutover. |
 | MR-SOFI-0485 | Missing | — | — | Adopted, not in force (SoFi Amendment S46, owner 2026-12-10). Nothing is built: Amendments S39, S43 and S45 read as written until the cutover. |
+| MR-SOFI-0486 | Met | `dsm::sofi::wire::objects::ParentClaimRef::encode`; `dsm::economic::claim_envelope::decode_registered_economic_claim`; `dsm_sdk::sdk::sofi_advance::own_parent_claim` | `dsm::ccb::every_class_tests::every_live_class_has_one_encoding_its_parser_reads_back_exactly`; `dsm::sofi_v8_independent::every_union_variant_round_trips`; `dsm::economic::peer_lineage::tests::a_conditional_claim_on_a_conditional_parent_reads_one_position_back_and_never_two` | SoFi Amendment S47 (2026-12-20). The register's conditional reading carries the entry digest of the exact bytes it decoded. |
+| MR-SOFI-0487 | Met | `dsm::sofi::lineage::derive_resolved`; `dsm::sofi::facts::parent_position` | `dsm::sofi::lineage::tests::a_p_on_a_conditional_parent_names_its_exact_signed_value`; `dsm::sofi::facts::tests::a_conditional_parent_another_claim_holds_selects_no_root` | SoFi Amendment S47 (2026-12-20). |
 
 ### 8.3 dBTC native specification
 

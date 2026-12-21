@@ -67,7 +67,7 @@ use crate::sofi::wire::{
     TraderFulfillmentBody, TraderPreBalance, TraderPrecommitBody, TraderRelationshipLeaf,
     TranscriptEntry, TranscriptOutcome, ValidationRef, VaultCreation, VaultFrontierWitnessV1,
     VaultGenesisPreimage, VaultRelationshipLeaf, VaultStateLeaf, VerdictSignature, COMPUTED_LABELS,
-    SCHEMA_V1, VAULT_STATUS_ACTIVE,
+    SCHEMA_V1, SCHEMA_V2, VAULT_STATUS_ACTIVE,
 };
 use crate::types::device_state::OfflineBoundaryKind;
 
@@ -798,9 +798,10 @@ fn every_class() -> Vec<Shown> {
     ));
     all.push(shown(
         class::SOFI_PARENT_CONDITIONAL_CLAIM,
-        SCHEMA_V1,
+        SCHEMA_V2,
         ParentClaimRef::Conditional {
             fulfillment_id: b(0x63),
+            claim_entry: b(0x64),
         }
         .encode(),
         Read::Parsed(parent_claim_ref),

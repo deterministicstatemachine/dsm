@@ -582,7 +582,7 @@ pub fn peer_root_at(
                 },
             )
         }
-        RegisteredEconomicClaim::ConditionalSofi(held) => {
+        RegisteredEconomicClaim::ConditionalSofi(held, _) => {
             let (root, _) = verifier.resolve_conditional(
                 peer_genesis,
                 peer_devid,
@@ -594,6 +594,7 @@ pub fn peer_root_at(
                 root,
                 ParentClaimRef::Conditional {
                     fulfillment_id: held.fulfillment_id,
+                    claim_entry: root.claim_entry(),
                 },
             )
         }
@@ -634,7 +635,7 @@ pub fn peer_claim_at(
                 StepRole::Offered,
             )?
             .accepted_claim(),
-        RegisteredEconomicClaim::ConditionalSofi(held) => {
+        RegisteredEconomicClaim::ConditionalSofi(held, _) => {
             let (.., accepted) = verifier.resolve_conditional(
                 peer_genesis,
                 peer_devid,
@@ -945,7 +946,7 @@ fn claim_identity(claim: &RegisteredEconomicClaim) -> [u8; 32] {
         RegisteredEconomicClaim::SingleRoot(c) => {
             crate::storage_cell::entry_digest(c.envelope_bytes())
         }
-        RegisteredEconomicClaim::ConditionalSofi(c) => {
+        RegisteredEconomicClaim::ConditionalSofi(c, _) => {
             crate::storage_cell::entry_digest(&c.encode())
         }
     }
@@ -1592,7 +1593,7 @@ impl Verifier<'_> {
                 RegisteredEconomicClaim::SingleRoot(claim) => self
                     .parent_named_by(position, claim)
                     .map(|parent| vec![parent]),
-                RegisteredEconomicClaim::ConditionalSofi(held) => match conditional_at {
+                RegisteredEconomicClaim::ConditionalSofi(held, _) => match conditional_at {
                     ConditionalAt::Resolve => {
                         self.parents_of_conditional(genesis, device_id, position, held)
                     }
@@ -1808,16 +1809,13 @@ impl Verifier<'_> {
                         });
                     }
                 }
-                RegisteredEconomicClaim::ConditionalSofi(before) => {
+                RegisteredEconomicClaim::ConditionalSofi(before, entry) => {
                     if before.realize_root == named || before.void_root == named {
                         parents.push(ChainPoint {
-                            root: authenticated_root(
-                                back,
-                                named,
-                                crate::storage_cell::entry_digest(&before.encode()),
-                            ),
+                            root: authenticated_root(back, named, entry),
                             accepted: Some(ParentClaimRef::Conditional {
                                 fulfillment_id: before.fulfillment_id,
+                                claim_entry: entry,
                             }),
                         });
                     }
@@ -1905,7 +1903,7 @@ impl Verifier<'_> {
             self.count(|c| c.routed_reads += 1);
             let claim = match self.final_claim(genesis, device_id, position, &parent.root)? {
                 RegisteredEconomicClaim::SingleRoot(claim) => claim,
-                RegisteredEconomicClaim::ConditionalSofi(_) => {
+                RegisteredEconomicClaim::ConditionalSofi(..) => {
                     refusals.push(CarryRefusal::NotACoveredDebit(format!(
                         "position {position} holds a conditional SoFi claim, which no carry \
                          covers yet"
@@ -2364,7 +2362,7 @@ impl Verifier<'_> {
                         }),
                     }
                 }
-                RegisteredEconomicClaim::ConditionalSofi(held) => {
+                RegisteredEconomicClaim::ConditionalSofi(held, _) => {
                     self.count(|c| c.conditional_hops += 1);
                     let (root, accepted) =
                         self.resolve_conditional(genesis, device_id, position, point, &held)?;
@@ -2381,10 +2379,11 @@ impl Verifier<'_> {
                         );
                     }
                     ChainPoint {
-                        root,
                         accepted: Some(ParentClaimRef::Conditional {
                             fulfillment_id: held.fulfillment_id,
+                            claim_entry: root.claim_entry(),
                         }),
+                        root,
                     }
                 }
             },
@@ -3092,7 +3091,7 @@ mod tests {
         assert_eq!(*fetcher.carry_asks.borrow(), vec![position]);
         assert!(fetcher.probed.borrow().is_empty(), "no register key was probed");
         assert!(fetcher.cells_read.borrow().is_empty(), "no root cell was read");
-        let held = RegisteredEconomicClaim::ConditionalSofi(conditional_claim(position));
+        let held = RegisteredEconomicClaim::ConditionalSofi(conditional_claim(position), [0x3C; 32]);
         let why = held.single_root().expect_err("a conditional claim selects no root");
         assert!(
             why.to_string().contains("commits two roots and has selected neither"),
@@ -3122,6 +3121,9 @@ mod tests {
                 .expect("the parent's trade")
                 .1
                 .fulfillment_id;
+        // The parent's root cell holds F, signed, and P: the next reference
+        // names those exact bytes (DSM Amendment A48).
+        let parent_bytes = peer_c_q(parent);
         let held = peer_c_q(SofiResolutionClaim {
             void_root: [0xA9; 32],
             ..conditional_claim(position)
@@ -3129,7 +3131,7 @@ mod tests {
         let fetcher = RoutedClaims {
             probed: vec![
                 (position, held.clone()),
-                (position - 1, peer_c_q(parent)),
+                (position - 1, parent_bytes.clone()),
                 (position - 2, peer_c_q(conditional_claim(position - 2))),
             ],
             routed: vec![(position, [0xA9; 32], held)],
@@ -3148,7 +3150,8 @@ mod tests {
         assert_eq!(
             at.parent.accepted,
             Some(ParentClaimRef::Conditional {
-                fulfillment_id: parent_id
+                fulfillment_id: parent_id,
+                claim_entry: crate::storage_cell::entry_digest(&parent_bytes),
             })
         );
         assert_eq!(
@@ -3204,12 +3207,15 @@ mod tests {
                 .expect("the parent's trade")
                 .1
                 .fulfillment_id;
+        // The parent's root cell holds F, signed, and P: the next reference
+        // names those exact bytes (DSM Amendment A48).
+        let parent_bytes = peer_c_q(parent);
         let held = peer_c_q(SofiResolutionClaim {
             void_root: [0xA9; 32],
             ..conditional_claim(position)
         });
         let fetcher = RoutedClaims {
-            probed: vec![(position, held.clone()), (position - 1, peer_c_q(parent))],
+            probed: vec![(position, held.clone()), (position - 1, parent_bytes.clone())],
             routed: vec![
                 (position, [0xA9; 32], held.clone()),
                 (position, [0xB9; 32], held),
@@ -3228,7 +3234,8 @@ mod tests {
         assert_eq!(
             at.parent.accepted,
             Some(ParentClaimRef::Conditional {
-                fulfillment_id: parent_id
+                fulfillment_id: parent_id,
+                claim_entry: crate::storage_cell::entry_digest(&parent_bytes),
             })
         );
     }
@@ -3301,7 +3308,7 @@ mod tests {
             signed_conditional(foreign, &other).expect("its own C_q"),
             peer_c_q(ours),
         ]) {
-            Ok(RegisteredEconomicClaim::ConditionalSofi(held)) => assert_eq!(
+            Ok(RegisteredEconomicClaim::ConditionalSofi(held, _)) => assert_eq!(
                 (held.genesis, held.device_id, held.position, held.realize_root, held.void_root),
                 (ours.genesis, ours.device_id, ours.position, ours.realize_root, ours.void_root),
                 "the foreign claim does not hide this peer's own"

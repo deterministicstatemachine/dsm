@@ -1053,7 +1053,7 @@ TraderPrecommitBody
 
 genesis, device_id               G, DevID             the trader
 position                         p                    the trader position the operation extends
-parent_claim_ref                                      SingleRoot{claim_ref} or Conditional{fulfillment_id}
+parent_claim_ref                                      SingleRoot{claim_ref} or Conditional{fulfillment_id, claim_entry} (S47)
 (CORE/sofi/wire/objects.rs:217)
 external_commitment              E                    fixes the route, the amounts, the outputs and every successor
 core through its preimage
@@ -2305,6 +2305,12 @@ every later trader find it by walking.
 > - **Unchanged.** The step's checks of a generation; the record and the exercise (schema 4, record version 3); the parent-proof commitment and its enforcement at consumption (Amendment S39); the consumption key and the attempt cells; the leader link, the three links and the completion proof; ByteCommit and the mirrors; DSM Amendment A14's step, which the economic program proves; and the acceptance lock, which is restated only with A46's cutover. A storage node stores bytes and judges nothing.
 >
 > When in force this amends Amendment S39 (the statement's slots carry a kind), Amendment S43 (a genesis is accepted from the owner's proof), Amendment S45 (the one proof's program is shared) and the reads of a trader's parent in Amendments S36 and S42.
+
+> **Amendment S47 (owner, 2026-12-20) — a `P` on a conditional parent names the exact signed value.** Owner's words, 2026-12-20: on the project instructions ("For conditional positions, establish the exact binding to the fulfillment's signed envelope. A fulfillment body identifier alone is not sufficient to identify its exact signature."), "I approve and demand you make the changes."; and, asked whether to bind `P`'s conditional parent to `F`'s exact signed bytes next, "Sure." It completes DSM Amendment A48 for conditional positions.
+>
+> - **The reference.** `ParentClaimRef::Conditional` (`0x003C`) is schema 2: the fulfillment that installed the parent, by its body's id (what a reader finds it by), and `claim_entry`, the storage-cell entry digest of the exact value the parent's `K_root(p)` cell holds, `F` under its one signature and the `P` it names (Amendment S40). Schema 1, the body id alone, is burned.
+> - **Core's check.** A resolved advance refuses a `P` whose conditional parent's `claim_entry` is not the predecessor position's claim entry (`ParentClaimMismatch`), as a single-root claim's parent is checked under A48. A verifier's own reading of the parent names the entry of the exact bytes it read; the facts compare the whole reference, so the same fulfillment under another value is another parent.
+> - **What it is.** A continuity binding, as A48 states: it names the exact authenticated predecessor and does not by itself establish economic validity.
 
 <!-- spec-section: SOFI-032 -->
 ### 32 Closing a vault

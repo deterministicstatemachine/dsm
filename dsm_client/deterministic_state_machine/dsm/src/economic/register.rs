@@ -190,7 +190,7 @@ fn claim_at(cell: &RootCell) -> impl Fn(&[u8]) -> Option<([u8; 32], RegisteredEc
         root_claim_naming(bytes, cell.cell.key()).map(|claim| {
             let id = match &claim {
                 RegisteredEconomicClaim::SingleRoot(_) => crate::storage_cell::entry_digest(bytes),
-                RegisteredEconomicClaim::ConditionalSofi(c) => {
+                RegisteredEconomicClaim::ConditionalSofi(c, _) => {
                     crate::storage_cell::entry_digest(&c.encode())
                 }
             };

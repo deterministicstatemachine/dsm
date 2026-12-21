@@ -121,7 +121,7 @@ fn claim_entry_at(
                 (dsm::economic::claim_envelope::economic_root_claim_envelope_digest(envelope) == *claim_ref)
                     .then(|| dsm::storage_cell::entry_digest(envelope))
             }
-            dsm::economic::claim_envelope::RegisteredEconomicClaim::ConditionalSofi(_) => None,
+            dsm::economic::claim_envelope::RegisteredEconomicClaim::ConditionalSofi(..) => None,
         })
         .ok_or(format!("the register holds no claim at position {position} with the reference the replay admitted"))
 }

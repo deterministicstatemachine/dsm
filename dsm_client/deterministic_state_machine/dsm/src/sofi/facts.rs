@@ -213,12 +213,14 @@ impl ResolvedParent {
                 economic_position,
                 selected_root,
                 fulfillment_id,
+                claim_entry,
                 ..
             } => Some(Self {
                 economic_position: *economic_position,
                 selected_root: *selected_root,
                 named: ParentClaimRef::Conditional {
                     fulfillment_id: *fulfillment_id,
+                    claim_entry: *claim_entry,
                 },
             }),
             AdmittedEconomicPosition::SingleRoot {
@@ -1293,6 +1295,7 @@ mod tests {
         let (position, root) = (7, [0x77; 32]);
         let named = ParentClaimRef::Conditional {
             fulfillment_id: [0xF7; 32],
+            claim_entry: [0xE7; 32],
         };
         let held = |claim| {
             Some(TraderAtParent::Held(ResolvedParent {
@@ -1310,6 +1313,13 @@ mod tests {
         for other in [
             ParentClaimRef::Conditional {
                 fulfillment_id: [0xF8; 32],
+                claim_entry: [0xE7; 32],
+            },
+            // The same F's body under another signature: another value at
+            // K_root(p), so not the claim P names (DSM Amendment A48).
+            ParentClaimRef::Conditional {
+                fulfillment_id: [0xF7; 32],
+                claim_entry: [0xE8; 32],
             },
             ParentClaimRef::SingleRoot {
                 claim_ref: [0xC7; 32],
@@ -1349,6 +1359,7 @@ mod tests {
             },
             ParentClaimRef::Conditional {
                 fulfillment_id: [0xF7; 32],
+                claim_entry: [0xE7; 32],
             },
         ] {
             assert_eq!(

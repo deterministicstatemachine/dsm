@@ -401,6 +401,7 @@ fn every_union_variant_round_trips() {
         ParentClaimRef::SingleRoot { claim_ref: [1; 32] },
         ParentClaimRef::Conditional {
             fulfillment_id: [2; 32],
+            claim_entry: [3; 32],
         },
     ] {
         let body = TraderPrecommitBody::new(

@@ -111,7 +111,7 @@ async fn carry_pair(
     )
     .await;
     if let Ok(CellReading::Held { object: held, .. }) = read_root_cell(cells.root(), &evidence) {
-        if held != RegisteredEconomicClaim::ConditionalSofi(derived) {
+        if !matches!(&held, RegisteredEconomicClaim::ConditionalSofi(claim, _) if *claim == derived) {
             return Err(refuse(
                 "K_root(q) holds another claim: the fulfillment is lost at its position, and \
                  there is no pair to carry",

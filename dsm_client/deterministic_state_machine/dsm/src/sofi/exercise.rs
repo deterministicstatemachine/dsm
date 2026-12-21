@@ -1277,7 +1277,10 @@ mod tests {
         );
         assert_eq!(
             crate::economic::register::root_claim_naming(&held, &k_root),
-            Some(crate::economic::claim_envelope::RegisteredEconomicClaim::ConditionalSofi(own))
+            Some(crate::economic::claim_envelope::RegisteredEconomicClaim::ConditionalSofi(
+                own,
+                crate::storage_cell::entry_digest(&held)
+            ))
         );
         // Another fulfillment of this P is another claim: K_root(q) holds
         // one F, and its exercise is that F's.

@@ -90,7 +90,7 @@ fn admitted(position: u64) -> ([u8; 32], [u8; 32]) {
         .expect("the frozen claim decodes")
     {
         RegisteredEconomicClaim::SingleRoot(claim) => claim.body().admission_manifest_addr,
-        RegisteredEconomicClaim::ConditionalSofi(_) => {
+        RegisteredEconomicClaim::ConditionalSofi(..) => {
             panic!("position {position} is a single-root position")
         }
     };

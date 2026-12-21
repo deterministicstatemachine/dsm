@@ -4329,6 +4329,7 @@ pub(crate) mod tests {
             },
             crate::sofi::wire::ParentClaimRef::Conditional {
                 fulfillment_id: token(0x67),
+                claim_entry: token(0x68),
             },
         ] {
             let precommit = TraderPrecommitBody::new(

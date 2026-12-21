@@ -8402,7 +8402,7 @@ async fn a_conditional_parent_claim_is_an_own_closure_object_only_once_final() {
         .get(&parent)
         .expect("the claim final at the first K_root");
     match dsm::economic::register::root_claim_naming(bytes, first_cells.root().routed().key()) {
-        Some(dsm::economic::claim_envelope::RegisteredEconomicClaim::ConditionalSofi(claim)) => {
+        Some(dsm::economic::claim_envelope::RegisteredEconomicClaim::ConditionalSofi(claim, _)) => {
             assert_eq!(
                 (claim.position, claim.fulfillment_id),
                 (first, admitted_first),

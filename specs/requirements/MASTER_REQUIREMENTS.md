@@ -14,10 +14,12 @@ Every extraction in this round is taken against exactly these bytes:
 
 | File | `git hash-object` | Lines |
 |---|---|---|
-| `specs/DSM_High_Level_Explainer.md` | `31c5f81c4fa4d8416479b773b12d5d648d7f8500` | 4620 |
-| `specs/SoFi_Settlement_Specification.md` | `b388a301a86857e233690c62a3390cd7312af3d0` | 3226 |
+| `specs/DSM_High_Level_Explainer.md` | `81350f42b69f106b54d6dd891f5d025980a55916` | 4621 |
+| `specs/SoFi_Settlement_Specification.md` | `e43cff069f62e924533f52081d6ae45165766cb6` | 3232 |
 | `specs/dBTC_Native_Specification.md` | `233a3e72a5b16a023af830f4c8ffaad4ba9391a8` | 2160 |
 | `specs/DSM_Storage_Node_Specification.md` | `341cde0a9623de0542e5b89f3172b4f6c05b1beb` | 655 |
+
+Explainer and SoFi pins updated 2026-12-20 a third time, for SoFi Amendment S47, a `P` on a conditional parent names the exact signed value (owner, 2026-12-20: on the project instructions requiring the exact binding to the fulfillment's signed envelope, "I approve and demand you make the changes."; asked whether to do it next, "Sure."), and for A48's wording that `parent_claim_ref` is a continuity binding that does not by itself establish economic validity. Rows added: MR-SOFI-0486 and 0487. S47 is inserted after S46 and before section 32, and A48's text grows inside its own block, so no earlier line moves.
 
 Explainer pin updated 2026-12-20 again, for DSM Amendment A48, a claim names its parent claim and a receiver keeps nothing of a payer (owner, 2026-12-20: "They don't need to see the previous state, you idiot. Not anymore."; on the project instructions naming `parent_claim_ref`, "I approve and demand you make the changes."; and "Yes, start it"): the claim body is schema 3 with field 10, `parent_claim_ref`, and Core refuses a claim naming any parent but its predecessor's claim. Rows added: MR-DSM-0428 to 0430. A48 is inserted after A47, so no earlier line moves.
 
@@ -270,7 +272,7 @@ Reconciled on 2026-09-22 from two extractions: `claude-chat` (798 rows) and `cha
 | DSM_Storage_Node_Specification.md | 128 | 122 | 6 |
 | **Total** | **859** | **652** | **207** |
 
-Added afterwards by amendment (§7.1): DSM 155, SoFi 154, storage 37, for 1210 canonical requirements in all.
+Added afterwards by amendment (§7.1): DSM 155, SoFi 156, storage 37, for 1212 canonical requirements in all.
 
 Columns: **ID** is the canonical ID (`MR-<spec>-nnnn`, in document order). **Sources** are the extraction IDs merged into the row (`cc:` claude-chat, `gpt:` chatgpt); the first source locates the quote. **Flags** carry the findings in §8.7 that bear on the row.
 
@@ -1193,6 +1195,8 @@ Columns: **ID** is the canonical ID (`MR-<spec>-nnnn`, in document order). **Sou
 | MR-SOFI-0483 | invariant | explicit | Once Amendment S46 is in force: the economic step at a position a fulfillment decided is proven with the exercise's proof as a child, each leg's vault chain read from that proof's statement and checked against the roots, generation and operation the position's resolution selected; nothing of a vault's history is opened. A position nothing decides yet has no economic proof, is no parent and funds nothing. | amendment: SoFi Amendment S46 (2026-12-10) | owner | none |
 | MR-SOFI-0484 | obligation | explicit | Once Amendment S46 is in force: where a check reads the trader's state at `q − 1` it accepts the claim there by its economic proof and reads no position before it; and a device accepts a vault's genesis from the economic proof of the owner's claim at the creation position and that claim's finality at its cell, keeping the genesis as Amendment S43 states. The owner's register is not walked. | amendment: SoFi Amendment S46 (2026-12-10) | owner | none |
 | MR-SOFI-0485 | invariant | explicit | Once Amendment S46 is in force: a proof made before the shared program verifies only under the program it was made with, a head holding such a commitment is extended only by that program, and no proof is carried across the cutover. | amendment: SoFi Amendment S46 (2026-12-10) | owner | none |
+| MR-SOFI-0486 | obligation | explicit | A `P` on a conditional parent names it by `ParentClaimRef::Conditional` schema 2: the installing fulfillment's body id and the storage-cell entry digest of the exact value the parent's `K_root(p)` cell holds, `F` under its signature and `P`. Schema 1 is not decoded. | amendment: SoFi Amendment S47 (2026-12-20) | owner | none |
+| MR-SOFI-0487 | prohibition | explicit | A resolved advance does not install a position whose `P` names a conditional parent by any value but the predecessor position's claim entry; the same fulfillment under another value is another parent. | amendment: SoFi Amendment S47 (2026-12-20) | owner | none |
 
 ### 8.3 dBTC native specification
 
