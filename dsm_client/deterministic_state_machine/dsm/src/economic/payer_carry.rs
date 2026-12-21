@@ -60,8 +60,9 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// The economic program (the narrowed carry's) under the economic engine: the
 /// Fiat-Shamir digest of its bytecode. Re-pinned from a244922e... for the
 /// schema-3 claim (field 10, `parent_claim_ref`), which the merge checks is
-/// the step's claim before.
-pub const ECON_PROGRAM_IV: &str = "559f564a60480b34b78511e1a56a465e3d1e28d05d6543fc9264a782b969cd99";
+/// the step's claim before; then from 559f564a... for a payment's one proof
+/// (step, merge, successor read and discharge in one trace).
+pub const ECON_PROGRAM_IV: &str = "4c45500a464dace48eee5f0521691cdf9f39c35ad3fe04855755d987aca37cf9";
 /// Why a payer's carry is refused. Each is a refusal: the step is not
 /// accepted through that carry, and nothing accepts it without one.
 #[derive(Debug, Clone, PartialEq, Eq)]

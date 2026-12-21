@@ -817,7 +817,7 @@ fn debit(job: &Job, own: &Own) -> Outcome {
         let witness = history_for(job)?;
         let raw = raw_step(job, own);
         let objects = bind::encode_objects(&raw)?;
-        let carry = engine::prove_debit(&raw, &parent, &witness, &mut rec)?;
+        let carry = engine::prove_payment(&raw, &parent, &witness, &mut rec)?;
         // Nothing of the position is kept or published before it is admitted, as it was proven.
         wait_admitted(job, own)?;
         let s = own_check(&carry, &native_own(job, own), "payer", &mut row)?;

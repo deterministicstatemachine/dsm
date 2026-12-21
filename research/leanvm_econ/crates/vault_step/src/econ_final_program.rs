@@ -1586,6 +1586,13 @@ pub fn statement(carry: &Slot) -> [F128; 2] {
     cells(blake3::hash(&bytes).as_bytes())
 }
 
+/// Research build: BLAKE3 of a slot's 38 cells (`statement`'s digest as bytes): a payment's one proof names its step's
+/// statement digest, there being no step proof, as its carry's proof (`ec_payment`).
+pub fn slot_digest(slot: &Slot) -> D32 {
+    let bytes: Vec<u8> = slot.iter().flat_map(|c| cell_bytes(*c)).collect();
+    *blake3::hash(&bytes).as_bytes()
+}
+
 /// The streams the program pops, each in the order it pops them.
 #[derive(Default)]
 struct Streams(BTreeMap<&'static str, Vec<Vec<F128>>>);

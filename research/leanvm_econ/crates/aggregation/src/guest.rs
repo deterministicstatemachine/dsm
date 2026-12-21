@@ -53,7 +53,7 @@ fn second_source(first: &str) -> String {
         (
             "\ndef main():".to_string(),
             format!(
-                "{econ_defs}\n{merge_defs}\n{create_defs}\n{sofi_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
+                "{econ_defs}\n{merge_defs}\n{create_defs}\n{sofi_defs}\n{PAYMENT_DEFS}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB"
             ),
         ),
         (
@@ -231,10 +231,13 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     ec_aseg = hint_witness("ec_aseg")
     assert ec_aseg * ec_aseg == ec_aseg
     assert (ec_on + ec_merge + ec_facts + ec_disch + ec_sseg + ec_rstep) * ec_aseg == 0
+    ec_pay = hint_witness("ec_pay")
+    assert ec_pay * ec_pay == ec_pay
+    assert (ec_on + ec_merge + ec_facts + ec_disch + ec_sseg + ec_rstep + ec_aseg) * ec_pay == 0
     # The window tables (TAB), filled where a node reads them: T_0, the SPX constants and T_1..T_3 in a merge, a facts
     # list, a successor evidence segment, a reserve step, and an authority evidence or release segment. The flags are
     # exclusive, so their sum is one or zero.
-    ec_tab = ec_merge + ec_facts + ec_sseg + ec_rstep + ec_aseg
+    ec_tab = ec_merge + ec_facts + ec_sseg + ec_rstep + ec_aseg + ec_pay
     if ec_tab == 1:
         sx_tab_fill0(tabs)
         sx_tab_fill123(tabs)
@@ -452,8 +455,95 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                                 for i in unroll(8, EC_CELLS):
                                     own_econ[GEN ** i] = 0
                             else:
-                                for i in unroll(0, EC_CELLS):
-                                    own_econ[GEN ** i] = 0
+                                if ec_pay == 1:
+                                    # Research build: a debit's or a burn's one proof (ec_payment): its parent
+                                    # carry verified as a child, its step, its merge and its successor evidence's
+                                    # read in this trace, stating the carry owing nothing.
+                                    ec_payment(child_vaults, n_children_g, child_pi, own_econ, VS_ALL, EC_OFF)
+                                else:
+                                    for i in unroll(0, EC_CELLS):
+                                        own_econ[GEN ** i] = 0
+"#;
+
+/// Research build: a debit's or a burn's one proof (`EconomicWork::Payment`), in place of its step, merge, successor
+/// leaf and discharge. In one trace, the checks of each, as their own arms make them:
+///
+/// - the step (`es_debit`, as `es_step` runs it for a transfer the device pays or a burn) and its statement, cell for
+///   cell as the step arm writes it; its parent the carry among the children (mark 3, the same network, genesis and
+///   device, at the step's position and root before, owing nothing), whose fields it takes as the step arm does. A
+///   debit is never the first step (its balance is never under the activation root), so there is no activation arm;
+/// - the merge (`ef_carry_of`, pay 1): Core's Final reading of the claim's cell, the claim decoded naming the step, its
+///   field 10 the step's claim before, the authority fact inherited from the parent, the debit statement opened, the
+///   carry with its history leaf written. The step's statement digest (BLAKE3 of its 38 cells) is what the carry names
+///   as its proof, there being no step proof;
+/// - the successor evidence read whole as Core reads it (`ss_segment_of`, ns 1, the first segment and the last), its
+///   address, C, operation digest, recipient, token, amount and kind in the fact it computes, which must be the very
+///   fact the merge owes (the list of it alone): what the discharge checks of a facts node's list.
+///
+/// The device's own two signatures (the claim's S1 and the successor evidence's) are the only checks left out: each
+/// is hinted to the cells its check writes, so the hashes read the exact bytes, and the receiver verifies both natively
+/// in Core. The carry owes nothing.
+const PAYMENT_DEFS: &str = r#"
+def ec_payment(cv, ncg, cpi, own, stride: Const, off: Const):
+    eo = HeapBuf(29)
+    es_debit(eo)
+    ps = HeapBuf(40)
+    ps[GEN ** 0] = 2
+    ps[GEN ** 1] = eo[GEN ** 9]
+    ps[GEN ** 2] = eo[GEN ** 20]
+    ps[GEN ** 3] = eo[GEN ** 21]
+    for i in unroll(0, 8):
+        ps[GEN ** (4 + i)] = eo[GEN ** i]
+    ps[GEN ** 16] = eo[GEN ** 14]
+    ps[GEN ** 17] = eo[GEN ** 15]
+    ps[GEN ** 18] = eo[GEN ** 16]
+    ps[GEN ** 19] = eo[GEN ** 17]
+    ps[GEN ** 22] = eo[GEN ** 18]
+    ps[GEN ** 23] = eo[GEN ** 19]
+    ps[GEN ** 24] = eo[GEN ** 12]
+    ps[GEN ** 25] = eo[GEN ** 13]
+    for i in unroll(28, 32):
+        ps[GEN ** i] = 0
+    ps[GEN ** 32] = eo[GEN ** 10]
+    ps[GEN ** 33] = eo[GEN ** 11]
+    for i in unroll(36, 40):
+        ps[GEN ** i] = 0
+    # The parent: the carry among the children the step extends, exactly as the step arm takes it.
+    assert eo[GEN ** 24] == 0
+    xc = hint_witness("ec_extends")
+    assert ncg != 1
+    assert log(xc) < log(ncg)
+    pv = cv * xc ** stride * GEN ** off
+    assert pv[GEN ** 0] == 3
+    assert pv[GEN ** 1] == eo[GEN ** 8]
+    for i in unroll(2, 8):
+        assert pv[GEN ** i] == ps[GEN ** i]
+    assert pv[GEN ** 10] == eo[GEN ** 4]
+    assert pv[GEN ** 11] == eo[GEN ** 5]
+    assert pv[GEN ** 32] == 0
+    assert pv[GEN ** 33] == 0
+    ps[GEN ** 12] = pv[GEN ** 30]
+    ps[GEN ** 13] = pv[GEN ** 31]
+    ps[GEN ** 14] = pv[GEN ** 28]
+    ps[GEN ** 15] = pv[GEN ** 29]
+    ps[GEN ** 20] = pv[GEN ** 24]
+    ps[GEN ** 21] = pv[GEN ** 25]
+    pi = xc * xc
+    ps[GEN ** 26] = cpi[pi]
+    ps[GEN ** 27] = cpi[pi * GEN]
+    ps[GEN ** 34] = pv[GEN ** 34]
+    ps[GEN ** 35] = pv[GEN ** 35]
+    # The step's statement digest: BLAKE3 of its 38 cells, the proof the carry names.
+    sd = ef_chunk(ps, 0, GEN ** 10, 32, 10)
+    o0, o1 = ef_carry_of(ps, sd[0], sd[1], own, 1)
+    # The successor evidence, read whole, and the fact the merge owes, discharged here.
+    zf, zl, zi0, zi1, zo0, zo1 = ss_segment_of(1)
+    assert zf == 1
+    assert zl == 1
+    l0, l1 = fx_append(FX_L0_0, FX_L0_1, zo0, zo1)
+    assert l0 == o0
+    assert l1 == o1
+    return
 "#;
 
 fn first_source() -> String {

@@ -2686,9 +2686,13 @@ def ss_close(src, f, fs, x1):
     return
 
 
-def ss_end(src, kb, f, ad0, p0):
+def ss_end(src, kb, f, ad0, p0, ns):
     # A last segment's end: the evidence's last field, the device's signature, from its key to the evidence's end,
-    # and the fact. The state f is after field 7 (every other field read, C_dsm+ equal to the tip). The field is
+    # and the fact. With ns (research build: a payment's one proof, ec_payment) the signature's 3,116 cells are
+    # hinted to the cells the check would write, and not verified: the address still hashes those exact bytes, and the
+    # fact names the hinted key and digest as ever. Only ec_payment passes ns = 1, and it never states the fact: it
+    # compares it, in its own trace, with the fact its merge owes (the device's own signature is the receiver's to
+    # verify natively in Core). Every other caller passes the constant 0. The state f is after field 7 (every other field read, C_dsm+ equal to the tip). The field is
     # its key and the length 49,856 (42 c0 85 03: a signature of another length does not verify), then the
     # signature; the evidence ends with it, for the address's digest is taken there.
     #
@@ -2713,7 +2717,10 @@ def ss_end(src, kb, f, ad0, p0):
     ss_le(body * GEN ** SS_SIG, GEN ** SS_M_END)
     ad1 = ss_run(ad0, src, p0, body / p0)
     hint_witness(sgn[0:6], "ss_signer")
-    sx_verify(sgn[1], sgn[GEN], sgn[GEN ** 2], sgn[GEN ** 3], sgn[GEN ** 4], sgn[GEN ** 5], so / GEN)
+    if ns == 1:
+        ss_sig_cells(so / GEN)
+    else:
+        sx_verify(sgn[1], sgn[GEN], sgn[GEN ** 2], sgn[GEN ** 3], sgn[GEN ** 4], sgn[GEN ** 5], so / GEN)
     ad2 = ss_run(ad1, so / GEN ** 4, GEN ** 64, GEN ** SS_SIG)
     a = ss_final(ad2)
     # The fact: one of the three, by the operation's kind and, of a transfer, by the form the prover names (a
@@ -2819,6 +2826,19 @@ def ss_end(src, kb, f, ad0, p0):
 
 
 def ss_segment():
+    # Every segment proof's, facts node's and successor run's read: its signature verified (ss_segment_of, ns 0).
+    fi, la, i0, i1, o0, o1 = ss_segment_of(0)
+    return fi, la, i0, i1, o0, o1
+
+
+def ss_sig_cells(so):
+    # Research build (ec_payment alone): a signature's 3,116 cells hinted to so[1..3117], where sx_verify writes the
+    # cells it verifies, so the hashes that read them in place read exactly these bytes. Nothing is verified.
+    hint_witness(so[1:3117], "ss_sig")
+    return
+
+
+def ss_segment_of(ns):
     # One segment proof's work: the read from the state the previous segment's digest names (or the evidence's
     # start) over M's bytes from that state's position to the segment's end, the address's stream taking them.
     # Answers whether it is the first, whether the last, the digest it starts from, and the digest it ends at or,
@@ -2912,7 +2932,7 @@ def ss_segment():
             oo[0] = a0
             oo[1] = a1
         else:
-            a0, a1 = ss_end(src, kb, f, ad0, p0)
+            a0, a1 = ss_end(src, kb, f, ad0, p0, ns)
             oo[0] = a0
             oo[1] = a1
     else:

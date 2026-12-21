@@ -292,9 +292,31 @@ pub struct EconomicReserveStep {
     pub history: Vec<[u8; 32]>,
 }
 
+/// Research build: a debit's or a burn's one proof (`guest.rs`, `ec_payment`): its step, its merge, its successor
+/// evidence's read and the discharge of the one fact the merge owes, in one node over its parent carry, which must be
+/// among the children. The node states the carry owing nothing. The device's own two signatures (the claim's and the
+/// successor evidence's) are not verified in it: the receiver verifies both natively in Core. A debit whose authority
+/// is not inherited from its parent carry owes the authority fact too, and is proven the four-proof way.
+pub struct EconomicPayment<'a> {
+    /// The debit Core accepted (`vault_step::econ::debit_step`).
+    pub step: vault_step::econ::DebitStep<'a>,
+    pub position_prev: u64,
+    pub root_prev: [u8; 32],
+    /// The claim envelope, as registered.
+    pub claim: &'a [u8],
+    /// The step's owed statement's other fields and its authority values (`econ_final_program::Owed::of`).
+    pub owed: vault_step::econ_final_program::Owed,
+    /// The siblings of the step's position in the register's history before, as [`EconomicMerge::history`].
+    pub history: Vec<[u8; 32]>,
+    /// The successor evidence's exact bytes, read whole in the node.
+    pub successor: &'a [u8],
+}
+
 /// Research build: the second program's economic work other than a step.
 #[derive(Clone, Copy)]
 pub enum EconomicWork<'a> {
+    /// Research build: a debit's or a burn's one proof ([`EconomicPayment`]).
+    Payment(&'a EconomicPayment<'a>),
     Merge(&'a EconomicMerge),
     Facts(&'a EconomicFacts),
     Discharge(&'a EconomicDischarge),
@@ -776,6 +798,7 @@ fn aggregate_node<P: Prover>(
         hints.push("ec_discharge", vec![bit(matches!(economic_work, Some(EconomicWork::Discharge(_))))]);
         hints.push("ec_sseg", vec![bit(matches!(economic_work, Some(EconomicWork::SuccessorSegment(_))))]);
         hints.push("ec_rstep", vec![bit(matches!(economic_work, Some(EconomicWork::ReserveStep(_))))]);
+        hints.push("ec_pay", vec![bit(matches!(economic_work, Some(EconomicWork::Payment(_))))]);
         hints.push(
             "ec_aseg",
             vec![bit(matches!(
@@ -1222,6 +1245,114 @@ fn aggregate_node<P: Prover>(
         let stated = rv::reserve_step_unchecked(parent.as_ref().map(|(c, d)| (c, d)), &rs.release, &rs.authority, &rs.history);
         economic = Some(crate::reserve::statement(&stated));
     }
+    // Research build: a debit's or a burn's one proof. The step's streams (as `es_step` runs `es_debit`, without its two
+    // kind flags, which `ec_payment` does not pop), the parent carry the step extends (as for a step), the merge's
+    // streams over the step's statement (without the claim's signature check: its cells), then the successor
+    // evidence's read whole (without its signature check: its cells). What the node states: the carry the merge makes,
+    // owing nothing, its proof the step's statement digest.
+    if let Some(EconomicWork::Payment(p)) = economic_work {
+        use vault_step::econ_final_program as ef;
+        use vault_step::successor_seg_program as sp;
+        const SIG: usize = 49_856;
+        let d = &p.step;
+        let push_all = |hints: &mut Hints, streams: Vec<(String, Vec<Vec<F128>>)>, skip: &dyn Fn(&str) -> bool| {
+            for (name, entries) in streams {
+                if skip(&name) {
+                    continue;
+                }
+                for entry in entries {
+                    hints.push(&name, entry);
+                }
+            }
+        };
+        let sig_cells = |bytes: &[u8]| -> Result<Vec<F128>, AggregateError> {
+            let sig = bytes
+                .len()
+                .checked_sub(SIG)
+                .map(|at| &bytes[at..])
+                .ok_or(AggregateError::InvalidInput("an object shorter than its signature"))?;
+            Ok(sig.chunks(16).map(vault_step::program::cell).collect())
+        };
+        let (streams, _) = vault_step::econ_program::econ_hints(d, p.position_prev, &p.root_prev);
+        push_all(&mut hints, streams, &|n| n == "es_credit" || n == "es_kind");
+        let network = d.claim.storage_set_id;
+        let parent = children.iter().enumerate().find_map(|(child, (claims, proof))| {
+            let carry = child_economic[child].as_ref()?;
+            let extends = carry.kind == EconomicKind::Carry
+                && carry.network == network
+                && carry.genesis == d.claim.genesis
+                && carry.device == d.claim.device
+                && carry.root == p.root_prev
+                && carry.position == p.position_prev;
+            extends.then(|| (child, *carry, proof.commitment_of(version, claims, Some(carry))))
+        });
+        let (claim_prev, proof_prev, anchors, parent_digest, history) = match parent {
+            // No carry to extend: the program is told the first child, which is none or not one, and refuses.
+            None => {
+                hints.push("ec_extends", vec![count(0)]);
+                ([0; 32], [0; 32], [0; 32], [0; 32], [0; 32])
+            }
+            Some((child, carry, commitment)) => {
+                hints.push("ec_extends", vec![count(child)]);
+                (carry.claim, carry.proof, carry.authority, commitment, carry.history)
+            }
+        };
+        let step = EconomicStatement {
+            kind: EconomicKind::Step,
+            network,
+            genesis: d.claim.genesis,
+            device: d.claim.device,
+            position: p.position_prev + 1,
+            root_prev: p.root_prev,
+            root: d.witness.root,
+            claim_prev,
+            proof_prev,
+            operation: d.successor.operation_digest,
+            witness: d.manifest.witness_addr,
+            anchors,
+            manifest: d.manifest.addr,
+            authority: d.manifest.authority_position,
+            parent: parent_digest,
+            proof: [0; 32],
+            claim: [0; 32],
+            owed: vault_step::econ_program::debit_statement(d, p.position_prev, &p.root_prev),
+            history,
+            keys: [0; 32],
+        };
+        let slot = ef::slot_of(step.kind.mark(), step.position, step.digests());
+        let step_digest = ef::slot_digest(&slot);
+        let (decoded, _) = vault_step::econ::claim(p.claim)
+            .map_err(|_| AggregateError::InvalidInput("the claim does not decode"))?;
+        // A debit whose authority its parent carry does not hold owes its authority's fact too: the four-proof path.
+        if parent.is_some() && !ef::inherits(&slot, &p.owed, &decoded) {
+            return Err(AggregateError::InvalidInput(PAYMENT_NOT_INHERITED));
+        }
+        push_all(&mut hints, ef::witness(p.claim, &slot, &step_digest, &p.owed, &p.history), &|n| {
+            n == "ef_step" || n == "ef_step_digest" || n.starts_with("sx_")
+        });
+        hints.push("ss_sig", sig_cells(p.claim)?);
+        let s = &d.owed[3];
+        let signer = sp::Signer { key: &s.key, signed: &s.message, credit: false };
+        let plan = sp::Plan::new(p.successor, &[]);
+        whole_read_fits(p.successor, &plan)?;
+        if sp::hashed(p.successor, &plan)[0] > PAYMENT_HASHED {
+            return Err(AggregateError::InvalidInput(PAYMENT_PAST_BUDGET));
+        }
+        let mut w = sp::Streams::default();
+        plan.hints(p.successor, 0, &signer, &mut w);
+        push_all(&mut hints, w.into_entries().into_iter().collect(), &|n| n.starts_with("sx_"));
+        hints.push("ss_sig", sig_cells(p.successor)?);
+        economic = Some(EconomicStatement {
+            kind: EconomicKind::Carry,
+            anchors: step.owed,
+            authority: ef::authority_fact(&slot, &p.owed, &decoded),
+            proof: step_digest,
+            claim: decoded.entry_digest,
+            owed: [0; 32],
+            history: ef::carry_history(&slot, &decoded, &p.history),
+            ..step
+        });
+    }
     // Research build: the merge. The child stated as a step is merged (else the first child with a statement, which
     // the program refuses unless it is a step); its fields name the claim, and the digest this node rebuilt for it is
     // the carry's proof.
@@ -1405,6 +1536,23 @@ pub(super) fn b3_cells(words: &[u32; 8]) -> [F128; 2] {
     let limb = |k: usize| verifier::blake3::limb(words[2 * k], words[2 * k + 1]);
     [F128::new(limb(0), limb(1)), F128::new(limb(2), limb(3))]
 }
+
+/// Research build: the most bytes hashed (`successor_seg_program::hashed`) of the successor evidence a payment's one
+/// proof (`EconomicWork::Payment`) reads, measured under 2^24 committed words: Core's ordinary transfer of
+/// `economic_debit_step.bin` and of `economic_credit_repeated.bin` (100,103 bytes, 200,706 hashed) is 16,326,656
+/// committed words, a margin of 450,560, its BLAKE3 table able to grow by 621 rows before it crosses
+/// (`tests::payment_one_proof_bench`). The proof verifies no signature, so the bound on signatures does not move it.
+/// Longer evidence (a token's carried policy, entropy) is not refused by DSM: its carry is proven the four-proof way.
+const PAYMENT_HASHED: u64 = 200_706;
+
+/// The payment proof's refusal, before proving, of a debit whose authority its parent carry does not hold: it owes its
+/// authority's fact too, and is proven by the four-proof path (its authority leaf discharged).
+pub const PAYMENT_NOT_INHERITED: &str =
+    "a debit not inheriting its parent carry's authority is proven by the four-proof path (its authority leaf discharged)";
+/// The payment proof's refusal, before proving, of successor evidence past its measured budget: proven by the
+/// four-proof path (step, merge, successor read, discharge).
+pub const PAYMENT_PAST_BUDGET: &str =
+    "successor evidence past the payment proof's measured budget is proven by the four-proof path (step, merge, successor read, discharge)";
 
 /// Research build: successor evidence read whole in one proof hashes no more than one proof's budget
 /// (`successor_seg_program::BUDGET.single`, measured under 2^24 committed words at Core's signature bound). Longer

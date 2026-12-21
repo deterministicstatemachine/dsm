@@ -378,6 +378,42 @@ fn a_payment_carried_end_to_end_and_every_unbound_carry_refused() {
     assert!(bind::decode_objects(&[]).err().is_some(), "nothing is no objects record");
 }
 
+/// A's debit of payment 1 in one proof (`engine::prove_payment`) over A's faucet carry: one stage; the carry it states
+/// is the four-proof carry's (`engine::prove_debit`) but its proof cell; Core verifies and binds it to the debit it
+/// accepts exactly as the four-proof carry (`verified_carry`, `bind_to_debit`); and B's credit carry, proven with it as
+/// the source, is verified and bound by Core to B's credit funded by that debit (`bind_to_credit`).
+#[test]
+fn a_payment_in_one_proof_is_the_carry_core_accepts_and_the_payees_source() {
+    use dsm::economic::payer_carry::{bind_to_credit, bind_to_debit, verified_carry};
+    engine::init().expect("the engines");
+    let f = fields();
+    let a1 = vector_faucet_carry(&f);
+    let a2_raw = raw(&f, "a", 2);
+    let witness2 = history::next(&history::first(), &history::entry_of(&a1.0.economic.expect("A1 states"))).expect("A's witness for 2");
+    let mut rec = Recorder::new("payer position=2".into());
+    let a2 = engine::prove_payment(&a2_raw, &a1, &witness2, &mut rec).expect("A's debit carry in one proof");
+    let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
+    assert_eq!(names, ["debit payment"], "one proof");
+    assert!(engine::verify(&a2), "the one proof verifies");
+    let four = engine::prove_debit(&a2_raw, &a1, &witness2, &mut Recorder::new("payer position=2".into())).expect("A's debit carry in four proofs");
+    let (one_s, four_s) = (a2.0.economic.expect("A2 states"), four.0.economic.expect("A2 states"));
+    assert_eq!(econ_aggregation::EconomicStatement { proof: four_s.proof, ..one_s }, four_s, "the same carry but its proof cell");
+
+    let record = |n: &Node| bind::encode_carry(n).expect("the carry encodes");
+    let (ga, da) = (a2_raw.genesis, a2_raw.device);
+    let carried = verified_carry(&record(&a2), &ga, &da, 2).expect("Core verifies A's one-proof carry");
+    assert_eq!((carried.position, carried.root_prev, carried.root), (2, root(&f, "a", 1), root(&f, "a", 2)));
+    assert_eq!(carried.claim, dsm::storage_cell::entry_digest(&a2_raw.claim));
+    bind_to_debit(&carried, &debit_objects(&a2_raw)).expect("Core binds it to the debit it accepts");
+
+    let b1_raw = raw(&f, "b", 1);
+    let b1 = engine::prove_credit(&credit_of(b1_raw.clone()), &a2_raw, || Ok(a2.clone()), None, &history::first(), &mut Recorder::new("payee position=1".into()))
+        .expect("B's credit carry, A's one-proof carry the source");
+    let carried_b = verified_carry(&record(&b1), &b1_raw.genesis, &b1_raw.device, 1).expect("Core verifies B's credit carry");
+    bind_to_credit(&carried_b, &debit_objects(&b1_raw), &debit_objects(&a2_raw), &root(&f, "a", 1))
+        .expect("Core binds B's carry to the credit it accepts, funded by A's debit");
+}
+
 /// The debit objects of `r`, as Core's acceptance reads them by address.
 fn debit_objects(r: &RawStep) -> dsm::economic::payer_carry::DebitObjects<'_> {
     dsm::economic::payer_carry::DebitObjects {
