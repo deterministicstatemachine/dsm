@@ -174,8 +174,10 @@ pub struct EconomicFacts {
     pub authority: Option<usize>,
     /// Successor evidence whose fact the node states after it: read as Core reads it, whatever its layout
     /// (`guests/succ_seg.py`), hashed to its address, its chain tip and operation digests computed in the program,
-    /// its device's signature verified in it under the key over the digest given. At most one of `successor`,
-    /// `credit_successor` and `faucet_successor` is given.
+    /// its device's signature verified in it under the key over the digest given: a creation's or a SoFi
+    /// operation's, its fact the one the operation's kind names (a transfer's or a burn's states no fact here: a
+    /// debit's fact is stated by a payment's one proof alone). At most one of `successor`, `credit_successor` and
+    /// `faucet_successor` is given.
     pub successor: Option<(Vec<u8>, [u8; vault_step::spx::PK_BYTES], [u8; 32])>,
     /// Research build: a credit's own successor evidence (the payee's), opened as `successor` is, its fact the
     /// credit's: it names the evidence's embedded parent and, of its operation, the recipient device, the policy
@@ -224,7 +226,8 @@ pub struct EconomicSuccessorSegment<'a> {
     /// The register's authority key and the digest its device signed, read by the last segment alone.
     pub key: [u8; vault_step::spx::PK_BYTES],
     pub signed: [u8; 32],
-    /// A credit's fact rather than a debit's, of a transfer: read by the last segment alone.
+    /// A credit's fact, of a transfer: read by the last segment alone. A transfer read otherwise states no fact
+    /// (a debit's is stated by a payment's one proof alone).
     pub credit: bool,
     /// The child that is the run of the segments before this one; none for the first.
     pub child: Option<usize>,
@@ -1063,8 +1066,8 @@ fn aggregate_node<P: Prover>(
             hints.push("fx_auth_kid", vec![count(child)]);
             all.push(run.genesis);
         }
-        // Successor evidence, read as Core reads it whatever its layout (`guests/succ_seg.py`): a transfer's, a
-        // credit's own, or a faucet claim's. One a node: an owed list never names two.
+        // Successor evidence, read as Core reads it whatever its layout (`guests/succ_seg.py`): a creation's or a
+        // SoFi operation's, a credit's own, or a faucet claim's. One a node: an owed list never names two.
         let opened: Vec<(&(Vec<u8>, [u8; vault_step::spx::PK_BYTES], [u8; 32]), bool)> = [
             facts.successor.as_ref().map(|s| (s, false)),
             facts.credit_successor.as_ref().map(|s| (s, true)),

@@ -317,7 +317,7 @@ fn creation(worst: &mut Worst, f: &Fields, row: &str, parent: &Proven, mut histo
     let (key, signed) = (step.owed[3].key, step.owed[3].message);
     let fcs = stream::create_successor_fact(i.successor, &i.genesis, &i.device, &key).expect("Core's creation");
     let fpol = stream::anchored_policy_fact(policy, &step.witness.policy_commit).expect("Core's policy");
-    let succ_proof = successor_fact(worst, &format!("{row}: the creation's successor"), i.successor, key, signed, Of::Debit);
+    let succ_proof = successor_fact(worst, &format!("{row}: the creation's successor"), i.successor, key, signed, Of::Kind);
     let pol = policy_run(worst, &format!("{row}: the anchored policy"), policy, step.witness.policy_commit);
     let slot_owes = owed_of(&c, &i, &[fcs, fpol]);
     let all = owed_proven(worst, row, &i, &slot_owes, vec![(fcs, succ_proof, false), (fpol, pol, true)]);
@@ -342,7 +342,7 @@ fn sofi(worst: &mut Worst, f: &Fields, row: &str, parent: &Proven, mut history: 
     history.append(&entry_of(&c));
     let (key, signed) = (step.owed[3].key, step.owed[3].message);
     let fact = stream::sofi_successor_fact(i.successor, &i.genesis, &i.device, &key).expect("Core's SoFi step");
-    let succ_proof = successor_fact(worst, &format!("{row}: the SoFi successor"), i.successor, key, signed, Of::Debit);
+    let succ_proof = successor_fact(worst, &format!("{row}: the SoFi successor"), i.successor, key, signed, Of::Kind);
     let slot_owes = owed_of(&c, &i, &[fact]);
     let all = if slot_owes.len() == 1 {
         assert_eq!(slot_owes, [fact], "{row}: the owed fact");

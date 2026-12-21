@@ -635,8 +635,6 @@ impl Image {
             RUN_IDS => {
                 if self.policy_mode() {
                     AT_P_DONE
-                } else if self.kind == OP_BURN {
-                    AT_MSG_LEN
                 } else if crate::econ::is_sofi(self.kind) && self.phase == 1 {
                     // Research build: a market vault creation's second funded token's policy follows.
                     self.phase = 2;
@@ -1577,7 +1575,8 @@ pub struct Signer<'a> {
     pub key: &'a [u8; PK_BYTES],
     /// The register's substrate signing digest of the evidence's commitment and operation digest.
     pub signed: &'a D32,
-    /// A credit's fact (`facts::credit_successor`) rather than a debit's.
+    /// A credit's fact (`facts::credit_successor`) rather than a debit's (`facts::successor`), which only a
+    /// payment's one proof states (`ss_end`, ns 1).
     pub credit: bool,
 }
 
@@ -1661,8 +1660,8 @@ fn sofi_hints(e: &[u8], s: &Image, a: u64, w: &mut Streams) {
 }
 
 /// The fact a last segment states of the evidence `e` when its run completes, `to` the state its steps end in
-/// (the plan's last segment's): of a faucet claim `facts::faucet_successor`, of a transfer `facts::successor` or,
-/// for a credit, `facts::credit_successor`. Nothing is checked here: this is what the program would state, so that
+/// (the plan's last segment's): of a faucet claim `facts::faucet_successor`, of a transfer `facts::successor` (in a
+/// payment's one proof, the only read that states it) or, for a credit, `facts::credit_successor`. Nothing is checked here: this is what the program would state, so that
 /// a run of evidence the program refuses is still a run stating one definite fact, and the refusal the program's.
 /// The address is of the evidence up to the end of its device's signature, 49,856 bytes after the field's key and
 /// length where the steps end (zero bytes where the evidence is shorter), as the program reads it.

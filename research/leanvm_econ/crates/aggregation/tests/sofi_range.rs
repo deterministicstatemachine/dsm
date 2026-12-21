@@ -74,7 +74,7 @@ fn register_s_is_carried_through_a_vault_of_one_owners_two_tokens() {
     let end = &plan.segments[plan.segments.len() - 1].to;
     let signed = econ::substrate_sign_digest(&i.genesis, &i.device, &end.c_dsm_plus, &end.operation_digest);
     StableProver::init();
-    for of in [Of::Debit, Of::Credit] {
+    for of in [Of::Kind, Of::Credit] {
         assert!(succ::prove::<StableProver>(i.successor, key, signed, of).is_err(), "{dup}: a proof of its successor");
     }
     eprintln!("TOKEN {dup}: refused by Core ({verdict}), its successor: no proof");
@@ -103,7 +103,7 @@ fn no_refused_sofi_step_has_a_proof() {
                 // Nothing to owe: the step's objects do not decode as a SoFi step. Its successor read is still
                 // tried. A witness that does not decode (a relationship leaf replaced) leaves the successor as Core
                 // made it: its fact may prove, and the step program refuses the witness (`sofi_steps`).
-                let r = succ::prove::<StableProver>(i.successor, key, signed, Of::Debit);
+                let r = succ::prove::<StableProver>(i.successor, key, signed, Of::Kind);
                 let read = stream::read(i.successor).is_ok();
                 assert!(read || r.is_err(), "{row}: a proof of a successor the reference does not read");
                 let said = if r.is_err() { "its successor: no proof" } else { "its successor proves; the step program refuses the witness" };
@@ -130,7 +130,7 @@ fn no_refused_sofi_step_has_a_proof() {
             &signed,
             &step.step_values,
         );
-        let r = succ::prove::<StableProver>(i.successor, key, signed, Of::Debit).map(|p| p.facts.0.economic.expect("a list").network);
+        let r = succ::prove::<StableProver>(i.successor, key, signed, Of::Kind).map(|p| p.facts.0.economic.expect("a list").network);
         let owed_proven = r.as_ref().ok() == Some(&vault_step::facts::list(&[owed]));
         assert!(!owed_proven, "{row}: the owed fact proven for a step Core refused");
         let said = if r.is_err() { "no proof" } else { "another fact than the owed one" };

@@ -331,7 +331,7 @@ fn creation(worst: &mut Worst, f: &Fields, row: &str, parent: &Proven, mut histo
     let (key, signed) = (step.owed[3].key, step.owed[3].message);
     let fcs = stream::create_successor_fact(i.successor, &i.genesis, &i.device, &key).expect("Core's creation");
     let fpol = stream::anchored_policy_fact(policy, &step.witness.policy_commit).expect("Core's policy");
-    let succ_proof = successor_fact(worst, &format!("{row}: the creation's successor"), i.successor, key, signed, Of::Debit);
+    let succ_proof = successor_fact(worst, &format!("{row}: the creation's successor"), i.successor, key, signed, Of::Kind);
     let pol = policy_run(worst, &format!("{row}: the anchored policy"), policy, step.witness.policy_commit);
     let slot_owes = owed_of(&c, &i, &[fcs, fpol]);
     let all = owed_proven(worst, row, &i, &slot_owes, vec![(fcs, succ_proof, false), (fpol, pol, true)]);
@@ -556,8 +556,8 @@ fn register_b_credits_the_created_token_with_as_carry_as_the_source() {
 /// cap (1,048,576 bytes, g4), at the planner's key weight (`successor_seg_program::KEY_WEIGHT` = 24). Each one's owed
 /// facts are proven: the creation's successor fact as the SDK proves it, and the anchored policy's fact as the run of
 /// its segments, taken by a facts node. The register is carried from its faucet claim, through these creations and
-/// g3, in `register_g_is_carried_through_its_key_heavy_creations_and_a_send_at_the_cap`; g3's successor alone in
-/// `token_range.rs`; the step program on g2 and g4 in `vault_step`'s `token_create_steps`.
+/// g3, in `register_g_is_carried_through_its_key_heavy_creations_and_a_send_at_the_cap`; the step program on g2 and g4
+/// in `vault_step`'s `token_create_steps`.
 #[test]
 fn register_g_creations_owed_facts_prove() {
     StableProver::init();
@@ -572,7 +572,7 @@ fn register_g_creations_owed_facts_prove() {
         let (key, signed) = (step.owed[3].key, step.owed[3].message);
         let fcs = stream::create_successor_fact(i.successor, &i.genesis, &i.device, &key).expect("Core's creation");
         let fpol = stream::anchored_policy_fact(policy, &step.witness.policy_commit).expect("Core's policy");
-        let s = successor_fact(&mut w, &format!("{row}: the creation's successor"), i.successor, key, signed, Of::Debit);
+        let s = successor_fact(&mut w, &format!("{row}: the creation's successor"), i.successor, key, signed, Of::Kind);
         assert_eq!(s.0.economic.expect("a list").network, vault_step::facts::list(&[fcs]), "{row}: its successor fact");
         let run = policy_run(&mut w, &format!("{row}: the anchored policy"), policy, step.witness.policy_commit);
         let node = EconomicFacts { successor_run: Some(SuccessorRun { child: 0, cuts: vec![] }), ..leaf_of() };
@@ -631,7 +631,7 @@ fn no_refused_creation_has_a_proof() {
                 let signed = stream::read(i.successor).map(|s| stream::signed(&s, &i.genesis, &i.device)).unwrap_or([0; 32]);
                 // A witness that does not decode (a record replaced) leaves the successor as Core made it: its fact
                 // may prove, and the step program refuses the witness (`token_create_steps`).
-                let r = succ::prove::<StableProver>(i.successor, key, signed, Of::Debit);
+                let r = succ::prove::<StableProver>(i.successor, key, signed, Of::Kind);
                 let read = stream::read(i.successor).is_ok();
                 assert!(read || r.is_err(), "{row}: a proof of a successor the reference does not read");
                 let said = if r.is_err() { "its successor: no proof" } else { "its successor proves; the step program refuses the witness" };
@@ -656,7 +656,7 @@ fn no_refused_creation_has_a_proof() {
             step.supply,
         );
         let owed_policy = vault_step::facts::anchored_policy(&step.witness.policy_commit, &i.genesis, &i.device, step.supply);
-        let cs = succ::prove::<StableProver>(i.successor, key, signed, Of::Debit).map(|p| p.facts.0.economic.expect("a list").network);
+        let cs = succ::prove::<StableProver>(i.successor, key, signed, Of::Kind).map(|p| p.facts.0.economic.expect("a list").network);
         let pol = succ::prove_policy::<StableProver>(policy, step.witness.policy_commit).and_then(|(_, run, _)| {
             aggregate_economic_work::<StableProver>(
                 &[run],

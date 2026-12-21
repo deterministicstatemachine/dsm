@@ -306,12 +306,16 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// Re-pinned for a payment's carried token policy read as a run of hashed bytes (`ss_len` with ns 1, `SR_PAID`), not
 /// parsed: whether the token may move is Core's own check (`moved_token_policy`), and the policy commit stays bound
 /// as the operation's 32 bytes. 470,995 instructions (compiled for 2^20). Was 09cb6a52a05ae91a199991d2fac652325e1879622c809004fb508d65c4dd915f.
+///
+/// Re-pinned for no read but a payment's stating a debit's fact (`ss_end`'s debit arm asserts ns 1) and the burn
+/// branch gone from the carried policy's end (`ss_polfin`: a burn's policy is never parsed). 470,987 instructions
+/// (compiled for 2^20). Was 9cdc201b5dc674f5df3d4ae05f638c90ec05d71aba47ca803d4294f699195964.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "9cdc201b5dc674f5df3d4ae05f638c90ec05d71aba47ca803d4294f699195964";
+const SECOND_PROGRAM_IV: &str = "c7a1fd5a5dd05b55fbdd528977b461119c95f120ee865cb9ce0ef7be69c06606";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
@@ -1923,72 +1927,9 @@ fn an_authority_leaf_proves_cores_evidence() {
     changed("an inclusion of one sibling", 100_185, 1);
 }
 
-/// Research build: a facts node opens Core's successor evidence (100,103 bytes) and states its fact, the one the
-/// merge owes for Core's step: the address, the chain tip equal to the C it carries, the operation digest and the
-/// cleared digest, each hashed once from the one copy of the bytes. Changed where Core reads it, stating the fact of
-/// the changed bytes, it does not prove.
-#[test]
-fn a_successor_leaf_proves_cores_evidence() {
-    StableProver::init();
-    let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
-    let evidence = fields["successor"].to_vec();
-    let g: [u8; 32] = fields["genesis"].try_into().expect("G");
-    let d: [u8; 32] = fields["device"].try_into().expect("DevID");
-    let [a, _] = vault_step::econ::vector_steps(&fields).expect("two steps");
-    let debit = vault_step::econ::debit_step(&a).expect("Core's step at 2");
-    let (key, signed) = (debit.owed[3].key, debit.owed[3].message);
-    let fact = vault_step::econ_final_program::successor_fact_of(&evidence, &g, &d, &key).expect("Core accepts it");
-    assert_eq!(fact, vault_step::econ_final_program::successor_fact_unchecked(&evidence, &key, &signed));
-    let signer = |evidence: Vec<u8>, key: [u8; vault_step::spx::PK_BYTES], signed: [u8; 32]| {
-        let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release_run: None, source: None, successor_run: None, reserve: None };
-        let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
-        if let Ok((_, proof, stats)) = &out {
-            eprintln!(
-                "SUCCESSOR leaf: {} ms, cycles={}, proof={} B, rows={:?}",
-                t.elapsed().as_millis(),
-                stats.cycles,
-                proof.to_bytes().len(),
-                stats.table_heights
-            );
-        }
-        out.map(|(claims, proof, _)| (claims, proof))
-    };
-    let node = |evidence: Vec<u8>| signer(evidence, key, signed);
-    let (claims, proof) = node(evidence.clone()).expect("Core's evidence");
-    assert_eq!(claims.economic.map(|e| e.network), Some(vault_step::facts::list(&[fact])));
-    assert!(proof.verify_economic(&claims), "the successor leaf verifies");
-    // The device's signature is verified in the evidence's own bytes: another key, another signed digest, or one
-    // changed byte of the signature (the address the fact states then that of the changed bytes) is refused.
-    let mut other_key = key;
-    other_key[40] ^= 1;
-    assert_eq!(signer(evidence.clone(), other_key, signed).err(), Some(AggregateError::ProvingFailed), "another key");
-    let mut other_signed = signed;
-    other_signed[3] ^= 1;
-    assert_eq!(signer(evidence.clone(), key, other_signed).err(), Some(AggregateError::ProvingFailed), "another digest");
-    let changed = |what: &str, at: usize| {
-        let mut e = evidence.clone();
-        e[at] ^= 1;
-        assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "{what}");
-    };
-    for at in [0, 1_000, 30_000, vault_step::spx::SIG_BYTES - 1] {
-        changed("a changed byte of the device's signature", vault_step::econ_final_program::SUCCESSOR_SIG_AT + at);
-    }
-    changed("another C than the fields' chain tip", 50_211);
-    changed("another relationship key", 2);
-    changed("another entropy", 50_177 + 5);
-    changed("another token policy", 106 + 169 + 3);
-    // The transfer's tag 39 made 37, a tag no arm of the read takes: the read goes on as a transfer's and the
-    // transfer arm's tag check (guests/succ_seg.py:1083, `assert w[16] == 39`) refuses it. 39 ^ 1 is 38, an escrow
-    // vault creation's tag, which the SoFi arm takes since a711ff959; that read is not this check's.
-    let mut e = evidence.clone();
-    e[106] ^= 2;
-    assert_eq!(e[106], 37);
-    assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "an operation that is not a transfer");
-}
-
 /// Research build: a transfer's operation tag (byte 106 of Core's successor evidence, 39) forged to a SoFi operation's
-/// (34 a setup, 35 a market vault creation, 38 an escrow vault creation), read in segments. The hints are a forging
+/// (34 a setup, 35 a market vault creation, 38 an escrow vault creation), read in segments as a credit's own (the
+/// form names only the fact the last segment states; segment 0 is not the last). The hints are a forging
 /// prover's: the planner follows the bytes, so the read takes the SoFi tag arm (`ss_optag` k 4, which takes 34, 35
 /// and 38) and then the SoFi head arm of that kind (`ss_sofi`). The head's first check is its length behind the tag,
 /// `ss_b4(src, p, 242, 0, 0, 0)` (guests/succ_seg.py:2176, a setup's body) or `ss_b4(src, p, 50, 1, 0, 0)` (2209, a
@@ -2012,7 +1953,7 @@ fn a_transfer_whose_tag_is_forged_to_a_sofi_tag_is_refused_in_segments() {
     let segment0 = |e: &[u8]| {
         let plan = sp::Plan::new(e, &cuts);
         assert!(plan.segments[0].to.p > 111, "segment 0 holds the tag and the head's length");
-        let seg = EconomicSuccessorSegment { evidence: e, plan: &plan, index: 0, key, signed, credit: false, child: None };
+        let seg = EconomicSuccessorSegment { evidence: e, plan: &plan, index: 0, key, signed, credit: true, child: None };
         aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::SuccessorSegment(&seg)).map(|(claims, proof, _)| (claims, proof))
     };
     let (claims, proof) = segment0(&evidence).expect("the honest transfer's segment 0");
@@ -2032,63 +1973,6 @@ fn a_transfer_whose_tag_is_forged_to_a_sofi_tag_is_refused_in_segments() {
 const ONLINE_CHECKED_VECTOR: &[u8] = include_bytes!(
     "../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_debit_online_checked.bin"
 );
-
-/// Research build: a facts node opens Core's successor evidence for a transfer declaring the `OnlineChecked`
-/// authority policy (100,177 bytes: the operation's 74-byte tail after its signature) and states the fact Core's
-/// step owes: the cleared digest keeps the tail, as Core's does. A tail Core does not take as a debit (mode
-/// `OfflineBearerRequired`, another tag, another length) does not prove, nor does another policy id: the chain tip
-/// over the changed operation is no longer the C the evidence carries.
-#[test]
-fn a_successor_leaf_proves_an_online_checked_transfer() {
-    StableProver::init();
-    let f = vault_step::econ::vector_fields(ONLINE_CHECKED_VECTOR).expect("the vector");
-    let d32 = |name: &str| -> [u8; 32] { f[name].try_into().expect("32 bytes") };
-    let inputs = vault_step::econ::StepInputs {
-        network: f["network"],
-        storage_set_id: d32("storage_set_id"),
-        genesis: d32("genesis"),
-        device: d32("device"),
-        position_prev: u64::from_be_bytes(f["position_prev"].try_into().expect("8 bytes")),
-        root_prev: d32("root_prev"),
-        claim: f["claim"],
-        manifest: f["manifest"],
-        witness: f["witness"],
-        successor: f["successor"],
-        authority: f["authority"],
-    };
-    let debit = vault_step::econ::debit_step(&inputs).expect("Core's step at 2");
-    let evidence = f["successor"].to_vec();
-    assert_eq!(evidence.len(), vault_step::econ_final_program::SUCCESSOR_BYTES + 74);
-    let (key, signed) = (debit.owed[3].key, debit.owed[3].message);
-    let fact = vault_step::econ_final_program::successor_fact_of(&evidence, &inputs.genesis, &inputs.device, &key)
-        .expect("Core accepts it");
-    assert_eq!(fact, vault_step::econ_final_program::successor_fact_unchecked(&evidence, &key, &signed));
-    let node = |evidence: Vec<u8>| {
-        let t = std::time::Instant::now();
-        let facts = EconomicFacts { kids: vec![], authority: None, successor: Some((evidence, key, signed)), credit_successor: None, faucet_successor: None, release_run: None, source: None, successor_run: None, reserve: None };
-        let out = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&facts));
-        if let Ok((_, _, stats)) = &out {
-            eprintln!("SUCCESSOR leaf (OnlineChecked): {} ms, cycles={}, rows={:?}", t.elapsed().as_millis(), stats.cycles, stats.table_heights);
-        }
-        out.map(|(claims, proof, _)| (claims, proof))
-    };
-    let (claims, proof) = node(evidence.clone()).expect("Core's evidence");
-    assert_eq!(claims.economic.map(|e| e.network), Some(vault_step::facts::list(&[fact])));
-    assert!(proof.verify_economic(&claims), "the successor leaf verifies");
-    let tail_at = 106 + 50_069;
-    let changed = |what: &str, at: usize, to: u8| {
-        let mut e = evidence.clone();
-        e[at] = to;
-        assert_ne!(e, evidence);
-        assert_eq!(node(e).err(), Some(AggregateError::ProvingFailed), "{what}");
-    };
-    changed("the mode OfflineBearerRequired", tail_at + 1, 1);
-    changed("another tag", tail_at, 2);
-    changed("another policy id length", tail_at + 2, 31);
-    changed("a changed byte of the device's signature", vault_step::econ_final_program::SUCCESSOR_SIG_AT + 74 + 9, evidence[vault_step::econ_final_program::SUCCESSOR_SIG_AT + 74 + 9] ^ 1);
-    changed("another policy id", tail_at + 6, evidence[tail_at + 6] ^ 1);
-    changed("another anchor set id", tail_at + 40 + 3, evidence[tail_at + 40 + 3] ^ 1);
-}
 
 /// Research build: a facts node opens Core's faucet successor evidence (position 1, 50,077 bytes) and states its
 /// fact: the address, the chain tip equal to its C and the operation digest, each hashed once from the one copy of
@@ -2423,11 +2307,12 @@ fn cores_register_extends_from_activation_through_its_faucet_claim_and_a_transfe
     let extra = timed("facts with one more", work(&[n2.clone(), r_more], EconomicWork::Facts(&facts(vec![(0, l12.clone()), (1, vec![rel, fa_fact])]))));
     refused("the three owed facts and one more", &extra);
     let d3 = &debit.owed[3];
+    // Another successor fact: the transfer's evidence at 2 read as a credit's own (its fact `credit_successor`).
     let other = timed(
         "another successor's fact",
-        work(&[], EconomicWork::Facts(&EconomicFacts { successor: Some((a.successor.to_vec(), d3.key, d3.message)), ..facts(vec![]) })),
+        work(&[], EconomicWork::Facts(&EconomicFacts { credit_successor: Some((a.successor.to_vec(), d3.key, d3.message)), ..facts(vec![]) })),
     );
-    let succ_x = vault_step::econ_final_program::successor_fact_unchecked(a.successor, &d3.key, &d3.message);
+    let succ_x = vault_step::econ_final_program::credit_successor_fact_unchecked(a.successor, &d3.key, &d3.message);
     let n2x = timed("facts 1-2, another successor", work(&[leaf_a, other], EconomicWork::Facts(&facts(vec![(0, vec![fa_fact]), (1, vec![succ_x])]))));
     let allx = timed("facts 1-3, another successor", work(&[n2x, r.clone()], EconomicWork::Facts(&facts(vec![(0, vec![fa_fact, succ_x]), (1, vec![rel])]))));
     refused("another fact in place of the faucet successor's", &allx);
@@ -2700,9 +2585,9 @@ fn a_credit_successor_leaf_states_the_fact_the_credit_owes() {
     let both = EconomicFacts {
         kids: vec![],
         authority: None,
-        successor: Some((evidence.clone(), key, signed)),
-        credit_successor: Some((evidence, key, signed)),
-        faucet_successor: None,
+        successor: None,
+        credit_successor: Some((evidence.clone(), key, signed)),
+        faucet_successor: Some((evidence, key, signed)),
         release_run: None,
         source: None,
         reserve: None,
@@ -2799,7 +2684,9 @@ fn authority_ranges_join_only_where_one_ends_and_the_next_starts() {
 /// segment after the first is bound to the run before it by that run's own proven statement: the same mark, not
 /// ended, ending at the digest this segment starts from; the run's start and whether it starts at the evidence's
 /// first byte are carried from it. A facts node takes the fact only from a run from the first byte to the last, or
-/// reads the last segment itself over a run that ends where it starts.
+/// reads the last segment itself over a run that ends where it starts. The chain is Core's transfer evidence at 2
+/// read as a credit's own (its fact `credit_successor`), a payee's own evidence and a faucet claim's; a run ended as
+/// a debit's is refused, for only a payment's one proof states a debit's fact.
 #[test]
 fn successor_segments_bind_to_the_run_before_them_and_to_nothing_else() {
     use vault_step::successor_seg_program as sp;
@@ -2812,7 +2699,7 @@ fn successor_segments_bind_to_the_run_before_them_and_to_nothing_else() {
     let debit = vault_step::econ::debit_step(&a).expect("Core's step at 2");
     let (key, signed) = (debit.owed[3].key, debit.owed[3].message);
     let evidence = a.successor;
-    let fact = stream::successor_fact(evidence, &g, &d, &key).expect("Core accepts the evidence");
+    let fact = vault_step::econ_final_program::credit_successor_fact_unchecked(evidence, &key, &signed);
     let cuts = [20_000u64, 40_000];
     let plan = sp::Plan::new(evidence, &cuts);
     assert_eq!(plan.segments.len(), 3);
@@ -2827,12 +2714,12 @@ fn successor_segments_bind_to_the_run_before_them_and_to_nothing_else() {
         assert_eq!(out.err(), Some(AggregateError::ProvingFailed), "{what}");
     };
     let seg_of = |index: usize, credit: bool, child: Option<usize>| EconomicSuccessorSegment { evidence, plan: &plan, index, key, signed, credit, child };
-    let seg = |index: usize, child: Option<usize>| seg_of(index, false, child);
+    let seg = |index: usize, child: Option<usize>| seg_of(index, true, child);
     let none = EconomicFacts { kids: vec![], authority: None, successor: None, credit_successor: None, faucet_successor: None, release_run: None, source: None, successor_run: None, reserve: None };
     let here = Some((evidence.to_vec(), key, signed));
     let over = |child: usize| EconomicFacts { successor_run: Some(SuccessorRun { child, cuts: vec![] }), ..none.clone() };
     let last_over = |child: usize, cuts: &[u64]| EconomicFacts {
-        successor: here.clone(),
+        credit_successor: here.clone(),
         successor_run: Some(SuccessorRun { child, cuts: cuts.to_vec() }),
         ..none.clone()
     };
@@ -2864,7 +2751,7 @@ fn successor_segments_bind_to_the_run_before_them_and_to_nothing_else() {
     assert_eq!((st(&with_last).kind, st(&with_last).network), (EconomicKind::Facts, list));
     // A credit's own evidence (the payee's, a transfer to its own device) in three segments, and with its last
     // segment read in the facts node: the run ends at the credit's fact, the one the credit's merge owes. The same
-    // run ended as a debit's ends at the debit's fact of that evidence, another fact.
+    // run ended as a debit's is refused: no read but a payment's one proof states a debit's fact (`ss_end`, ns 1).
     let cf = vault_step::econ::vector_fields(ECONOMIC_CREDIT_VECTOR).expect("the credit vector");
     let payer = vault_step::econ::debit_step_unsigned(&vault_step::econ_program::credit_vector_payer(&cf).expect("A's debit at 2")).expect("A's debit");
     let c = vault_step::econ_program::credit_vector_inputs(&cf, &payer).expect("B's credit at 1");
@@ -2891,15 +2778,11 @@ fn successor_segments_bind_to_the_run_before_them_and_to_nothing_else() {
     )
     .expect("facts with a credit's last segment");
     assert_eq!(st(&credit_last).network, vault_step::facts::list(&[credit_fact]));
-    let as_debit = work(std::slice::from_ref(&c1), EconomicWork::SuccessorSegment(&c_seg(2, false, Some(0)))).expect("the same run ended as a debit's");
-    assert_ne!(st(&as_debit).genesis, credit_fact);
-    let summary = stream::read(c_evidence).expect("the reference reads it");
-    let stream::Operation::Transfer { to_device, to_genesis, amount, policy_commit, .. } = summary.operation else { panic!("a transfer") };
-    let as_a_debit = vault_step::facts::Debit { to_device, to_genesis, policy_commit, amount, kind: vault_step::facts::KIND_TRANSFER };
-    assert_eq!(
-        st(&as_debit).genesis,
-        vault_step::facts::successor(&summary.addr, &summary.c_dsm_plus, &summary.operation_digest, &c_key, &c_signed, &as_a_debit),
-        "a fact names its form: a debit's fact of a credit's evidence is no credit's fact"
+    refused("a credit's run ended as a debit's", work(std::slice::from_ref(&c1), EconomicWork::SuccessorSegment(&c_seg(2, false, Some(0)))));
+    refused("a transfer's run ended as a debit's", work(std::slice::from_ref(&r1), EconomicWork::SuccessorSegment(&seg_of(2, false, Some(0)))));
+    refused(
+        "a transfer read whole as a debit's in a facts node",
+        work(&[], EconomicWork::Facts(&EconomicFacts { successor: here.clone(), ..none.clone() })),
     );
     // A faucet claim's evidence in two segments: the run ends at the faucet successor's fact.
     let f_evidence = fields["first_successor"];
@@ -3790,6 +3673,19 @@ fn a_payment_refuses_each_attack() {
     let last = ev.len() - 1;
     ev[last] ^= 1;
     refused("evidence other than at the address the manifest names (a signature byte changed)", e_pay(std::slice::from_ref(&k1), &EconomicPayment { successor: &ev, ..e_payment(&a, d.clone(), &h2) }));
+    // The evidence changed where Core reads it, each byte alone: the bytes read are the bytes hashed to the address
+    // the manifest names, the carried policy's among them though it is not parsed.
+    for (what, at, flip) in [
+        ("evidence with another relationship key", 2usize, 1u8),
+        ("evidence with another C than its fields' chain tip", 50_211, 1),
+        ("evidence with another entropy", 50_177 + 5, 1),
+        ("evidence with another byte of its carried token policy", 106 + 169 + 3, 1),
+        ("evidence whose operation is not a transfer (its tag 39 made 37)", 106, 2),
+    ] {
+        let mut ev = a.successor.to_vec();
+        ev[at] ^= flip;
+        refused(what, e_pay(std::slice::from_ref(&k1), &EconomicPayment { successor: &ev, ..e_payment(&a, d.clone(), &h2) }));
+    }
 
     // ---- the write set ----
     let before = d.witness.before;
@@ -3874,6 +3770,23 @@ fn a_payment_refuses_each_attack() {
     for (k, what) in [(0u128, "the OnlineChecked step told a plain transfer"), (2, "the OnlineChecked step told a burn"), (3, "the OnlineChecked step told no debit's kind")] {
         let (ok, op) = (ok1.clone(), &op);
         e_forged(what, move |h| *h.entry_mut("es_opkind", 0) = vec![F128::from(k)], move || e_pay(std::slice::from_ref(&ok), op));
+    }
+    // The OnlineChecked transfer's evidence changed in its authority tail (after the operation's 50,069 bytes), each
+    // byte alone: a tail Core does not take as a debit's (the mode OfflineBearerRequired, another tag, another policy
+    // id length), another policy id, another anchor set id.
+    let tail_at = 106 + 50_069;
+    assert_eq!(at2.successor.len(), vault_step::econ_final_program::SUCCESSOR_BYTES + 74);
+    for (what, at, to) in [
+        ("an OnlineChecked tail of the mode OfflineBearerRequired", tail_at + 1, Some(1u8)),
+        ("an OnlineChecked tail with another tag", tail_at, Some(2)),
+        ("an OnlineChecked tail with another policy id length", tail_at + 2, Some(31)),
+        ("an OnlineChecked tail naming another policy id", tail_at + 6, None),
+        ("an OnlineChecked tail naming another anchor set id", tail_at + 40 + 3, None),
+    ] {
+        let mut ev = at2.successor.to_vec();
+        ev[at] = to.unwrap_or(ev[at] ^ 1);
+        assert_ne!(ev, at2.successor, "{what}");
+        refused(what, e_pay(std::slice::from_ref(&ok1), &EconomicPayment { successor: &ev, ..e_payment(&at2, oc.clone(), &ohist.siblings(2)) }));
     }
 
     // ---- the authority, inherited ----

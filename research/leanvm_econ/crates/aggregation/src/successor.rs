@@ -12,7 +12,8 @@
 //!
 //! The node refuses a read longer than its proof's budget (`node.rs`), so there is no other way to a successor
 //! fact: the cut is how a long evidence is proven, never a reason one is refused. The facts node's list is the one
-//! fact, the leaf's: the debit's successor, a credit's own (`csucc`), a faucet claim's.
+//! fact, the leaf's: a credit's own (`csucc`), a faucet claim's, or the fact a creation's or a SoFi operation's kind
+//! names. A debit's fact is stated by a payment's one proof alone (`EconomicWork::Payment`), never by a leaf.
 
 use crate::{AggregateError, AggregateProof, EconomicClaims, EconomicFacts, EconomicSuccessorSegment, EconomicWork, SuccessorRun, aggregate_economic_work};
 use isa::{Prover, Stats};
@@ -24,11 +25,11 @@ type D32 = [u8; 32];
 /// A proof of the second program with its claims.
 pub type Proven = (EconomicClaims, AggregateProof);
 
-/// Which fact the evidence's facts node states: of a transfer the register pays, of a credit's own transfer (the
-/// payee's), of a faucet claim.
+/// Which fact the evidence's facts node states: the one its operation's kind names (a creation's, a SoFi
+/// operation's), of a credit's own transfer (the payee's), of a faucet claim.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Of {
-    Debit,
+    Kind,
     Credit,
     Faucet,
 }
@@ -69,7 +70,7 @@ fn facts_of() -> EconomicFacts {
 fn holding(of: Of, evidence: &[u8], key: [u8; PK_BYTES], signed: D32) -> EconomicFacts {
     let here = Some((evidence.to_vec(), key, signed));
     match of {
-        Of::Debit => EconomicFacts { successor: here, ..facts_of() },
+        Of::Kind => EconomicFacts { successor: here, ..facts_of() },
         Of::Credit => EconomicFacts { credit_successor: here, ..facts_of() },
         Of::Faucet => EconomicFacts { faucet_successor: here, ..facts_of() },
     }

@@ -68,8 +68,10 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// 307af8f1... for the step routine with no debit arm (a credit or a faucet
 /// claim); then from 522769... for the merge refusing a debit outside a
 /// payment; then from 09cb6a52... for a payment's carried token policy read
-/// as hashed bytes, not parsed (Core checks whether the token may move).
-pub const ECON_PROGRAM_IV: &str = "9cdc201b5dc674f5df3d4ae05f638c90ec05d71aba47ca803d4294f699195964";
+/// as hashed bytes, not parsed (Core checks whether the token may move);
+/// then from 9cdc201b... for no read but a payment's stating a debit's fact
+/// (no debit or burn successor leaf).
+pub const ECON_PROGRAM_IV: &str = "c7a1fd5a5dd05b55fbdd528977b461119c95f120ee865cb9ce0ef7be69c06606";
 /// Why a payer's carry is refused. Each is a refusal: the step is not
 /// accepted through that carry, and nothing accepts it without one.
 #[derive(Debug, Clone, PartialEq, Eq)]

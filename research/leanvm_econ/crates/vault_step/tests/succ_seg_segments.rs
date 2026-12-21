@@ -5,8 +5,12 @@
 //! - Every evidence the reference (`successor_stream`) reads and states a fact of is run as one segment, in
 //!   segments cut after every step, and with cuts inside each run (around the block and chunk boundaries of every
 //!   stream that takes the run): each segment starts from the digest of the reference's own state at the cut and
-//!   ends at the next one's, and the last states the reference's fact.
-//! - Every evidence Core refused fails, whole and cut.
+//!   ends at the next one's, and the last states the reference's fact. A transfer to another device (a debit's
+//!   evidence) is read so as a credit's own (its fact `credit_successor`): no read but a payment's one proof states a
+//!   debit's fact (`ss_end`, ns 1). The payment's read (`ss_segment_of(1)`, one segment, its carried policy hashed and
+//!   not parsed, the device's signature hinted) states the debit's fact of each that one segment holds.
+//! - Every evidence Core refused fails, whole and cut; in the payment's read, every one but those whose only fault is
+//!   Core's own check there (the carried policy's).
 //! - A state from another evidence, a changed state cell, a changed digest, a segment marked last that does not
 //!   end the evidence and a segment not marked last that reaches the device's signature are refused.
 use std::collections::{BTreeMap, BTreeSet};
@@ -95,6 +99,62 @@ fn program_any_end() -> &'static isa::Program {
     })
 }
 
+/// The payment's read (`guests/succ_seg.py`, `ss_segment_of(1)`, as `ec_payment` calls it): its statement asserted
+/// as the segment program's is.
+fn program_payment() -> &'static isa::Program {
+    static P: OnceLock<isa::Program> = OnceLock::new();
+    P.get_or_init(|| {
+        let main = MAIN.replace("    ss_statement(o)\n", PAYMENT_STATEMENT);
+        assert_ne!(main, MAIN);
+        program_with(&main, SLOTS)
+    })
+}
+
+/// [`program_payment`] asserting everything of its statement but what it ends at, as [`program_any_end`].
+fn program_payment_any_end() -> &'static isa::Program {
+    static P: OnceLock<isa::Program> = OnceLock::new();
+    P.get_or_init(|| {
+        let main = MAIN.replace("    ss_statement(o)\n", PAYMENT_STATEMENT).replace(
+            "    for i in unroll(0, 8):\n        assert o[GEN ** i] == w[GEN ** i]\n",
+            concat!(
+                "    for i in unroll(0, 4):\n        assert o[GEN ** i] == w[GEN ** i]\n",
+                "    assert o[GEN ** 6] == w[GEN ** 6]\n    assert o[GEN ** 7] == w[GEN ** 7]\n",
+            ),
+        );
+        program_with(&main, SLOTS)
+    })
+}
+
+/// `ss_statement`'s cells, of the payment's read.
+const PAYMENT_STATEMENT: &str = "    fi, la, i0, i1, o0, o1 = ss_segment_of(1)\n    o[1] = 7\n    o[GEN] = 0\n    o[GEN ** 2] = i0\n    \
+    o[GEN ** 3] = i1\n    o[GEN ** 4] = o0\n    o[GEN ** 5] = o1\n    o[GEN ** 6] = fi\n    o[GEN ** 7] = la\n";
+
+/// The payment's read of `e` as `aggregation`'s node hints it: the one segment of `Plan::payment`, the signature
+/// check's streams left out, the device's signature hinted as its cells (`ss_sig`). `None` when the node refuses the
+/// evidence before proving: one segment does not hold it (`PAYMENT_PAST_ONE_SEGMENT`), or it is shorter than a
+/// signature.
+fn payment_entries(e: &[u8], signer: &Signer) -> Option<Entries> {
+    let plan = Plan::payment(e);
+    if hashed(e, &plan)[0] > BUDGET.single || e.len() < stream::SIG_BYTES as usize {
+        return None;
+    }
+    let mut w = Streams::default();
+    plan.hints(e, 0, signer, &mut w);
+    let mut entries: Entries = w.into_entries().into_iter().filter(|(name, _)| !name.starts_with("sx_")).collect();
+    let sig = &e[e.len().saturating_sub(stream::SIG_BYTES as usize)..];
+    entries.insert("ss_sig".to_string(), vec![sig.chunks(16).map(vault_step::program::cell).collect()]);
+    Some(entries)
+}
+
+/// The payment's read of a debit's evidence `a`, the debit's fact asserted: its cost, or `None` when one segment
+/// does not hold it.
+fn run_payment(a: &Accepted) -> Option<Result<Cost, String>> {
+    let paid = a.paid.expect("a debit's evidence");
+    let signer = Signer { key: &a.e.key, signed: &a.signed, credit: false };
+    let w = payment_entries(a.e.bytes, &signer)?;
+    Some(run_entries(program_payment(), w, statement(true, true, &start_digest(SLOTS), &paid)))
+}
+
 /// Which of the three facts an evidence's last segment states.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Form {
@@ -113,12 +173,15 @@ struct Evidence {
     key: [u8; PK_BYTES],
 }
 
-/// Evidence the reference reads and states a fact of: the digest its register signed, the fact and its form.
+/// Evidence the reference reads and states a fact of: the digest its register signed, its form, the fact the
+/// segment program states of it (of a debit's evidence, read as a credit's own, `credit_successor`), and of a debit's
+/// evidence the fact the payment's read states (`facts::successor`).
 struct Accepted {
     e: Evidence,
     signed: D32,
     form: Form,
     fact: D32,
+    paid: Option<D32>,
 }
 
 fn d32(fields: &BTreeMap<&str, &[u8]>, name: &str) -> D32 {
@@ -237,11 +300,31 @@ fn accepted(e: &Evidence) -> Option<Accepted> {
     let mut stated = facts.into_iter().filter_map(|(form, fact)| fact.map(|f| (form, f)));
     let (form, fact) = stated.next()?;
     assert!(stated.next().is_none(), "{}: one fact", e.name);
+    let signed = stream::signed(&summary, &e.genesis, &e.device);
+    let (fact, paid) = match (form, &summary.operation) {
+        (Form::Debit, Operation::Transfer { to_device, amount, policy_commit, .. }) => (
+            vault_step::facts::credit_successor(
+                &summary.addr,
+                &summary.c_dsm_plus,
+                &summary.operation_digest,
+                &summary.embedded_parent,
+                &e.key,
+                &signed,
+                to_device,
+                policy_commit,
+                *amount,
+            ),
+            Some(fact),
+        ),
+        (Form::Debit, _) => panic!("{}: a debit's evidence that is not a transfer", e.name),
+        _ => (fact, None),
+    };
     Some(Accepted {
         e: e.clone(),
-        signed: stream::signed(&summary, &e.genesis, &e.device),
+        signed,
         form,
         fact,
+        paid,
     })
 }
 
@@ -347,11 +430,7 @@ fn ran(a: &Accepted, plan: &Plan, what: &str) -> Vec<Cost> {
 /// The whole plan run, each segment from the digest of the reference's state at its cut to the next one's, the last
 /// to the fact: the segments' costs.
 fn run_plan(a: &Accepted, plan: &Plan) -> Result<Vec<Cost>, String> {
-    let signer = Signer {
-        key: &a.e.key,
-        signed: &a.signed,
-        credit: a.form == Form::Credit,
-    };
+    let signer = signer_of(a);
     let n = plan.segments.len();
     let mut costs = Vec::new();
     for k in 0..n {
@@ -389,13 +468,14 @@ fn the_start_digest_is_the_start_states() {
     assert_eq!(Image::start(), Image::of(&State::start()));
 }
 
-/// The ordinary transfer as one segment: no state is hashed, and the fact is the reference's and today's.
+/// The ordinary transfer as one segment, read as a credit's own: no state is hashed, and the fact is the
+/// reference's. In the payment's read it states the debit's fact, the reference's and today's.
 #[test]
 fn the_ordinary_transfer_as_one_segment() {
     let a = plain();
     assert_eq!(a.form, Form::Debit);
     assert_eq!(
-        Some(a.fact),
+        a.paid,
         successor_fact_of(a.e.bytes, &a.e.genesis, &a.e.device, &a.e.key)
     );
     let plan = Plan::new(a.e.bytes, &[]);
@@ -409,13 +489,17 @@ fn the_ordinary_transfer_as_one_segment() {
         costs[0].rows,
         costs[0].memory
     );
+    let paid = run_payment(&a).expect("one segment holds it").expect("the payment's read");
+    println!("ordinary transfer, the payment's read: cycles={} rows={:?} memory={}", paid.cycles, paid.rows, paid.memory);
 }
 
+/// The signer of the segment program's read: a transfer's (a credit's own, or a debit's read as a credit's own)
+/// states the credit's fact.
 fn signer_of(a: &Accepted) -> Signer<'_> {
     Signer {
         key: &a.e.key,
         signed: &a.signed,
-        credit: a.form == Form::Credit,
+        credit: a.form != Form::Faucet,
     }
 }
 
@@ -455,7 +539,7 @@ fn every_accepted_evidence_whole_and_cut_after_every_step() {
         );
     }
     println!(
-        "{} evidences ({} debits, {} credits, {} faucet claims), {segments} segments cut after every step",
+        "{} evidences ({} debits' read as a credit's own, {} credits, {} faucet claims), {segments} segments cut after every step",
         native.len(),
         forms[0],
         forms[1],
@@ -688,10 +772,11 @@ fn outcome(e: &Evidence, plan: &Plan) -> Outcome {
     let n = plan.segments.len();
     let end = &plan.segments[n - 1].to;
     let signed = econ::substrate_sign_digest(&e.genesis, &e.device, &end.c_dsm_plus, &end.operation_digest);
+    // A transfer read as a credit's own: no read but a payment's states a debit's fact.
     let signer = Signer {
         key: &e.key,
         signed: &signed,
-        credit: false,
+        credit: true,
     };
     for k in 0..n {
         let seg = &plan.segments[k];
@@ -1159,7 +1244,7 @@ fn a_key_cut_off_its_chunks_is_refused() {
     let (_, first, end) = reference_cuts(e).runs.into_iter().find(|(k, ..)| *k == Run::Key).expect("a signer key");
     assert!(end - first > 16);
     let key = [0u8; PK_BYTES];
-    let signer = Signer { key: &key, signed: &[0; 32], credit: false };
+    let signer = Signer { key: &key, signed: &[0; 32], credit: true };
     for (c, whole_chunks) in [(first + 8, false), (first + 16, true), (first + 31, false), (first + 32, true)] {
         let mut s = State::start();
         assert_eq!(s.run_to(e, Some(c)).is_ok(), whole_chunks, "the reference cut at key byte {}", c - first);
@@ -1208,7 +1293,9 @@ fn the_signer_is_the_facts() {
 
 /// The form of a transfer's fact is the prover's to name, and the fact says which it is: the ordinary transfer (a
 /// debit, to another device) named a credit states `facts::credit_successor` of the transfer's own recipient, amount
-/// and token, which no register but that recipient's is owed.
+/// and token, which no register but that recipient's is owed. Named a debit, the segment program refuses it,
+/// whatever it states and however it is cut: no read but a payment's one proof states a debit's fact (`ss_end`'s
+/// debit arm, ns 1). The payment's read states the debit's fact.
 #[test]
 fn a_transfers_form_is_named_in_its_fact() {
     let a = plain();
@@ -1235,13 +1322,100 @@ fn a_transfers_form_is_named_in_its_fact() {
         &policy_commit,
         amount,
     );
-    assert_ne!(credit, a.fact);
-    let as_credit = Signer {
-        credit: true,
+    assert_eq!(credit, a.fact);
+    let paid = a.paid.expect("a debit's fact");
+    assert_ne!(credit, paid);
+    run_segment(a.e.bytes, &plan, 0, &signer_of(&a), &start_digest(SLOTS), &credit).expect("the credit's fact");
+    assert!(run_segment(a.e.bytes, &plan, 0, &signer_of(&a), &start_digest(SLOTS), &paid).is_err());
+    let as_debit = Signer {
+        credit: false,
         ..signer_of(&a)
     };
-    run_segment(a.e.bytes, &plan, 0, &as_credit, &start_digest(SLOTS), &credit).expect("the credit's fact");
-    assert!(run_segment(a.e.bytes, &plan, 0, &as_credit, &start_digest(SLOTS), &a.fact).is_err());
+    for fact in [paid, credit] {
+        assert!(run_segment(a.e.bytes, &plan, 0, &as_debit, &start_digest(SLOTS), &fact).is_err(), "named a debit");
+    }
+    let io = statement(true, true, &start_digest(SLOTS), &[0; 32]);
+    assert!(run_entries(program_any_end(), entries(a.e.bytes, &plan, 0, &as_debit), io).is_err(), "named a debit, any fact");
+    let (_, three) = three();
+    let last = three.segments.len() - 1;
+    let from = three.segments[last].from.digest();
+    let io = statement(false, true, &from, &[0; 32]);
+    assert!(
+        run_entries(program_any_end(), entries(a.e.bytes, &three, last, &as_debit), io).is_err(),
+        "named a debit in its last segment of three, any fact"
+    );
+    run_payment(&a).expect("one segment holds it").expect("the payment's read, the debit's fact");
+}
+
+// ── the payment's read ──────────────────────────────────────────────────────────────────────────────────────────
+
+/// Every accepted evidence of a debit that one segment holds, in the payment's read: it states the debit's fact, the
+/// reference's (and today's, where today's functions state one). Evidence one segment does not hold is the
+/// payment's refusal before proving.
+#[test]
+fn every_debits_evidence_in_the_payments_read() {
+    let (native, _) = all_accepted();
+    let (mut read_paid, mut past) = (0usize, Vec::new());
+    for a in native.iter().filter(|a| a.form == Form::Debit) {
+        match run_payment(a) {
+            Some(Ok(cost)) => {
+                read_paid += 1;
+                println!("{:60} {:7} bytes: the payment's read {} cycles", a.e.name, a.e.bytes.len(), cost.cycles);
+            }
+            Some(Err(why)) => panic!("{}: the payment's read: {}", a.e.name, &why[..why.len().min(400)]),
+            None => past.push(a.e.name.clone()),
+        }
+    }
+    println!("{read_paid} debits' evidence in the payment's read; past one segment: {past:?}");
+    assert!(read_paid >= 25, "{read_paid}");
+    assert_eq!(past, ["signature_200000"]);
+}
+
+/// Every evidence Core refused, in the payment's read (whole, one segment), or refused before proving (evidence
+/// shorter than a signature). Each fails but three kinds, each Core's own check in a payment: the carried policy's
+/// faults (`moved_token_policy`: the policy is hashed with the evidence and not parsed, `ss_len` SR_PAID), the device's
+/// signature (hinted, not verified: the receiver verifies it natively in Core), and bytes after the device's signature,
+/// which no read takes (the fact is of the evidence without them, at another address).
+#[test]
+fn every_evidence_core_refuses_fails_in_the_payments_read() {
+    let controls: Vec<(Evidence, String)> = mutations().into_iter().filter(|(_, verdict)| verdict != "accepted").collect();
+    assert_eq!(controls.len(), 31);
+    let (mut stated, mut refused, mut before) = (Vec::new(), 0usize, Vec::new());
+    for (e, verdict) in &controls {
+        let plan = Plan::payment(e.bytes);
+        let end = &plan.segments[0].to;
+        let signed = econ::substrate_sign_digest(&e.genesis, &e.device, &end.c_dsm_plus, &end.operation_digest);
+        let signer = Signer { key: &e.key, signed: &signed, credit: false };
+        let Some(w) = payment_entries(e.bytes, &signer) else {
+            println!("{:34} Core: {verdict}\n{:34} refused before proving", e.name, "");
+            before.push(e.name.clone());
+            continue;
+        };
+        match run_entries(program_payment_any_end(), w, statement(true, true, &start_digest(SLOTS), &[0; 32])) {
+            Ok(_) => {
+                println!("{:34} Core: {verdict}\n{:34} the payment's read states a fact", e.name, "");
+                stated.push(e.name.clone());
+            }
+            Err(why) => {
+                println!("{:34} Core: {verdict}\n{:34} the payment's read refuses: {}", e.name, "", &why[..why.len().min(90)]);
+                refused += 1;
+            }
+        }
+    }
+    println!("refused before proving: {before:?}");
+    assert_eq!(refused + stated.len() + before.len(), 31);
+    stated.sort();
+    assert_eq!(
+        stated,
+        [
+            "device_signature_changed",
+            "policy_does_not_parse",
+            "policy_not_its_commit",
+            "policy_not_transferable",
+            "trailing_byte",
+            "unknown_field_after"
+        ]
+    );
 }
 
 // ── the proof ───────────────────────────────────────────────────────────────────────────────────────────────────

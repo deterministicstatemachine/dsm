@@ -5,8 +5,8 @@
 # file).
 #
 # This file holds a stream's run feed and its digest (ss_run, ss_final), then the decode: one segment of the
-# evidence's read (ss_segment), from the state a digest names to the state another names or, the last, to one of
-# the three facts.
+# evidence's read (ss_segment), from the state a digest names to the state another names or, the last, to its
+# fact (a debit's only in a payment's one proof, ss_segment_of(1)).
 #
 # Coordinates (under 2^21). The evidence's address hashes M = tag || 0 || evidence, a 39-byte prefix and at most
 # 1,048,576 bytes of evidence, so a position is a byte of M under 2^21, carried as g^x, and the cells a stream
@@ -896,9 +896,10 @@ def ss_flags(fl):
 
 def ss_polfin(src, s, pend, found):
     # The carried policy is read to its end: Core's moved_token_policy requires its bytes to hash to the operation's
-    # policy_commit (TokenPolicyNotTheToken); then a transfer's arm requires it transferable (TokenNotTransferable),
-    # a burn's burnable (TokenNotBurnable). The policy's stream takes its bytes up to its end here; its digest is the
-    # policy's. Answers what the next step reads, and the policy's stream.
+    # policy_commit (TokenPolicyNotTheToken); then a transfer's arm requires it transferable (TokenNotTransferable).
+    # The policy's stream takes its bytes up to its end here; its digest is the policy's. Answers what the next step
+    # reads, and the policy's stream. A burn's policy is never parsed: a burn is read in a payment's one proof
+    # alone (ss_len, SR_PAID), and whether its token may burn is Core's own check.
     #
     # Research build: an anchored policy (the policy mode, verify_genesis_release) re-hashes to the commit the same
     # way ("policy bytes do not re-hash"), and admits its creator's device to issuance (admits_issuance_to): no
@@ -923,24 +924,19 @@ def ss_polfin(src, s, pend, found):
     burn, move, allow = ss_flags(s[GEN ** SQ_FLG])
     nx = StackBuf(2)
     kind = s[GEN ** SQ_KIND]
-    if kind == 5:
-        assert burn == GEN
-        nx[0] = GEN ** SA_MSGLEN
+    if kind == SS_KPOLICY:
+        if allow == GEN:
+            assert found == 1
+        nx[0] = GEN ** SA_PDONE
         nx[1] = onl
     else:
-        if kind == SS_KPOLICY:
-            if allow == GEN:
-                assert found == 1
-            nx[0] = GEN ** SA_PDONE
-            nx[1] = onl
+        assert move == GEN
+        if onl == 1:
+            nx[0] = GEN ** SA_POLLEN
+            nx[1] = 2
         else:
-            assert move == GEN
-            if onl == 1:
-                nx[0] = GEN ** SA_POLLEN
-                nx[1] = 2
-            else:
-                nx[0] = GEN ** SA_SIGLEN
-                nx[1] = onl
+            nx[0] = GEN ** SA_SIGLEN
+            nx[1] = onl
     return nx[0], pl, nx[1]
 
 
@@ -2754,8 +2750,8 @@ def ss_end(src, kb, f, ad0, p0, ns):
         sx_verify(sgn[1], sgn[GEN], sgn[GEN ** 2], sgn[GEN ** 3], sgn[GEN ** 4], sgn[GEN ** 5], so / GEN)
     ad2 = ss_run(ad1, so / GEN ** 4, GEN ** 64, GEN ** SS_SIG)
     a = ss_final(ad2)
-    # The fact: one of the three, by the operation's kind and, of a transfer, by the form the prover names (a
-    # debit's or a credit's: the fact's tag says which, and the proof that owes it requires the one it needs).
+    # The fact, by the operation's kind and, of a transfer, by the form the prover names (a credit's, or in a
+    # payment's one proof a debit's: the fact's tag says which, and the proof that owes it requires the one it needs).
     kind = f[GEN ** SQ_KIND]
     cr = hint_witness("ss_credit")
     assert cr * cr == cr
@@ -2832,7 +2828,10 @@ def ss_end(src, kb, f, ad0, p0, ns):
                     q[0] = GEN ** 352
                 else:
                     # facts::successor, of a debit: the recipient device and genesis (a burn's zero), the token, the amount
-                    # and the kind (0 a transfer, 1 one declaring OnlineChecked, 2 a burn).
+                    # and the kind (0 a transfer, 1 one declaring OnlineChecked, 2 a burn). Stated in a payment's one
+                    # proof alone (ns 1, ec_payment), which compares it with the fact its merge owes: no other read
+                    # states a debit's fact.
+                    assert ns == 1
                     kd = StackBuf(1)
                     if kind == 5:
                         kd[0] = 2

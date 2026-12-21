@@ -12,9 +12,10 @@
 //! Part B, the callers themselves (fx_authority, ef_carry, fx_release) on Core's vectors, and the successor leaf the
 //! facts node now calls in place of fx_successor (guests/succ_seg.py, ss_segment as one segment that is the first
 //! and the last) on the same two evidences fx_successor was reviewed on, with no authority policy (t = 0) and with
-//! an OnlineChecked one (t = 74): the honest run, the run on changed evidence, and hints changed one cell or byte
-//! at a time. The successor leaf hints one copy of the evidence's cells, so what was a region byte or a unit there
-//! is a byte or a cell of that copy here.
+//! an OnlineChecked one (t = 74), each read as a credit's own (a debit's fact is stated by a payment's one proof
+//! alone): the honest run, the run on changed evidence, and hints changed one cell or byte at a time. The successor
+//! leaf hints one copy of the evidence's cells, so what was a region byte or a unit there is a byte or a cell of that
+//! copy here.
 mod common;
 
 use lean_vm_core::cpu::execute;
@@ -795,21 +796,22 @@ fn sig_at(t: usize) -> usize {
     39 + efp::SUCCESSOR_SIG_AT + t
 }
 
-/// Core's successor evidence, t = 0 and t = 74, each as a transfer's fact and as a credit's: the leaf states the
-/// reference's fact and reads no unwritten cell.
+/// Core's successor evidence, t = 0 and t = 74, read as a credit's own: the leaf states the reference's fact and
+/// reads no unwritten cell. Read as a debit's it is refused, whatever it states: a debit's fact is stated by a
+/// payment's one proof alone (`ss_end`, ns 1).
 #[test]
 fn zz_successor_states_cores_fact() {
     for t in [0usize, 74] {
         let s = successor(t);
         assert_eq!(s.evidence.len(), efp::SUCCESSOR_BYTES + t);
         assert_eq!(chain_tip(&s.evidence, t), s.evidence[50_211 + t..50_243 + t], "the C the evidence carries");
-        let fact = efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed);
-        assert_eq!(run(successor_program(), &succ_witness(&s, false), cells(&fact)), Ok(0), "t = {t}");
         let credit = efp::credit_successor_fact_unchecked(&s.evidence, &s.key, &s.signed);
-        assert_ne!(credit, fact);
         assert_eq!(run(successor_program(), &succ_witness(&s, true), cells(&credit)), Ok(0), "t = {t}: a credit's");
-        assert!(run(successor_program(), &succ_witness(&s, true), cells(&fact)).is_err(), "t = {t}");
+        let debit = efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed);
+        assert_ne!(credit, debit);
+        assert!(run(successor_program(), &succ_witness(&s, false), cells(&debit)).is_err(), "t = {t}: a debit's");
         assert!(run(successor_program(), &succ_witness(&s, false), cells(&credit)).is_err(), "t = {t}");
+        assert!(run(successor_program(), &succ_witness(&s, true), cells(&debit)).is_err(), "t = {t}");
     }
 }
 
@@ -925,7 +927,7 @@ fn zz_a_credits_fact_names_the_operations_device_asset_and_amount() {
 fn zz_successor_hashes_other_units_as_the_reference_does() {
     for t in [0usize, 74] {
         let s = successor(t);
-        let honest = efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed);
+        let honest = efp::credit_successor_fact_unchecked(&s.evidence, &s.key, &s.signed);
         let op_sig = 106 + 213;
         let retip = |e: &mut Vec<u8>| {
             let tip = chain_tip(e, t);
@@ -933,11 +935,11 @@ fn zz_successor_hashes_other_units_as_the_reference_does() {
         };
         let check = |what: &str, e: Vec<u8>| {
             let other = Succ { evidence: e, key: s.key, signed: s.signed };
-            let fact = efp::successor_fact_unchecked(&other.evidence, &other.key, &other.signed);
+            let fact = efp::credit_successor_fact_unchecked(&other.evidence, &other.key, &other.signed);
             assert_ne!(fact, honest, "{what}");
-            assert_eq!(run(successor_program(), &succ_witness(&other, false), cells(&fact)), Ok(0), "t = {t}: {what}");
+            assert_eq!(run(successor_program(), &succ_witness(&other, true), cells(&fact)), Ok(0), "t = {t}: {what}");
             // The honest fact stated of the changed bytes is refused.
-            assert!(run(successor_program(), &succ_witness(&other, false), cells(&honest)).is_err(), "t = {t}: {what}");
+            assert!(run(successor_program(), &succ_witness(&other, true), cells(&honest)).is_err(), "t = {t}: {what}");
         };
         let mut e = s.evidence.clone();
         let r = Rng(0xfeed_0000 + t as u64).bytes(49_856);
@@ -972,8 +974,8 @@ fn zz_successor_hashes_other_units_as_the_reference_does() {
 fn zz_successor_refuses_a_changed_unit() {
     for t in [0usize, 74] {
         let s = successor(t);
-        let fact = cells(&efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
-        let w = succ_witness(&s, false);
+        let fact = cells(&efp::credit_successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
+        let w = succ_witness(&s, true);
         assert_eq!(run(successor_program(), &w, fact), Ok(0), "t = {t}");
         for u in [0usize, 1, 47, 48, 2000, 3065, 3066, 3067, 3113, 3114] {
             for b in [364 + 16 * u, 364 + 16 * u + 15] {
@@ -1001,8 +1003,8 @@ fn zz_successor_refuses_a_changed_unit() {
 fn zz_successor_region_bytes_under_and_beside_the_sources() {
     for t in [0usize, 74] {
         let s = successor(t);
-        let fact = cells(&efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
-        let w = succ_witness(&s, false);
+        let fact = cells(&efp::credit_successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
+        let w = succ_witness(&s, true);
         let p = successor_program();
         let sig = sig_at(t);
         let end = 16 * SRC_C0 + src_bytes(&w);
@@ -1028,24 +1030,20 @@ fn zz_successor_region_bytes_under_and_beside_the_sources() {
             let addr = h(vault_step::econ::TAG_SUCCESSOR_EVIDENCE, &[&e]);
             let op = &s.evidence[106..106 + 50_069 + t];
             let d32 = |b: &[u8]| -> D32 { b.try_into().expect("32 bytes") };
-            let debit = vault_step::facts::Debit {
-                to_device: d32(&op[5..37]),
-                to_genesis: d32(&op[41..73]),
-                policy_commit: d32(&op[97..129]),
-                amount: u64::from_le_bytes(op[77..85].try_into().expect("8 bytes")),
-                kind: if t == 0 { vault_step::facts::KIND_TRANSFER } else { vault_step::facts::KIND_ONLINE_CHECKED },
-            };
-            let at_addr = vault_step::facts::successor(
+            let at_addr = vault_step::facts::credit_successor(
                 &addr,
                 &chain_tip(&s.evidence, t),
                 &h(vault_step::econ::TAG_OPERATION_DIGEST, &[op]),
+                &d32(&s.evidence[36..68]),
                 &s.key,
                 &s.signed,
-                &debit,
+                &d32(&op[5..37]),
+                &d32(&op[97..129]),
+                u64::from_le_bytes(op[77..85].try_into().expect("8 bytes")),
             );
             assert_ne!(cells(&at_addr), stated);
             let other = Succ { evidence: e, key: s.key, signed: s.signed };
-            assert!(run(p, &succ_witness(&other, false), cells(&at_addr)).is_err(), "t = {t}: longer {longer}, its hints");
+            assert!(run(p, &succ_witness(&other, true), cells(&at_addr)).is_err(), "t = {t}: longer {longer}, its hints");
             assert!(run(p, &w, cells(&at_addr)).is_err(), "t = {t}: longer {longer}, Core's hints");
         }
     }
@@ -1059,7 +1057,7 @@ fn zz_successor_region_bytes_under_and_beside_the_sources() {
 fn zz_successor_address_is_of_the_checked_signature() {
     for t in [0usize, 74] {
         let s = successor(t);
-        let w = succ_witness(&s, false);
+        let w = succ_witness(&s, true);
         let a2 = 39 + efp::SUCCESSOR_SIG_AT + t;
         let mut ats = vec![0usize, 1, 15, 16, 49_855, 49_840, 49_839];
         for c in [50usize, 51, 97] {
@@ -1069,7 +1067,7 @@ fn zz_successor_address_is_of_the_checked_signature() {
         for at in ats {
             let mut e = s.evidence.clone();
             e[efp::SUCCESSOR_SIG_AT + t + at] ^= 1;
-            let stated = efp::successor_fact_unchecked(&e, &s.key, &s.signed);
+            let stated = efp::credit_successor_fact_unchecked(&e, &s.key, &s.signed);
             assert!(run(successor_program(), &w, cells(&stated)).is_err(), "t = {t}: signature byte {at}");
         }
     }
@@ -1150,8 +1148,8 @@ fn zz_every_pushed_entry_is_popped() {
     short(authority_program(), &efp::authority_hints(&e), cells(&efp::authority_fact_unchecked(&e)), "authority");
     for t in [0usize, 74] {
         let s = successor(t);
-        let fact = cells(&efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
-        short(successor_program(), &succ_witness(&s, false), fact, &format!("successor t={t}"));
+        let fact = cells(&efp::credit_successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
+        short(successor_program(), &succ_witness(&s, true), fact, &format!("successor t={t}"));
     }
     let (claim, step, owed, sib, digest) = merged(3);
     let (w, public) = efp::hints(&claim, &step, &digest, &owed, &sib);
@@ -1185,8 +1183,8 @@ fn zz_every_region_byte_is_read_unless_a_source_holds_it() {
     // source holds: the tag's (before byte 39) and the device's signature's (to the copy's end).
     for t in [0usize, 74] {
         let s = successor(t);
-        let fact = cells(&efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
-        let w = succ_witness(&s, false);
+        let fact = cells(&efp::credit_successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
+        let w = succ_witness(&s, true);
         let p = successor_program();
         let end = 16 * SRC_C0 + src_bytes(&w);
         let dead: Vec<usize> = (16 * SRC_C0..368)
@@ -1212,8 +1210,8 @@ fn zz_every_region_byte_is_read_unless_a_source_holds_it() {
 fn zz_every_unit_is_read() {
     for t in [0usize, 74] {
         let s = successor(t);
-        let fact = cells(&efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
-        let w = succ_witness(&s, false);
+        let fact = cells(&efp::credit_successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
+        let w = succ_witness(&s, true);
         let p = successor_program();
         // The field: M's bytes 39 + 106 + 213 = 358 to 358 + 49,856.
         assert_eq!((358 / 16, (358 + 49_856 - 1) / 16), (22, 3138));
@@ -1236,14 +1234,14 @@ fn zz_every_unit_is_read() {
 fn zz_the_verifier_refuses_them_too() {
     for t in [0usize, 74] {
         let s = successor(t);
-        let fact = cells(&efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
-        let w = succ_witness(&s, false);
+        let fact = cells(&efp::credit_successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
+        let w = succ_witness(&s, true);
         assert_eq!(common::run(successor_program(), &w, fact), Ok(()), "t = {t}");
         let x = with_m_byte(&w, 364 + 16 * 3114 + 15, 0x80);
         common::refused(successor_program(), &format!("t = {t}: a changed unit"), &x, fact);
         let mut e = s.evidence.clone();
         e[efp::SUCCESSOR_SIG_AT + t + 49_855] ^= 1;
-        let stated = cells(&efp::successor_fact_unchecked(&e, &s.key, &s.signed));
+        let stated = cells(&efp::credit_successor_fact_unchecked(&e, &s.key, &s.signed));
         common::refused(successor_program(), &format!("t = {t}: the fact of another device signature"), &w, stated);
     }
     let e = authority_evidence();

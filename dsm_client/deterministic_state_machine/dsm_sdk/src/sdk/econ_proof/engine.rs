@@ -47,8 +47,9 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// the step node taking no debit: a debit or a burn is that one proof alone, its evidence read in one segment, its
 /// authority inherited; then from 307af8f1... for the step routine with no debit arm (a credit or a faucet claim);
 /// then from 522769... for the merge refusing a debit outside a payment; then from 09cb6a52... for a payment's carried
-/// token policy read as hashed bytes, not parsed (Core checks whether the token may move).
-pub const ECON_PROGRAM_IV: &str = "9cdc201b5dc674f5df3d4ae05f638c90ec05d71aba47ca803d4294f699195964";
+/// token policy read as hashed bytes, not parsed (Core checks whether the token may move); then from 9cdc201b... for
+/// no read but a payment's stating a debit's fact (no debit or burn successor leaf).
+pub const ECON_PROGRAM_IV: &str = "c7a1fd5a5dd05b55fbdd528977b461119c95f120ee865cb9ce0ef7be69c06606";
 /// Beta's vault engine: the crates Core links (research/leanvm), unchanged.
 pub const VAULT_ENGINE_TAG: &[u8] = b"leanvm-b3";
 /// Beta's vault program (the first program) under the vault engine.
@@ -333,7 +334,7 @@ fn rest_owed(step: &Node, owed: &vs::econ_final_program::Owed, claim: &[u8]) -> 
 
 // ── The facts' leaves ───────────────────────────────────────────────────────
 
-/// Successor evidence's fact (a debit's or a burn's, a creation's, a credit's own, a faucet claim's), proven at any
+/// Successor evidence's fact (a creation's, a SoFi operation's, a credit's own, a faucet claim's), proven at any
 /// length Core stores: the read cut where the planner says, each signature verified in the proof holding its bytes
 /// (`econ_aggregation::successor::prove`). The facts node, whose list is the one fact.
 fn successor_leaf(rec: &mut Recorder, stage: &str, evidence: &[u8], key: [u8; vs::spx::PK_BYTES], signed: D32, of: Of) -> Result<Node, String> {
@@ -467,7 +468,7 @@ pub fn prove_create(raw: &RawStep, policy: &[u8], parent: Option<&Node>, history
     let commit = c.witness.policy_commit;
     let fcs = vs::successor_stream::create_successor_fact(i.successor, &i.genesis, &i.device, &key).ok_or("Core's creation evidence")?;
     let fpol = vs::successor_stream::anchored_policy_fact(policy, &commit).ok_or("the anchored policy")?;
-    let succ = successor_leaf(rec, "creation successor leaf", i.successor, key, signed, Of::Debit)?;
+    let succ = successor_leaf(rec, "creation successor leaf", i.successor, key, signed, Of::Kind)?;
     let pol = rec.stages_of("anchored policy", || {
         let (_, run, stats) = econ_aggregation::successor::prove_policy::<StableProver>(policy, commit).map_err(agg)?;
         let proofs = [&run];
@@ -496,7 +497,7 @@ pub fn prove_sofi(raw: &RawStep, parent: Option<&Node>, history: &[D32], rec: &m
     let carry = rec.stage("sofi merge", || work(std::slice::from_ref(&stepped), EconomicWork::Merge(&merge)))?;
     let (key, signed) = (st.owed[3].key, st.owed[3].message);
     let fact = vs::successor_stream::sofi_successor_fact(i.successor, &i.genesis, &i.device, &key).ok_or("Core's SoFi evidence")?;
-    let succ = successor_leaf(rec, "sofi successor leaf", i.successor, key, signed, Of::Debit)?;
+    let succ = successor_leaf(rec, "sofi successor leaf", i.successor, key, signed, Of::Kind)?;
     let all = owed_proven(rec, &i, &rest, vec![(fact, succ, Part::Proof)])?;
     discharge(rec, carry, all)
 }

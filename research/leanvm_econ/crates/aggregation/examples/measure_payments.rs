@@ -14,7 +14,8 @@
 //!   verifying the carry the credit made, as its receiver does. The narrowed carry checks no acceptance bundle: no
 //!   segment, join or key sync is proven.
 //! - `succ <mutations vector> <variant | synth:<policy|opsig|entropy>:<bytes>> <dir> <stage> [threads]`: successor
-//!   evidence of `shape_successor_mutations.bin` read in segments (`guests/succ_seg.py`), one proof a process.
+//!   evidence of `shape_successor_mutations.bin` read in segments (`guests/succ_seg.py`) as a credit's own (its fact
+//!   `credit_successor`: no read but a payment's one proof states a debit's), one proof a process.
 //!   Stages: `plan` (no proof: the cuts, what each segment hashes, the signature's chain steps and the pad that
 //!   brings them to the bound), `seg<k>` (segment k in a node of its own, extending the run `seg<k-1>` saved in
 //!   `dir`), `facts` (the facts node: the whole evidence when it is one segment; else its last segment with the run
@@ -979,11 +980,9 @@ fn sigs(f: &BTreeMap<&str, &'static [u8]>) {
     }
     let debits: Vec<_> = REPEATED_PAYMENTS.iter().map(|p| vector_debit(f, p.payer, p.debit_at).expect("the debit's inputs")).collect();
     let steps: Vec<_> = debits.iter().map(|i| debit_step(i).expect("Core's debit")).collect();
-    for (k, (pay, i)) in REPEATED_PAYMENTS.iter().zip(&debits).enumerate() {
-        let d = format!("{}{}", name(pay.payer), pay.debit_at);
-        claim(&format!("{d} debit"), i.claim);
-        let s = &steps[k].owed[3];
-        sig_line(&format!("{d} successor leaf"), &s.key, &s.message, last(i.successor));
+    // A debit's proof (its payment's one proof) verifies neither the claim's S1 nor the successor evidence's
+    // signature: the receiver verifies both natively in Core.
+    for (k, pay) in REPEATED_PAYMENTS.iter().enumerate() {
         let cr = credit_inputs(f, pay, &steps[k]);
         let c = format!("p{} {}{}", k + 1, name(pay.payer.other()), pay.credit_at);
         claim(&c, c_claim_bytes(&cr.c));
@@ -1036,7 +1035,7 @@ fn succ(args: &[String]) {
         return;
     }
     threads(args.get(5));
-    let segment = |k: usize, child: Option<usize>| EconomicSuccessorSegment { evidence: &evidence, plan: &plan, index: k, key, signed, credit: false, child };
+    let segment = |k: usize, child: Option<usize>| EconomicSuccessorSegment { evidence: &evidence, plan: &plan, index: k, key, signed, credit: true, child };
     let node = match stage {
         s if s.starts_with("seg") => {
             let k: usize = s[3..].parse().expect("a segment index");
@@ -1057,12 +1056,12 @@ fn succ(args: &[String]) {
                 })
             } else if count == 1 {
                 timed(&format!("succ {which} facts, one segment ({} hashed)", hashed[0]), || {
-                    work(&[], EconomicWork::Facts(&EconomicFacts { successor: here, ..facts(vec![]) }))
+                    work(&[], EconomicWork::Facts(&EconomicFacts { credit_successor: here, ..facts(vec![]) }))
                 })
             } else {
                 let kids = [load_node(&run_file(count - 2))];
                 timed(&format!("succ {which} facts with the last of {count} ({} hashed)", hashed[count - 1]), || {
-                    work(&kids, EconomicWork::Facts(&EconomicFacts { successor: here, successor_run: Some(SuccessorRun { child: 0, cuts: cuts.clone() }), ..facts(vec![]) }))
+                    work(&kids, EconomicWork::Facts(&EconomicFacts { credit_successor: here, successor_run: Some(SuccessorRun { child: 0, cuts: cuts.clone() }), ..facts(vec![]) }))
                 })
             }
         }
@@ -1167,9 +1166,9 @@ fn main() {
             }
         }
         // `leaf <vector> <kind> [threads]`: one childless facts proof opening one kind of Core's evidence, in a
-        // process of its own: `authority`, `faucet` (the faucet claim's successor) and `release` from A's position 1,
-        // `debit` from A's debit at 2 and `first` (all of the repeated-payments vector), and `online`, the successor of a transfer
-        // declaring `OnlineChecked`, from `economic_debit_online_checked.bin`.
+        // process of its own: `authority`, `faucet` (the faucet claim's successor), `release` and `rhead` (the
+        // release's segments) from A's position 1 of the repeated-payments vector. A debit's successor evidence is read
+        // in its payment's one proof alone.
         Some("leaf") => {
             let (vector, kind) = (leak(&args[1]), args[2].as_str());
             threads(args.get(3));
@@ -1200,47 +1199,6 @@ fn main() {
                         ),
                         _ => leaf(kind, vec![release_run("leaf release", release)], EconomicFacts { release_run: Some(0), ..facts(vec![]) }),
                     };
-                }
-                // `first`: the authority and a successor in one proof, three signatures, as a register's first step
-                // owes them (the authority of A's position 1 beside the successor of its debit at 2: the proof's work
-                // is that of a first step's two facts, and its statement lists both).
-                "debit" | "first" => {
-                    let i = vector_debit(&f, Side::A, 2).expect("the debit's inputs");
-                    let d = debit_step(&i).expect("Core's debit");
-                    let successor = Some((i.successor.to_vec(), d.owed[3].key, d.owed[3].message));
-                    if kind == "first" {
-                        // The authority's signatures are verified in its segments; the leaf lists its fact from the run.
-                        let first = vector_faucet(&f, Side::A).expect("the faucet claim").0;
-                        let position = aggregation::authority::position_of(first.manifest).expect("the manifest");
-                        let run = authority_run("leaf first authority", first.authority, &position);
-                        timed("leaf first", || work(&[run], EconomicWork::Facts(&EconomicFacts { authority: Some(0), successor, ..facts(vec![]) })));
-                    } else {
-                        leaf(kind, vec![], EconomicFacts { successor, ..facts(vec![]) });
-                    }
-                }
-                "online" => {
-                    let d32 = |name: &str| -> D32 { f[name].try_into().expect("32 bytes") };
-                    let i = StepInputs {
-                        network: f["network"],
-                        storage_set_id: d32("storage_set_id"),
-                        genesis: d32("genesis"),
-                        device: d32("device"),
-                        position_prev: u64::from_be_bytes(f["position_prev"].try_into().expect("8 bytes")),
-                        root_prev: d32("root_prev"),
-                        claim: f["claim"],
-                        manifest: f["manifest"],
-                        witness: f["witness"],
-                        successor: f["successor"],
-                        authority: f["authority"],
-                    };
-                    let d = debit_step(&i).expect("Core's debit");
-                    assert_eq!(i.successor.len(), vault_step::econ_final_program::SUCCESSOR_BYTES + 74, "the OnlineChecked tail");
-                    if std::env::var("SIGS_ONLY").is_ok() {
-                        let at = i.successor.len() - vault_step::spx::SIG_BYTES;
-                        sig_line("online successor leaf", &d.owed[3].key, &d.owed[3].message, &i.successor[at..]);
-                        return;
-                    }
-                    leaf(kind, vec![], EconomicFacts { successor: Some((i.successor.to_vec(), d.owed[3].key, d.owed[3].message)), ..facts(vec![]) });
                 }
                 other => panic!("leaf {other}"),
             }
