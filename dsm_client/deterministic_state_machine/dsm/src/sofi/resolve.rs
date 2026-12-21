@@ -2315,7 +2315,7 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             first.create_position,
         ) {
             Ok(owner) => owner,
-            Err(PeerLineageFailure::Incomplete(why)) => {
+            Err(PeerLineageFailure::Incomplete(why) | PeerLineageFailure::NotFinal(why)) => {
                 return Err(VerifierFailure::Read(format!("vault owner lineage: {why}")))
             }
             // Not accepted without a binding carry (DSM Amendment A47); one may
@@ -3415,6 +3415,7 @@ fn trader_at_parent(
         }
         Err(
             PeerLineageFailure::Incomplete(..)
+            | PeerLineageFailure::NotFinal(..)
             | PeerLineageFailure::Unresolved(..)
             | PeerLineageFailure::CarryRefused(..),
         ) => None,

@@ -319,12 +319,19 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// policy parse. The facts, discharge, merge, step and segment nodes are gone. 434,747 instructions (compiled for
 /// 2^20). Was
 /// c7a1fd5a5dd05b55fbdd528977b461119c95f120ee865cb9ce0ef7be69c06606.
+///
+/// Re-pinned for a resolved SoFi position's one proof (`ec_resolve`, `rv_resolved`): over its parent carry, `C_q`
+/// hashed to the claim entry the carry states, F naming P at q, P naming the parent's register, position, root and
+/// claim, Void installing the parent's root and Realized P's realize root, the same for a swap of any number of legs,
+/// a close and a release. No settlement (`T°`, `B°`, `E`), no verdict, no F or P signature, no vault side, no setup and
+/// no finality in it: Core's, when the position is current. Was
+/// 0d2d2b70551f138202d442fcb15723270d6e1da19ff5cb69ce77be7567be8292.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "0d2d2b70551f138202d442fcb15723270d6e1da19ff5cb69ce77be7567be8292";
+const SECOND_PROGRAM_IV: &str = "750e7611f9fc10a31569b06c47f759979ddbe8694be95932710834476349589f";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";

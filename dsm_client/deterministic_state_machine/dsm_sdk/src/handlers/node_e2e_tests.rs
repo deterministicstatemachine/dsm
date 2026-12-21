@@ -990,14 +990,16 @@ async fn resolve(p: &Pair) -> (u64, i32) {
 pub(super) async fn realized_through(d: &TestDevice, route: &str, request: Vec<u8>) -> u64 {
     let realized = generated::SofiPositionState::Realized as i32;
     let (position, state) = position_of(&invoke(d, route, request).await, route);
-    if state == realized {
-        return position;
+    if state != realized {
+        let resolved = position_of(
+            &invoke(d, "sofi.resolve", args(&generated::SofiResolveRequest {})).await,
+            "sofi.resolve",
+        );
+        assert_eq!(resolved, (position, realized), "{route} on {}", d.slot);
     }
-    let resolved = position_of(
-        &invoke(d, "sofi.resolve", args(&generated::SofiResolveRequest {})).await,
-        "sofi.resolve",
-    );
-    assert_eq!(resolved, (position, realized), "{route} on {}", d.slot);
+    // The resolved position's carry is proven and published, as a person sees the trade settle on the phone: what
+    // the next step, or a restore, stands on.
+    crate::test_support::two_device::carries_settled().await;
     position
 }
 

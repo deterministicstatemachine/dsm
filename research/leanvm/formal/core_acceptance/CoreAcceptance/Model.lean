@@ -55,6 +55,11 @@ inductive Source where
   | reserveRelease (generation : Nat)
   /-- `OfflineBoundaryDebit` (0x0075): the device's own offline unload. -/
   | offlineBoundary (boundaryId : Nat)
+  /-- A vault's side of a realized trade of device `(G, D)` at `position`: what the vault releases
+  to the trader, which Core establishes when the position is current from the vault's state, the
+  verdicts selecting the outcome, the route and the setup (`sofi/resolve.rs`, `sofi/validation.rs`,
+  `sofi/lineage.rs` `derive_resolved`). -/
+  | vaultTrade (vault : Nat) (traderG : Genesis) (trader : DevId) (position : Nat)
   deriving DecidableEq, Repr
 
 /-- The authenticated economic tree, ideal (`economic/state.rs` leaf classes): balances (an absent
@@ -87,6 +92,20 @@ inductive Op where
   | escrowCreate (vault asset stake : Nat)
   /-- An offline unload: `Credit{OfflineBoundaryDebit}` plus its consumption. -/
   | unload (asset amount : Nat) (src : Source)
+  /-- A resolved SoFi position Core derived `VOID` (`sofi/lineage.rs` `derive_resolved`): the
+  predecessor's root, no mutation installed. -/
+  | sofiVoid
+  /-- A resolved SoFi position Core derived `REALIZED` for a swap through `route` (one leg or more,
+  `trader_movements`, `sofi/validation.rs:1287`): the trader's side `T°` (its debit of `amountIn` of
+  `assetIn`, its credit of `amountOut` of `assetOut`, its relationship with each leg's vault
+  advanced), the route's last vault's side its funding source. -/
+  | sofiSwap (route : List Nat) (assetIn amountIn assetOut amountOut : Nat)
+  /-- `REALIZED` for the owner's close of `vault` (`sofi/validation.rs:1294`): both reserves credited
+  to the owner, the vault's side their source. -/
+  | sofiClose (vault assetA amountA assetB amountB : Nat)
+  /-- `REALIZED` for an escrow vault's release (SoFi Amendment S21, `sofi/validation.rs:1309`): the
+  whole amount of its one token credited to the branch's recipient, the vault's side its source. -/
+  | sofiRelease (vault asset amount : Nat)
 
 def setBal (b : Asset → Nat) (a : Asset) (v : Nat) : Asset → Nat :=
   fun x => if x = a then v else b x
@@ -140,6 +159,18 @@ def CoreStep (env : Env) (G : Genesis) (D : DevId) (position : Nat) :
   | pre, .unload a v s, post =>
       0 < v ∧ env.funds s a v ∧ (∃ b, s = .offlineBoundary b) ∧ pre.consumed s = false ∧
       post = { pre with bal := setBal pre.bal a (pre.bal a + v), consumed := setTrue pre.consumed s }
+  | pre, .sofiVoid, post => post = pre
+  | pre, .sofiSwap route ai vi ao vo, post =>
+      ai ≠ ao ∧ 0 < vi ∧ vi ≤ pre.bal ai ∧ (route ≠ [] ∧ ∀ v ∈ route, pre.rel v = true) ∧
+      env.funds (.vaultTrade (route.getLastD 0) G D position) ao vo ∧
+      post = { pre with bal := setBal (setBal pre.bal ai (pre.bal ai - vi)) ao (pre.bal ao + vo) }
+  | pre, .sofiClose vlt aa va ab vb, post =>
+      aa ≠ ab ∧ pre.rel vlt = true ∧ env.funds (.vaultTrade vlt G D position) aa va ∧
+      env.funds (.vaultTrade vlt G D position) ab vb ∧
+      post = { pre with bal := setBal (setBal pre.bal aa (pre.bal aa + va)) ab (pre.bal ab + vb) }
+  | pre, .sofiRelease vlt a v, post =>
+      pre.rel vlt = true ∧ env.funds (.vaultTrade vlt G D position) a v ∧
+      post = { pre with bal := setBal pre.bal a (pre.bal a + v) }
 
 /-- `ValidatedEconomicRoot` (`lineage.rs:97`): `activate` (`lineage.rs:759`) and `advance_validated`
 from a validated predecessor. The other constructors are a device's own store

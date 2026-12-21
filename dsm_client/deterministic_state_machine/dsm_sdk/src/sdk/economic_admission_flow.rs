@@ -2279,7 +2279,7 @@ fn sender_lineage_refusal(e: dsm::economic::provenance::PeerLineageFailure) -> P
             PrevalidationRefusal::Terminal(format!("sender lineage INVALID: {m}"))
         }
         PeerLineageFailure::Quarantined(m) => PrevalidationRefusal::Quarantined(m),
-        PeerLineageFailure::Incomplete(m) => {
+        PeerLineageFailure::Incomplete(m) | PeerLineageFailure::NotFinal(m) => {
             PrevalidationRefusal::Incomplete(format!("sender lineage: {m}"))
         }
         // The sender's position is conditional and its route has not

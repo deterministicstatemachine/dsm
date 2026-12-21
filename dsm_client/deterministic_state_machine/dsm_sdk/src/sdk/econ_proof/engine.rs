@@ -43,8 +43,9 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// no read but a payment's stating a debit's fact (no debit or burn successor leaf); then from c7a1fd5a... for one
 /// proof per transition: a credit, a faucet claim, a creation and a SoFi step each one proof like a payment (a
 /// credit's payer carry and a faucet claim's RC_n its second child), RC_n one proof, no authority read and no device
-/// signature in any proof.
-pub const ECON_PROGRAM_IV: &str = "0d2d2b70551f138202d442fcb15723270d6e1da19ff5cb69ce77be7567be8292";
+/// signature in any proof; then from 0d2d2b70... for a resolved SoFi position's one proof ([`prove_resolved`]), which
+/// reads no settlement: one proof for a swap of any number of legs, a close and a release.
+pub const ECON_PROGRAM_IV: &str = "750e7611f9fc10a31569b06c47f759979ddbe8694be95932710834476349589f";
 /// Beta's vault engine: the crates Core links (research/leanvm), unchanged.
 pub const VAULT_ENGINE_TAG: &[u8] = b"leanvm-b3";
 /// Beta's vault program (the first program) under the vault engine.
@@ -335,6 +336,33 @@ pub fn prove_sofi(raw: &RawStep, parent: Option<&Node>, history: &[D32], rec: &m
     let t = own_step(&i, EconomicStepKind::Sofi(st, i.witness), owed, history);
     let kids: Vec<Node> = parent.into_iter().cloned().collect();
     transition(rec, "sofi", &kids, &t)
+}
+
+// ── A resolved SoFi position ────────────────────────────────────────────────
+
+/// A resolved SoFi position of this device at q (Core's `derive_resolved`): `C_q` as `K_root(q)` holds it, the
+/// single-root parent's exact claim envelope (none for a conditional parent), and the outcome Core selected.
+#[derive(Clone, Debug)]
+pub struct RawResolved {
+    pub held: Vec<u8>,
+    pub parent_envelope: Option<Vec<u8>>,
+    pub realized: bool,
+}
+
+/// The carry of a resolved SoFi position at q from its parent carry at q - 1 and its history witness, in one proof
+/// (`EconomicWork::Resolved`), for a swap of any number of legs, a close or a release: `C_q` hashed to the claim
+/// entry the carry states, F naming P at q, P naming the parent's register, position, root and claim, and the root
+/// Core installs (Void the parent's, Realized P's realize root). Core establishes the rest when the position is
+/// current: F's signature, the verdicts selecting the outcome, the settlement and its effect, the vault side,
+/// finality.
+pub fn prove_resolved(raw: &RawResolved, parent: &Node, history: &[D32], rec: &mut Recorder) -> Result<Node, String> {
+    let resolved = vs::econ_resolved_program::Resolved {
+        held: &raw.held,
+        parent_envelope: raw.parent_envelope.as_deref(),
+        realized: raw.realized,
+    };
+    let w = econ_aggregation::EconomicResolved { resolved, history: history.to_vec() };
+    rec.stage("resolved", || work(std::slice::from_ref(parent), EconomicWork::Resolved(&w)))
 }
 
 // ── A credit ────────────────────────────────────────────────────────────────

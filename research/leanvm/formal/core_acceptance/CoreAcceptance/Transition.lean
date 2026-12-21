@@ -5,7 +5,7 @@ import CoreAcceptance.Theorems
 # One proof per transition: the economic program's `EconomicTransition`
 
 Pinned: `research/leanvm_econ` at 12e6adb06 (branch `feat/mandatory-proof-acceptance`), the second
-program (`GuestVersion::V2`), program IV `0d2d2b70551f…8292`, pinned in
+program (`GuestVersion::V2`), program IV `750e7611f9fc…589f`, pinned in
 `crates/aggregation/src/tests.rs` (`SECOND_PROGRAM_IV`), the SDK's `econ_proof/engine.rs`
 (`ECON_PROGRAM_IV`) and Core's `economic/payer_carry.rs` (`ECON_PROGRAM_IV`, checked by
 `engine_pinned`). Paths below are under `research/leanvm_econ/` unless they name Core.
@@ -37,11 +37,21 @@ This module models, at the pinned commit:
    (`guests/econ_final.py`, l.276) write and check, and the second fact
    (`fx_source_fact` l.1872, `fx_reserve_fact` l.1891). Results: `second_fact_forced`,
    `parent_pick_passes_guest`.
-4. **What a verified carry gives a receiver** (`proved_carry_chain`, `chain_steps`,
+4. **A resolved SoFi position's node** (`ResolvedNode`; `EconomicWork::Resolved`, node.rs l.855-900;
+   `ec_resolved`, guest.rs l.368; `rv_resolved`, `guests/econ_resolved.py` l.103-257): over its
+   parent carry, `C_q` hashed to the claim the carry states, F naming P at q, P naming the parent's
+   register, position, root (its void root) and claim, the root installed the parent's (Void) or
+   P's realize root (Realized). The same node for a swap of any number of legs, a close and a
+   release: no settlement, `T°`, `B°` or `E`, verdict, F or P signature, vault side, setup or
+   finality is read, all Core's when the position is current (the realize root is Core's
+   `realize_root(T°, E)`). Its refusal before proving is `RESOLVED_REFUSED` (node.rs l.874, 961),
+   or `PARENT_MISSING` when no child is its parent.
+5. **What a verified carry gives a receiver** (`proved_carry_chain`, `chain_steps`,
    `proved_carry_carried`, `receiver_valid`): under the two assumptions named below, a carry
    owing nothing is reached from the activation root by one step program run per position, every
-   step after the first inheriting the first step's authority fact; with each run being Core's
-   step, that is `Carried`, hence `Valid` (CLAUDE.md §2's cumulative result).
+   step after the first inheriting the first step's authority fact, a resolved position's run
+   among them; with each run being Core's step, that is `Carried`, hence `Valid` (CLAUDE.md §2's
+   cumulative result).
 
 ## Assumptions (all explicit; no `axiom`)
 * **Ideal hashes.** A digest is its preimage, as in `Model.lean`: a fact list's digest
@@ -52,9 +62,14 @@ This module models, at the pinned commit:
   recursion levels it is not proved in `formal/` (`formal/README.md`), so it is this hypothesis.
 * **The step programs' statements** (`StepPrograms`): the facts about `es_debit`, `es_credit`,
   `es_faucet`, `es_create`, `es_sofi` that the chain theorems read (the position is the one before
-  plus one; the activation flag means position 0 and the empty root), transcribed from the guest
-  and cited, not proved from the zkDSL here. That each step program is Core's step predicate is
-  the hypothesis `hstep` of `proved_carry_carried`, per step, never cumulative.
+  plus one; the activation flag means position 0 and the empty root), and about `rv_resolved` (its
+  position the parent's plus one), transcribed from the guest and cited, not proved from the zkDSL
+  here. That each step program is Core's step predicate is the hypothesis `hstep` of
+  `proved_carry_carried`, and that each resolved run is the outcome Core derived at its position
+  (`derive_resolved`: the verdicts selecting Void or Realized, the trader's effect of the swap,
+  close or release that gives P's realize root, the vault side funding it) is
+  its hypothesis `hres`; each per step, never cumulative. `void_is_core_step` shows a Void run's
+  root is a Core step.
 -/
 
 namespace CoreAcceptance.Transition
@@ -62,13 +77,9 @@ namespace CoreAcceptance.Transition
 /-! ## Step kinds -/
 
 /-- The kinds of transition (`EconomicStepKind`, node.rs l.75-88): a debit or a burn, a faucet
-claim, a credit of a peer's debit, a token creation, a SoFi setup or vault creation.
-
-**Pending: a resolved SoFi position.** The step kind for a finished trade is being built in the
-aggregation and guest code. It goes here as a sixth constructor, with its flag in `StepKind.flags`,
-its step program in `StepProgram` / `StepKind.program` / `allowed`, its activation flag in
-`StepKind.act`, its second fact in `StepKind.second` and `mergeFacts`; every `cases k` below then
-names it. Nothing about it is modelled until its streams land. -/
+claim, a credit of a peer's debit, a token creation, a SoFi setup or vault creation. A resolved SoFi
+position is not one of them: its node is `ec_resolved`, not `ec_transition` (guest.rs l.214), with
+no step program, no merge and no fact list (`ResolvedNode`). -/
 inductive StepKind where
   | debit
   | faucet
@@ -426,6 +437,14 @@ structure StepPrograms (R : Type) where
   /-- The activation flag means position 0 and the empty root (`econ_step.py` l.372-376 in
   `es_debit`, l.708 in `es_faucet`, l.1275 in `es_credit`; 0 in `es_create`, `es_sofi`). -/
   first : ∀ p o, rel p o → o.act = true → o.positionPrev = 0 ∧ o.rootPrev = emptyRoot
+  /-- `rv_resolved`'s run (`guests/econ_resolved.py`, `rv_resolved`): `resolved o`, a resolved
+  position at `o.position` of `o`'s register, from the root `o.rootPrev` to the root `o.root` (Void:
+  the same root; Realized: P's realize root, Core's `realize_root(T°, E)`, read from P and not
+  recomputed). -/
+  resolved : StepOut R → Prop
+  /-- Its position is the parent's plus one (F's position read as `q`, l.149, against P's parent
+  position `p`, l.116 and l.155). -/
+  resolvedSucc : ∀ o, resolved o → o.position = o.positionPrev + 1
 
 /-- `ec_transition`'s checks on the parent carry it extends (guest.rs l.289-302): mark 3 (a carry),
 at the step's position before, of the step's network, genesis and device, at the step's root
@@ -540,6 +559,23 @@ theorem parent_pick_passes_guest {R : Type} (o : StepOut R) (pv : Stmt R) (hmark
     ParentOk o pv :=
   ⟨hmark, hpos, hnet, hg, hd, hroot, howed⟩
 
+/-- **A resolved SoFi position's node** (`ec_resolved`, guest.rs l.368; `rv_resolved`,
+`guests/econ_resolved.py` l.103-257): a resolved run `S.resolved o` over a child carry passing
+`ParentOk` (mark 3 and owing nothing, l.106-108; at P's parent position, l.116 and l.155; of P's
+genesis and device, l.153-154; at P's void root, l.180; its network the carry's, l.199-200); the
+carry it states: mark 3, owing nothing (l.226, l.241-242), the position, register and roots, the
+parent's claim and proof as its claim and proof before (l.205-208), the parent's rebuilt digest its
+parent (l.235-236, `cpi`), the parent's authority fact its own (l.233-234). Not modelled: `C_q`'s entry
+as the carry's claim and P's parent reference (l.135, l.158-172), the history leaf, which bind the
+carry's `claim` and `history` and are read by no result here. Nothing of the settlement is read
+(no `T°`, `B°` or `E`): the realized root is P's (l.178, l.188-190), Core's when current. -/
+def ResolvedNode {R : Type} (S : StepPrograms R) (kids : List (Kid R)) (out : Stmt R) : Prop :=
+  ∃ o, S.resolved o ∧ ∃ (i : Nat) (kid : Kid R), kids[i]? = some kid ∧ ParentOk o kid.stmt ∧
+    out.mark = 3 ∧ out.owed = 0 ∧ out.position = o.position ∧ out.network = o.network ∧
+    out.genesis = o.genesis ∧ out.device = o.device ∧ out.rootPrev = o.rootPrev ∧ out.root = o.root ∧
+    out.claimPrev = kid.stmt.claim ∧ out.proofPrev = kid.stmt.proof ∧ out.parent = kid.digest ∧
+    out.authority = kid.stmt.authority
+
 /-! ## What a verified carry gives a receiver -/
 
 /-- **Sound recursion** (an assumption; see the module docstring): the statements whose proofs
@@ -552,6 +588,9 @@ inductive Proved {R : Type} (S : StepPrograms R) (actParent : Nat) (ReserveRel :
   | transition {kids : List (Kid R)} {out : Stmt R} :
       (∀ k ∈ kids, Proved S actParent ReserveRel k.stmt) → Transition S actParent kids out →
       Proved S actParent ReserveRel out
+  | resolved {kids : List (Kid R)} {out : Stmt R} :
+      (∀ k ∈ kids, Proved S actParent ReserveRel k.stmt) → ResolvedNode S kids out →
+      Proved S actParent ReserveRel out
 
 /-- A register's carries, by genesis, device, authority fact, position and root: a first step's
 from the activation root, stating its authority fact, or a step after an earlier carry of the same
@@ -561,6 +600,9 @@ inductive Chain {R : Type} (S : StepPrograms R) : Nat → Nat → Nat → Nat �
       S.rel p o → o.act = true → Chain S o.genesis o.device a o.position o.root
   | next {g d a q : Nat} {r : R} {p : StepProgram} {o : StepOut R} :
       Chain S g d a q r → S.rel p o → o.act = false → o.genesis = g → o.device = d →
+      o.positionPrev = q → o.rootPrev = r → Chain S g d a o.position o.root
+  | resolved {g d a q : Nat} {r : R} {o : StepOut R} :
+      Chain S g d a q r → S.resolved o → o.genesis = g → o.device = d →
       o.positionPrev = q → o.rootPrev = r → Chain S g d a o.position o.root
 
 /-- **A verified carry is a chain**: its register's steps from the activation root, one step
@@ -580,12 +622,22 @@ theorem proved_carry_chain {R : Type} {S : StepPrograms R} {actParent : Nat}
       have hc := ih kid (List.mem_of_getElem? hi) hm
       rw [hpg, hpd, hq, hpr, ← hauth] at hc
       exact Chain.next hc hrel hact rfl rfl rfl rfl
+  | @resolved kids out _ hr ih =>
+    obtain ⟨o, hres, i, kid, hi, ⟨hm, hq, _, hpg, hpd, hpr, _⟩, _, _, hpos, _, hg, hd, _, hroot,
+      _, _, _, hauth⟩ := hr
+    rw [hpos, hg, hd, hroot]
+    have hc := ih kid (List.mem_of_getElem? hi) hm
+    rw [hpg, hpd, hq, hpr, ← hauth] at hc
+    exact Chain.resolved hc hres rfl rfl rfl rfl
 
 /-- The steps of a register from the activation root, by genesis, device, position and root. -/
 inductive Steps {R : Type} (S : StepPrograms R) (g d : Nat) : Nat → R → Prop where
   | activate : Steps S g d 0 S.emptyRoot
   | step {q : Nat} {r : R} {p : StepProgram} {o : StepOut R} :
       Steps S g d q r → S.rel p o → o.genesis = g → o.device = d → o.positionPrev = q →
+      o.rootPrev = r → Steps S g d o.position o.root
+  | resolved {q : Nat} {r : R} {o : StepOut R} :
+      Steps S g d q r → S.resolved o → o.genesis = g → o.device = d → o.positionPrev = q →
       o.rootPrev = r → Steps S g d o.position o.root
 
 theorem chain_steps {R : Type} {S : StepPrograms R} {g d a q : Nat} {r : R}
@@ -595,6 +647,7 @@ theorem chain_steps {R : Type} {S : StepPrograms R} {g d a q : Nat} {r : R}
     obtain ⟨hq, hr⟩ := S.first _ _ hrel hact
     exact Steps.step Steps.activate hrel rfl rfl hq hr
   | next _ hrel _ hg hd hq hr ih => exact Steps.step ih hrel hg hd hq hr
+  | resolved _ hres hg hd hq hr ih => exact Steps.resolved ih hres hg hd hq hr
 
 /-- With each step program run being Core's step (`hstep`, per step), the steps are `Carried`
 (`Theorems.lean`). For a debit, `CoreStep`'s `transferable` conjunct is Core's native
@@ -605,6 +658,8 @@ theorem steps_carried {S : StepPrograms State} {env : Env} {G : Genesis} {D : De
     {r : State} (hempty : S.emptyRoot = State.empty)
     (hstep : ∀ p o, S.rel p o → o.genesis = g → o.device = d →
       ∃ op, CoreStep env G D o.position o.rootPrev op o.root)
+    (hres : ∀ o, S.resolved o → o.genesis = g → o.device = d →
+      ∃ op, CoreStep env G D o.position o.rootPrev op o.root)
     (h : Steps S g d q r) : Carried env G D q r := by
   induction h with
   | activate => rw [hempty]; exact Carried.activate
@@ -613,6 +668,17 @@ theorem steps_carried {S : StepPrograms State} {env : Env} {G : Genesis} {D : De
     rw [S.succ p o hrel, hq, hr] at hcore
     rw [S.succ p o hrel, hq]
     exact Carried.step ih hcore
+  | @resolved q r o _ hro hg hd hq hr ih =>
+    obtain ⟨op, hcore⟩ := hres o hro hg hd
+    rw [S.resolvedSucc o hro, hq, hr] at hcore
+    rw [S.resolvedSucc o hro, hq]
+    exact Carried.step ih hcore
+
+/-- A Void run (the root before kept) is Core's step at its position: `VOID` preserves the
+preceding economic root without installing the proposed mutations (CLAUDE.md §1.K). -/
+theorem void_is_core_step (env : Env) (G : Genesis) (D : DevId) (q : Nat) (r : State) :
+    CoreStep env G D q r .sofiVoid r :=
+  rfl
 
 /-- **A verified carry owing nothing is `Carried`**, hence `Valid` (CLAUDE.md §2's cumulative
 result), under sound recursion (`Proved`) and the step programs being Core's step (`hstep`). -/
@@ -621,9 +687,11 @@ theorem proved_carry_carried {S : StepPrograms State} {actParent : Nat}
     (hempty : S.emptyRoot = State.empty)
     (hstep : ∀ p o, S.rel p o → o.genesis = s.genesis → o.device = s.device →
       ∃ op, CoreStep env G D o.position o.rootPrev op o.root)
+    (hres : ∀ o, S.resolved o → o.genesis = s.genesis → o.device = s.device →
+      ∃ op, CoreStep env G D o.position o.rootPrev op o.root)
     (h : Proved S actParent ReserveRel s) (hmark : s.mark = 3) :
     Valid env G D s.position s.root :=
-  carried_gives_valid (steps_carried hempty hstep (chain_steps (proved_carry_chain h hmark)))
+  carried_gives_valid (steps_carried hempty hstep hres (chain_steps (proved_carry_chain h hmark)))
 
 /-- `verified_carry` (`payer_carry.rs` l.317-361): the pinned engine and program, kind `Carry`,
 owing nothing, the payer's genesis, device and position, and `verify_economic`. -/
@@ -639,21 +707,28 @@ theorem receiver_valid {S : StepPrograms State} {actParent : Nat} {ReserveRel : 
     (hempty : S.emptyRoot = State.empty)
     (hstep : ∀ p o, S.rel p o → o.genesis = g → o.device = d →
       ∃ op, CoreStep env G D o.position o.rootPrev op o.root)
+    (hres : ∀ o, S.resolved o → o.genesis = g → o.device = d →
+      ∃ op, CoreStep env G D o.position o.rootPrev op o.root)
     (h : VerifiedCarry S actParent ReserveRel s g d q) : Valid env G D q s.root := by
   obtain ⟨hm, -, hg, hd, hq, hp⟩ := h
   subst hg hd hq
-  exact proved_carry_carried hempty hstep hp hm
+  exact proved_carry_carried hempty hstep hres hp hm
 
 /-! ## Non-vacuity -/
 
 /-- One debit program run at the register's first step, from the activation root. -/
 def firstOut : StepOut Nat := ⟨1, 2, 0, 5, 0, 1, 9, 4, true⟩
 
+/-- A Void run at position 2 over it: the root 5 kept. -/
+def voidOut : StepOut Nat := ⟨1, 2, 5, 5, 1, 2, 9, 0, false⟩
+
 def oneStep : StepPrograms Nat where
   rel := fun p o => p = .esDebit ∧ o = firstOut
   emptyRoot := 0
   succ := by rintro _ _ ⟨-, rfl⟩; rfl
   first := by rintro _ _ ⟨-, rfl⟩ -; exact ⟨rfl, rfl⟩
+  resolved := fun o => o = voidOut
+  resolvedSucc := by rintro _ rfl; rfl
 
 /-- Its carry. -/
 def firstCarry : Stmt Nat := ⟨3, 1, 9, 1, 2, 0, 5, 7, 4, 0, 11, 4, 0, 0, 0, 0⟩
@@ -664,5 +739,15 @@ theorem first_carry_proved : Proved oneStep 7 (fun _ => False) firstCarry :=
     ⟨.esDebit, firstOut, ⟨rfl, rfl⟩, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
       fun _ => ⟨rfl, rfl, rfl⟩, by simp [firstOut],
       0, none, (0, 0, 0, 0, 0), (0, 0), Or.inl rfl, by simp [transitionFacts, mergeFacts]⟩
+
+/-- The void position's carry over the first carry (its rebuilt digest 13). -/
+def voidCarry : Stmt Nat := ⟨3, 2, 9, 1, 2, 5, 5, 0, 0, 0, 11, 13, 0, 0, 0, 0⟩
+
+/-- A resolved node is satisfiable: the void position's carry is `Proved` over the first carry. -/
+theorem void_carry_proved : Proved oneStep 7 (fun _ => False) voidCarry :=
+  Proved.resolved (kids := [⟨firstCarry, 13⟩])
+    (by intro k hk; simp at hk; subst hk; exact first_carry_proved)
+    ⟨voidOut, rfl, 0, ⟨firstCarry, 13⟩, rfl, ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩,
+      rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 end CoreAcceptance.Transition

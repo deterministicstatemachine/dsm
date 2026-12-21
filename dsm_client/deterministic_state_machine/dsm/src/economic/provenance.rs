@@ -389,6 +389,12 @@ pub struct ReserveReleaseWin {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerLineageFailure {
     Incomplete(String),
+    /// The reads in hand establish that no claim is final at the position's root cell: the leader holds no claim
+    /// naming it, or the claim the leader holds has fewer further links than finality needs even counting every
+    /// route seat not read. Finality is decided as always (storage spec §9); this only says the answer "not final"
+    /// is the reads' own and not a read that did not come back, which stays `Incomplete`. Everywhere but a restore
+    /// it is treated as `Incomplete`.
+    NotFinal(String),
     Invalid(String),
     Quarantined(String),
     Unresolved(String),
@@ -404,6 +410,7 @@ impl core::fmt::Display for PeerLineageFailure {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Incomplete(m) => write!(f, "peer lineage incomplete: {m}"),
+            Self::NotFinal(m) => write!(f, "peer lineage not final: {m}"),
             Self::Invalid(m) => write!(f, "peer lineage INVALID: {m}"),
             Self::Quarantined(m) => write!(f, "peer lineage QUARANTINED: {m}"),
             Self::Unresolved(m) => write!(f, "peer lineage UNRESOLVED: {m}"),

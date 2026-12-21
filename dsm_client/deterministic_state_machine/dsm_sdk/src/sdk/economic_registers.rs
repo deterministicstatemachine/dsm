@@ -580,6 +580,38 @@ pub(crate) fn own_root_at(
     )
 }
 
+/// Whether a claim of this device is final at `position`, read at its root cell routed from `previous`, the root
+/// accepted at the position before (`dsm::economic::peer_lineage::peer_cell_after`): `Ok` with the claim when one is,
+/// `NotFinal` when the reads establish none is, `Incomplete` when they do not decide it.
+pub(crate) fn own_cell_after(
+    set: &StorageSet,
+    runtime: &tokio::runtime::Handle,
+    network_id: &[u8],
+    genesis: &[u8; 32],
+    device_id: &[u8; 32],
+    position: u64,
+    previous: &ValidatedEconomicRoot,
+) -> Result<RegisteredEconomicClaim, PeerLineageFailure> {
+    let live = LiveRegisterResolver {
+        set,
+        runtime: runtime.clone(),
+        expected_network_id: network_id.to_vec(),
+        checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
+    };
+    let sofi = crate::sdk::sofi_reads::VerifierContext::new(set, None, None)
+        .map_err(|e| PeerLineageFailure::Incomplete(format!("SoFi reads: {e}")))?;
+    dsm::economic::peer_lineage::peer_cell_after(
+        &live,
+        network_id,
+        genesis,
+        device_id,
+        position,
+        previous,
+        &StoredOfflineRecords,
+        &sofi.peer_position_resolver(),
+    )
+}
+
 /// [`own_root_at`] on the committed network's register set, from async code.
 pub(crate) async fn own_root_one_hop(
     genesis: [u8; 32],

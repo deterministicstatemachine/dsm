@@ -1128,7 +1128,7 @@ fn digest_of(state: &[F128], streams: &[Vec<F128>; 4]) -> D32 {
 }
 
 /// A stream that has completed no chunk, at `slots` slots: its bits and its slots are zero.
-fn short_stream(s: &Hash, slots: usize) -> Vec<F128> {
+pub(crate) fn short_stream(s: &Hash, slots: usize) -> Vec<F128> {
     assert_eq!(s.chunks, 0, "a stream of less than a chunk");
     let mut c = stream_cells(s);
     c.truncate(9);

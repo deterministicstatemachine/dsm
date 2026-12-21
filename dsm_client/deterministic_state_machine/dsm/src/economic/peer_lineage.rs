@@ -492,6 +492,34 @@ pub fn peer_root_at(
     Ok(verifier.checked(answer))
 }
 
+/// The claim final at `position`'s root cell of a peer's register, routed from `previous`, the root accepted at the
+/// position before: the cell read alone, no probe of the register key. `NotFinal` when the reads establish no claim
+/// is final there (the leader holds none, or one short of final that the seats not read could not complete);
+/// `Incomplete` when they do not decide it. What a restore asks of the position past its head (DSM Amendment A50).
+pub fn peer_cell_after(
+    fetcher: &dyn PeerEvidenceFetcher,
+    expected_network_id: &[u8],
+    peer_genesis: &[u8; 32],
+    peer_devid: &[u8; 32],
+    position: u64,
+    previous: &ValidatedEconomicRoot,
+    records: &dyn OfflineRecords,
+    conditional: &dyn ConditionalPositionResolver,
+) -> Result<RegisteredEconomicClaim, PeerLineageFailure> {
+    if position == 0 {
+        return Err(invalid("position 0 is the activation root: no cell holds a claim there"));
+    }
+    if previous.economic_position() + 1 != position {
+        return Err(invalid(format!(
+            "the cell at {position} is routed from the root at {}, not at {}",
+            position - 1,
+            previous.economic_position()
+        )));
+    }
+    let verifier = Verifier::new(fetcher, expected_network_id, records, conditional)?;
+    verifier.final_claim(peer_genesis, peer_devid, position, previous)
+}
+
 /// The claim a peer accepted AT `position` (SoFi Amendment S15,
 /// MR-SOFI-0347): what a setup naming that position is checked against. The
 /// step there is validated from its own parent, or, when its claim is
@@ -606,6 +634,9 @@ fn at_position(position: u64, failure: PeerLineageFailure) -> PeerLineageFailure
         PeerLineageFailure::Incomplete(m) => {
             PeerLineageFailure::Incomplete(format!("at position {position}: {m}"))
         }
+        PeerLineageFailure::NotFinal(m) => {
+            PeerLineageFailure::NotFinal(format!("at position {position}: {m}"))
+        }
         PeerLineageFailure::Invalid(m) => {
             PeerLineageFailure::Invalid(format!("at position {position}: {m}"))
         }
@@ -683,6 +714,29 @@ fn step_failure(position: u64, e: EconomicValidationError) -> PeerLineageFailure
 
 fn incomplete(m: impl Into<String>) -> PeerLineageFailure {
     PeerLineageFailure::Incomplete(m.into())
+}
+
+fn not_final(m: impl Into<String>) -> PeerLineageFailure {
+    PeerLineageFailure::NotFinal(m.into())
+}
+
+/// A root cell whose claim reached `state`, short of final, with `unread` route seats after the leader not read:
+/// `NotFinal` when even those seats could not bring it to finality's two further links (storage spec §9 rule 7),
+/// so the reads establish it is not final; `Incomplete` when they could, so the reads do not decide it.
+fn held_not_final(position: u64, state: ChainState, unread: usize) -> PeerLineageFailure {
+    let shown = match state {
+        ChainState::LeaderHeld => 0,
+        ChainState::Preserved => 1,
+        ChainState::Final => 2,
+    };
+    if shown + unread >= 2 {
+        incomplete(format!(
+            "position {position}: the claim holding the root cell is not final yet over these reads \
+             ({shown} further links shown, {unread} seats not read)"
+        ))
+    } else {
+        not_final(format!("position {position}: the claim holding the root cell is not final yet"))
+    }
 }
 
 fn invalid(m: impl Into<String>) -> PeerLineageFailure {
@@ -938,12 +992,14 @@ impl Verifier<'_> {
                 ..
             }) => Ok((object, value)),
             Ok(CellReading::Held {
-                state: ChainState::LeaderHeld | ChainState::Preserved,
+                state: state @ (ChainState::LeaderHeld | ChainState::Preserved),
                 ..
-            }) => Err(incomplete(format!(
-                "position {position}: the claim holding the root cell is not final yet"
-            ))),
-            Ok(CellReading::Open) => Err(incomplete(format!(
+            }) => Err(held_not_final(
+                position,
+                state,
+                crate::route_chain::unread_after_leader(cell.routed(), &evidence),
+            )),
+            Ok(CellReading::Open) => Err(not_final(format!(
                 "position {position}: no claim holds the root cell"
             ))),
             Err(missing) => Err(incomplete(format!(
@@ -1443,7 +1499,7 @@ impl Verifier<'_> {
             };
             let parents = match parents {
                 Ok(parents) => parents,
-                Err(PeerLineageFailure::Incomplete(m)) => {
+                Err(PeerLineageFailure::Incomplete(m) | PeerLineageFailure::NotFinal(m)) => {
                     waiting.push(m);
                     continue;
                 }
@@ -1470,7 +1526,7 @@ impl Verifier<'_> {
                         "position {position}: a claim found at the register key is not the one \
                          final at the cell routed from its parent"
                     )),
-                    Err(PeerLineageFailure::Incomplete(m)) => waiting.push(m),
+                    Err(PeerLineageFailure::Incomplete(m) | PeerLineageFailure::NotFinal(m)) => waiting.push(m),
                     Err(other) => return Err(other),
                 }
             }
@@ -1969,9 +2025,11 @@ impl Verifier<'_> {
                     continue;
                 }
                 Ok(Some(stop)) => stop,
-                Err(PeerLineageFailure::Incomplete(m) | PeerLineageFailure::Unresolved(m)) => {
-                    ScanStop::Short(m)
-                }
+                Err(
+                    PeerLineageFailure::Incomplete(m)
+                    | PeerLineageFailure::NotFinal(m)
+                    | PeerLineageFailure::Unresolved(m),
+                ) => ScanStop::Short(m),
                 Err(other) => return Err(other),
             };
             return Ok(OfflineScan { reached, stop });
@@ -2842,7 +2900,7 @@ mod tests {
         assert!(
             matches!(
                 check(vec![signed_conditional(foreign, &other).expect("its own C_q")]),
-                Err(PeerLineageFailure::Incomplete(ref m)) if m.contains("no claim holds the root cell")
+                Err(PeerLineageFailure::NotFinal(ref m)) if m.contains("no claim holds the root cell")
             ),
             "a key holding only a foreign claim holds nothing of this peer"
         );
@@ -3374,10 +3432,23 @@ mod tests {
                 &authenticated_root(position - 1, [0x41; 32], [0x42; 32]),
             );
             assert!(
-                matches!(outcome, Err(PeerLineageFailure::Incomplete(ref m)) if m.contains("not final yet")),
-                "through route position {last}: {outcome:?}"
+                matches!(outcome, Err(PeerLineageFailure::NotFinal(ref m)) if m.contains("not final yet")),
+                "through route position {last}, every seat read: {outcome:?}"
             );
         }
+    }
+
+    /// A held claim short of final is established not final only when the route seats not read could not supply
+    /// the further links finality needs; otherwise the reads leave it undecided, `Incomplete`, never `NotFinal`.
+    #[test]
+    fn not_final_only_when_the_unread_seats_could_not_make_it_final() {
+        let not_final = |state, unread| matches!(held_not_final(7, state, unread), PeerLineageFailure::NotFinal(_));
+        let undecided = |state, unread| matches!(held_not_final(7, state, unread), PeerLineageFailure::Incomplete(_));
+        assert!(not_final(ChainState::LeaderHeld, 0), "a leader link alone, every seat read");
+        assert!(not_final(ChainState::LeaderHeld, 1), "one seat unread cannot add two links");
+        assert!(undecided(ChainState::LeaderHeld, 2), "two seats unread could make it final");
+        assert!(not_final(ChainState::Preserved, 0), "one further link, every seat read");
+        assert!(undecided(ChainState::Preserved, 1), "one seat unread could make it final");
     }
 
     /// A resolver whose answer names the coordinates it holds.

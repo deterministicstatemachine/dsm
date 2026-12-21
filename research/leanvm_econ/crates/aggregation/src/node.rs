@@ -1,5 +1,6 @@
-//! The entry point that proves one node of an aggregation tree. The witness streams it pushes, and their order, are
-//! transcribed in Lean as `formal/Statement/LeanVmGuestProver.lean`'s `honestPushes`: a change here lands there too.
+//! The entry point that proves one node of an aggregation tree. The economic transition's witness streams and their
+//! order are transcribed in Lean as `formal/core_acceptance/CoreAcceptance/Transition.lean` (`nodePushes`,
+//! `guestRead`): a change here lands there too.
 
 use super::cells::count;
 use super::child::gen_verify;
@@ -205,6 +206,20 @@ pub struct EconomicTransition<'a> {
     pub source: Option<usize>,
 }
 
+/// Research build: a resolved SoFi position's one proof (`guest.rs`, `ec_resolved`; `guests/econ_resolved.py`): the
+/// trader's register at q = p + 1 after Core's `derive_resolved`, over its parent carry at p among the children (its
+/// register the one P names, at P's position, at P's void root). It states the carry at q owing nothing: C_q's entry
+/// its claim, the root Core installs (Realized: P's realize root; Void: the parent's), its history leaf written; one
+/// proof for a swap of any number of legs, a close and a release. What Core establishes when the position is current
+/// is not read in it: F's signature, the verdicts and route facts selecting the outcome, the settlement and its effect
+/// (`T°`, `B°`, `E`), the vault side, the setups, finality. A position without its
+/// parent carry ([`PARENT_MISSING`]) or one the reference refuses is refused before proving.
+pub struct EconomicResolved<'a> {
+    pub resolved: vault_step::econ_resolved_program::Resolved<'a>,
+    /// The siblings of q in the register's history before (`vault_step::history::Fixed`).
+    pub history: Vec<[u8; 32]>,
+}
+
 /// Research build: the second program's economic work.
 #[derive(Clone, Copy)]
 pub enum EconomicWork<'a> {
@@ -212,6 +227,8 @@ pub enum EconomicWork<'a> {
     Transition(&'a EconomicTransition<'a>),
     /// The faucet reserve's step, in one proof ([`EconomicReserveStep`]).
     ReserveStep(&'a EconomicReserveStep<'a>),
+    /// A resolved SoFi position, in one proof ([`EconomicResolved`]).
+    Resolved(&'a EconomicResolved<'a>),
 }
 
 /// [`aggregate`], and, with `vault`, the vault steps proven in the same node (research build): at most
@@ -646,6 +663,7 @@ fn aggregate_node<P: Prover>(
     if version == GuestVersion::V2 {
         hints.push("ec_rstep", vec![bit(matches!(economic_work, Some(EconomicWork::ReserveStep(_))))]);
         hints.push("ec_pay", vec![bit(matches!(economic_work, Some(EconomicWork::Transition(_))))]);
+        hints.push("ec_resolve", vec![bit(matches!(economic_work, Some(EconomicWork::Resolved(_))))]);
         #[cfg(feature = "bound-pad")]
         {
             let pad = std::env::var("DBG_PAD")
@@ -833,6 +851,54 @@ fn aggregate_node<P: Prover>(
             ..stated
         });
     }
+    // Research build: a resolved SoFi position's one proof. The parent carry among the children (P's register, at P's
+    // position and void root, owing nothing), the position's streams over it, and the carry it states.
+    if let Some(EconomicWork::Resolved(rp)) = economic_work {
+        use vault_step::econ_final_program as ef;
+        use vault_step::econ_resolved_program as rv;
+        let (_, p_bytes) = rv::parts_of(rp.resolved.held).map_err(|_| AggregateError::InvalidInput("C_q does not decode"))?;
+        let pc = rv::precommit(p_bytes).map_err(|_| AggregateError::InvalidInput("P does not decode"))?;
+        let parent = children.iter().enumerate().find_map(|(child, (claims, proof))| {
+            let carry = child_economic[child].as_ref()?;
+            let extends = carry.kind == EconomicKind::Carry
+                && carry.genesis == pc.genesis
+                && carry.device == pc.device
+                && carry.position == pc.position
+                && carry.root == pc.void_root
+                && carry.owed == [0; 32];
+            extends.then(|| (child, *carry, proof.commitment_of(version, claims, Some(carry))))
+        });
+        let (child, carry, commitment) = parent.ok_or(AggregateError::InvalidInput(PARENT_MISSING))?;
+        hints.push("ec_extends", vec![count(child)]);
+        let slot = ef::slot_of(carry.kind.mark(), carry.position, carry.digests());
+        let (streams, stated) = rv::hints(&rp.resolved, &slot, &commitment, carry.position, &rp.history)
+            .map_err(|_| AggregateError::InvalidInput(RESOLVED_REFUSED))?;
+        push_all(&mut hints, streams.into_iter().map(|(n, e)| (n.to_string(), e)).collect(), &|_| false);
+        let o = stated.outcome;
+        economic = Some(EconomicStatement {
+            kind: EconomicKind::Carry,
+            network: carry.network,
+            genesis: carry.genesis,
+            device: carry.device,
+            position: carry.position + 1,
+            root_prev: carry.root,
+            root: o.root,
+            claim_prev: carry.claim,
+            proof_prev: carry.proof,
+            operation: o.external_commitment,
+            witness: [0; 32],
+            anchors: [0; 32],
+            manifest: [0; 32],
+            authority: carry.authority,
+            parent: commitment,
+            proof: ef::slot_digest(&stated.step),
+            claim: o.claim,
+            owed: [0; 32],
+            history: ef::digest_at(&stated.carry, 34),
+            keys: [0; 32],
+        });
+        debug_assert!(economic.is_some_and(|e| ef::slot_of(e.kind.mark(), e.position, e.digests()) == stated.carry));
+    }
 
     let claims = AggregateClaims {
         lean_xmss: cover.lean_xmss.signers,
@@ -892,6 +958,8 @@ pub const AUTHORITY_NOT_INHERITED: &str =
 /// (`successor_seg_program::BUDGET.single`, weighed by `successor_seg_program::Plan::transition`): its bytes as the
 /// digests hash them, any token policy among them (hashed, not parsed). The proof reads one segment.
 pub const PAST_ONE_SEGMENT: &str = "successor evidence hashing more than the transition's one segment holds";
+/// A resolved position's refusal, before proving, of one the reference refuses (`econ_resolved_program::resolved`).
+pub const RESOLVED_REFUSED: &str = "a resolved SoFi position the reference refuses";
 /// A transition's refusal, before proving, of a step after the first with no parent carry among the children.
 pub const PARENT_MISSING: &str = "a step after the register's first with no parent carry among the children";
 /// A transition's refusal, before proving, of a credit or a faucet claim with no source child (the payer's carry, or

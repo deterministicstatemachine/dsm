@@ -464,6 +464,34 @@ pub fn record_admitted_with_conn(
 /// caller's transaction: what [`get_admitted_at`] reads. A restored wallet's
 /// history starts at its head (DSM Amendment A49): a position before it is read
 /// one hop when it is asked for, never written at restore.
+/// A resolved SoFi position's claim `C_q` (`held`, the exact bytes `K_root(q)` holds), recorded in the transaction
+/// that admits the position at `economic_position`.
+pub fn record_resolved_claim_with_conn(tx: &Transaction<'_>, economic_position: u64, held: &[u8]) -> Result<()> {
+    let position =
+        i64::try_from(economic_position).map_err(|e| anyhow!("position overflow: {e}"))?;
+    tx.execute(
+        "INSERT INTO economic_resolved_claim (economic_position, held) VALUES (?1, ?2)
+         ON CONFLICT(economic_position) DO UPDATE SET held = excluded.held",
+        params![position, held],
+    )?;
+    Ok(())
+}
+
+/// The claim `C_q` recorded when the resolved SoFi position at `economic_position` was admitted, if one was.
+pub fn get_resolved_claim(economic_position: u64) -> Result<Option<Vec<u8>>> {
+    let position =
+        i64::try_from(economic_position).map_err(|e| anyhow!("position overflow: {e}"))?;
+    let binding = get_connection()?;
+    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
+    Ok(conn
+        .query_row(
+            "SELECT held FROM economic_resolved_claim WHERE economic_position = ?1",
+            params![position],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
 fn record_admitted_history_with_conn(
     tx: &Transaction<'_>,
     admitted: &AdmittedEconomicPosition,

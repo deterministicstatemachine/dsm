@@ -1185,13 +1185,30 @@ pub async fn resolve_pending_position(
     // Each vault generation this position makes is this device's trade, and
     // its proof went out inside the exercise (SoFi Amendment S36): the admit
     // commits inside the turn of the operation that answers for it.
+    // C_q, the claim K_root(q) holds (SoFi Amendment S40): F in its signed
+    // envelope and the P it names, admitted with the position.
+    let held = dsm::sofi::wire::AuthorizedSofiResolutionClaim::new(
+        Publication::Fulfillment {
+            body: &fulfillment.body,
+            signature: &fulfillment.signature,
+        }
+        .object_bytes()
+        .map_err(|e| refuse(format!("F's envelope: {e:?}")))?,
+        precommit.encode(),
+    )
+    .map_err(|e| refuse(format!("C_q: {e:?}")))?
+    .encode();
     core.admit_resolved_sofi_position(
         &advanced,
         fulfillment_id,
         &pending.operation_digest,
         &leaves,
         &set.id(),
+        &held,
     )?;
+    // The position is admitted: its carry is proven in one proof over the parent's, from what the admission recorded.
+    #[cfg(feature = "econ-proof")]
+    crate::sdk::econ_proof::resolved(core, q);
     // The position is admitted: the pointers are published now. A leader
     // that does not answer leaves its pointer owed, which is no error; an
     // error here is this device's own store or set, after the admit.

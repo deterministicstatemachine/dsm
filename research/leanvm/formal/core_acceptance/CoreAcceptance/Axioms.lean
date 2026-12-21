@@ -22,3 +22,5 @@ axiom appears; anything beyond Lean's own `propext`, `Quot.sound`, `Classical.ch
 #print axioms CoreAcceptance.Transition.proved_carry_carried
 #print axioms CoreAcceptance.Transition.receiver_valid
 #print axioms CoreAcceptance.Transition.first_carry_proved
+#print axioms CoreAcceptance.Transition.void_is_core_step
+#print axioms CoreAcceptance.Transition.void_carry_proved

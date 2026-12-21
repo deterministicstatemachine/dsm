@@ -75,14 +75,18 @@ Rust: `with_nothing_kept_the_predecessor_root_is_the_carrys` (the last three row
 
 ## The proof: one per transition (`Transition.lean`)
 
-Pinned separately: `research/leanvm_econ` and Core's `payer_carry.rs` at 12e6adb06 (the receiver-path
-rows above stay pinned at 6d3f76175). Program IV `0d2d2b70…8292`, the same in
-`crates/aggregation/src/tests.rs:327`, `dsm_sdk/src/sdk/econ_proof/engine.rs:47` and
-`dsm/src/economic/payer_carry.rs:78`.
+Pinned separately: `research/leanvm_econ` and Core's `payer_carry.rs` at 23d7c8136 with the resolved
+SoFi position's node (`EconomicWork::Resolved`, `guests/econ_resolved.py`; the receiver-path rows
+above stay pinned at 6d3f76175). Program IV `750e7611…589f`, the same in
+`crates/aggregation/src/tests.rs:334`, `dsm_sdk/src/sdk/econ_proof/engine.rs:48` and
+`dsm/src/economic/payer_carry.rs:82`.
 
 | What | Source | Model |
 |---|---|---|
-| Kinds: debit/burn, faucet, credit, create, SoFi | `node.rs:75-88` (`EconomicStepKind`) | `StepKind` (resolved SoFi position: pending, named place in its docstring) |
+| Kinds: debit/burn, faucet, credit, create, SoFi | `node.rs:75-88` (`EconomicStepKind`) | `StepKind` (a resolved SoFi position is its own node: next rows) |
+| A resolved SoFi position's node: parent carry, register, position, void root, claim and proof before, parent digest, authority | `node.rs:855-900` (refusals `874`, `RESOLVED_REFUSED` `961`); `guest.rs:214`, `368` (`ec_resolved`); `econ_resolved.py:103-257` (`rv_resolved`: `106-108`, `116`, `149`, `153-155`, `180`, `199-208`, `226-242`) | `ResolvedNode`, `Proved.resolved`, `Chain.resolved`, `Steps.resolved`; `void_carry_proved` |
+| Its root: Void the parent's, Realized P's realize root (read from P, Core's `realize_root(T°, E)`; no settlement read, the same node for a swap of any legs, a close, a release) | `econ_resolved.py:178`, `186-193` | `StepPrograms.resolved`, `.resolvedSucc` (transcribed) |
+| Core's outcomes: `VOID`; `REALIZED` swap of one leg or more, owner's close, escrow release, the vault side their source | `sofi/lineage.rs` (`derive_resolved`), `sofi/validation.rs:1282-1317` (`trader_movements`), `trader_balance_changes` | `Op.sofiVoid`, `Op.sofiSwap`, `Op.sofiClose`, `Op.sofiRelease`, `Source.vaultTrade` (`Model.lean`); `void_is_core_step` |
 | The node's pushes | `node.rs:647-648`, `725-835` | `nodePushes` |
 | The guest's pops | `guest.rs:189-210` (`ECON_SLOT`), `234-351` (`ec_transition`); `econ_final.py:361`, `succ_seg.py:2769` (`ss_sig`) | `guestRead`; `guest_reads_node_pushes` |
 | Step flag 24 (`act`) | `econ_program.rs:238,294,423`; `econ_create.py:394`; `econ_sofi.py:572` | `StepKind.act`; `creation_or_sofi_needs_a_parent` |
@@ -100,8 +104,11 @@ natively on the current claim (`NativeChecks`).
 
 Assumptions of `Transition.lean`: ideal hashes (as above); sound recursion (`Proved`: what
 `verify_economic` accepting gives; one node's soundness is `formal/Statement`'s, across levels it is
-this hypothesis); `StepPrograms`' two transcribed facts; and, for `proved_carry_carried` and
-`receiver_valid`, `hstep`: each step program run is a Core step (per step, not cumulative).
+this hypothesis); `StepPrograms`' transcribed facts; and, for `proved_carry_carried` and
+`receiver_valid`, `hstep`: each step program run is a Core step, and `hres`: each resolved run is
+the outcome Core derived at its position (the verdicts selecting Void or Realized and the vault side
+funding the trade, Core's when the position is current; no proof reads them). Each per step, not
+cumulative.
 
 ## Results
 See `Theorems.lean` and `Transition.lean`. Axioms: Lean's own `propext`, `Quot.sound`,

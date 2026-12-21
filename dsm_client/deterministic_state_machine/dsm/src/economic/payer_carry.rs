@@ -74,8 +74,12 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// per transition: a credit, a faucet claim, a creation and a SoFi step
 /// each one proof like a payment (a credit's payer carry and a faucet
 /// claim's RC_n its second child), RC_n one proof, no authority read and no
-/// device signature in any proof.
-pub const ECON_PROGRAM_IV: &str = "0d2d2b70551f138202d442fcb15723270d6e1da19ff5cb69ce77be7567be8292";
+/// device signature in any proof; then from 0d2d2b70... for a resolved SoFi
+/// position's one proof over its parent carry (`C_q` hashed to the claim
+/// entry, P naming the parent, Void the parent's root, Realized P's realize
+/// root, for a swap of any number of legs, a close and a release); its
+/// settlement, verdicts, F's signature and the vault side are Core's.
+pub const ECON_PROGRAM_IV: &str = "750e7611f9fc10a31569b06c47f759979ddbe8694be95932710834476349589f";
 /// Why a payer's carry is refused. Each is a refusal: the step is not
 /// accepted through that carry, and nothing accepts it without one.
 #[derive(Debug, Clone, PartialEq, Eq)]

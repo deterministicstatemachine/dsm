@@ -129,12 +129,12 @@ use dsm::sofi::derive;
 use dsm::sofi::escrow::terms_address_of;
 use dsm::sofi::wire::{
     EscrowBranch, EscrowOutcome, EscrowSigner, EscrowTerms, ParentClaimRef, SofiResolutionClaim, SofiSetupBody,
-    TraderRelationshipLeaf, VaultCreation, VaultGenesisPreimage, VaultStateLeaf, VAULT_STATUS_ACTIVE,
+    TraderPrecommitBody, TraderRelationshipLeaf, VaultCreation, VaultGenesisPreimage, VaultStateLeaf, VAULT_STATUS_ACTIVE,
 };
 use dsm::storage_cell::{cell_tree, replay, ByteCommit, CellCommitProof};
 use dsm::storage_object::immutable_inner;
 use dsm::types::device_state::relationship_chain_tip_v2;
-use dsm::types::operations::Operation;
+use dsm::types::operations::{Operation, TransactionMode, TransferTerms};
 use dsm::types::proto;
 use dsm::types::token_types::Balance;
 
@@ -524,15 +524,6 @@ impl ConditionalPositionResolver for NoConditional {
         _parent: &ParentClaimRef,
         _held: &SofiResolutionClaim,
     ) -> Result<(ValidatedEconomicRoot, AcceptedClaim), PeerLineageFailure> {
-        Err(incomplete("no conditional position in this store"))
-    }
-
-    fn replay(
-        &self,
-        _previous: &ValidatedEconomicRoot,
-        _parent: &ParentClaimRef,
-        _held: &SofiResolutionClaim,
-    ) -> Result<dsm::sofi::lineage::ResolvedAdvance, PeerLineageFailure> {
         Err(incomplete("no conditional position in this store"))
     }
 }
@@ -1178,15 +1169,18 @@ fn escrow_create(
 
 /// Signed escrow terms holding `token`, one outcome `yes` signed by `signer`, paid to `recipient`.
 fn escrow_terms(token: [u8; 32], signer: &Ident, recipient: &Ident) -> Result<Vec<u8>, String> {
+    Ok(escrow_terms_of(token, signer, recipient)?.encode())
+}
+
+/// The terms [`escrow_terms`] encodes.
+fn escrow_terms_of(token: [u8; 32], signer: &Ident, recipient: &Ident) -> Result<EscrowTerms, String> {
     let outcome = EscrowOutcome::new(
         b"yes",
         vec![EscrowSigner::new(sigalg::SPHINCS_PLUS_SPX256F, &signer.pk).map_err(why("the outcome's signer"))?],
     )
     .map_err(why("the outcome"))?;
     let branch = EscrowBranch::new(outcome, recipient.genesis, recipient.devid);
-    Ok(EscrowTerms::new(token, ESCROW_EXTERNAL_COMMITMENT, vec![branch])
-        .map_err(why("the terms"))?
-        .encode())
+    EscrowTerms::new(token, ESCROW_EXTERNAL_COMMITMENT, vec![branch]).map_err(why("the terms"))
 }
 
 /// The external commitment the escrow rows' terms name: the event they settle on.
@@ -1490,6 +1484,12 @@ fn core_gives_its_verdicts_on_sofi_steps() -> Result<(), String> {
     let op = a.setup_op(&setup.body, &setup.body)?;
     let a6 = a.admit_op(&mut book.world, &op, CreditSourceFacts::None, &Substrate::plain())?;
     book.accepted("a6", "setup", &a.id, &a6, &[("vault_id", &mv.vault_id)])?;
+    let a_market = Leg {
+        vault: mv.vault_id,
+        vault_root: mv.root,
+        setup_ref: derive::setup_ref(&setup.body),
+        base: derive::relationship_leaf_genesis(&derive::setup_id(&a.id.genesis, &a.id.devid, a6.position - 1, &mv.vault_id)),
+    };
 
     // a7: token NT, burnable and not transferable, for the refused creation below.
     let nt_policy = Spec::plain(&a.id, POLICY_FLAG_BURN, "NTR", 1_000).policy()?;
@@ -1501,10 +1501,40 @@ fn core_gives_its_verdicts_on_sofi_steps() -> Result<(), String> {
     let op = b.setup_op(&setup.body, &setup.body)?;
     let b2 = b.admit_op(&mut book.world, &op, CreditSourceFacts::None, &Substrate::plain())?;
     book.accepted("b2", "setup", &b.id, &b2, &[("vault_id", &mv.vault_id)])?;
+    let b_market = Leg {
+        vault: mv.vault_id,
+        vault_root: mv.root,
+        setup_ref: derive::setup_ref(&setup.body),
+        base: derive::relationship_leaf_genesis(&derive::setup_id(&b.id.genesis, &b.id.devid, b2.position - 1, &mv.vault_id)),
+    };
     let setup = b.setup(&ev.vault_id, &b2.claim)?;
     let op = b.setup_op(&setup.body, &setup.body)?;
     let b3 = b.admit_op(&mut book.world, &op, CreditSourceFacts::None, &Substrate::plain())?;
     book.accepted("b3", "setup", &b.id, &b3, &[("vault_id", &ev.vault_id)])?;
+    let b_escrow = Escrow {
+        leg: Leg {
+            vault: ev.vault_id,
+            vault_root: ev.root,
+            setup_ref: derive::setup_ref(&setup.body),
+            base: derive::relationship_leaf_genesis(&derive::setup_id(&b.id.genesis, &b.id.devid, b3.position - 1, &ev.vault_id)),
+        },
+        token: era(),
+        amount: 1_000,
+        terms: escrow_terms_of(era(), &b.id, &b.id)?,
+    };
+    // B's resolved positions after b3 and A's close (`sofi_resolved.bin`), on a copy of B: the rows below do not see
+    // them. A's close reads A as it stands at 7 and changes nothing of it.
+    let saved = b.save();
+    let close = OwnerClose {
+        owner: &a,
+        claim: &a7.claim,
+        leg: a_market,
+        reserve_a: (ta, amount_a),
+        reserve_b: (tb, amount_b),
+    };
+    let resolved = resolved_book(&mut b, &mut book.world, &b3.claim, b_market, b_escrow, &t, &nt.commit, &a.id, close)?;
+    b.restore(saved);
+    kept_vector("sofi_resolved.bin", &resolved)?;
 
     // ── Refused setups, each on A's state at 7 ──
     let substrate = Substrate::plain();
@@ -1964,4 +1994,488 @@ fn sofi_shared_signer_with_cores_verdicts() -> Result<(), String> {
     out.extend(book.out);
     println!("sofi_shared_signer.bin: {} bytes, {} rows", out.len(), book.names.len());
     kept_vector("sofi_shared_signer.bin", &out)
+}
+
+// ── Resolved SoFi positions (`vectors/sofi_resolved.bin`) ───────────────────
+
+/// One resolved operation of a trader at its next position, built with Core's public API: `T°` over the trader's
+/// tree, `B°`, the `V°` of each leg, `E` by `recompute_e`, `R_realize` by `realize_root`, `P`, `F` signed by the
+/// trader's AK, and `C_q`'s cell value `(F, P)`.
+struct Trade {
+    precommit: TraderPrecommitBody,
+    held: Vec<u8>,
+    /// The tree after a realized operation, and its balances.
+    realized: (EconomicSmt, BTreeMap<[u8; 32], u64>),
+    /// Core's `realize_root(T°, E)`.
+    core_realize: [u8; 32],
+}
+
+/// The relationship leaf base the trader holds for `vault`, and the vault's root the operation names.
+#[derive(Clone)]
+struct Leg {
+    vault: [u8; 32],
+    vault_root: [u8; 32],
+    setup_ref: [u8; 32],
+    base: [u8; 32],
+}
+
+/// The settlement of a resolved operation (`B°`'s branch), over the legs it names in order.
+enum Settle {
+    /// A route: each hop's `(token_in, amount_in, token_out, amount_out)` through the leg at its place.
+    Swap(Vec<([u8; 32], u64, [u8; 32], u64)>),
+    /// The owner's close of the one leg's vault, its two reserves paid to the owner.
+    Close { reserve_a: ([u8; 32], u64), reserve_b: ([u8; 32], u64) },
+    /// An escrow vault's whole amount to its branch's recipient (SoFi Amendment S21).
+    Release { token: [u8; 32], amount: u64, verdict_cell: [u8; 32], outcome: Vec<u8> },
+}
+
+fn absent_or(state: Option<EconomicLeafState>) -> Result<[u8; 32], String> {
+    match state {
+        Some(s) => s.leaf_value().map_err(why("a leaf value")),
+        None => Ok(dsm::economic::tree::ABSENT_LEAF),
+    }
+}
+
+fn held_balance(b: &Trader, commit: &[u8; 32]) -> u64 {
+    match b.balances.get(commit) {
+        Some(amount) => *amount,
+        None => 0,
+    }
+}
+
+/// `b`'s operation `settle` through `legs` from its current position, naming `parent`.
+fn trade(b: &Trader, parent: ParentClaimRef, legs: &[&Leg], settle: Settle) -> Result<Trade, String> {
+    use dsm::sofi::wire::{
+        AttemptEntry, CoreEntry, DlvCore, OwnerAuthority, PrecommitLeg, PreEClosureIndex, SettlementBody,
+        SettlementPreimage, SwapHop, TraderCore, TraderFulfillmentBody, TraderPrecommitBody,
+    };
+    let (g, d) = (b.id.genesis, b.id.devid);
+    let (p, q) = (b.position, b.position + 1);
+    // Core's `trader_movements`: (token, credit, debit).
+    let movements: Vec<([u8; 32], u64, u64)> = match &settle {
+        Settle::Swap(hops) => {
+            let (first, last) = (hops.first().ok_or("a route of no hop")?, hops.last().ok_or("a route of no hop")?);
+            vec![(last.2, last.3, 0), (first.0, 0, first.1)]
+        }
+        Settle::Close { reserve_a, reserve_b } => vec![(reserve_a.0, reserve_a.1, 0), (reserve_b.0, reserve_b.1, 0)],
+        Settle::Release { token, amount, .. } => vec![(*token, *amount, 0)],
+    };
+    let mut entries = Vec::new();
+    let mut posts = Vec::new();
+    for (token, credit, debit) in &movements {
+        let before = held_balance(b, token);
+        let after = before.checked_add(*credit).and_then(|v| v.checked_sub(*debit)).ok_or("a balance out of range")?;
+        let key = dsm::economic::keys::balance_key(&g, &d, token);
+        entries.push(CoreEntry::Mutation {
+            key,
+            pre: absent_or(balance(*token, before)?)?,
+            post: absent_or(balance(*token, after)?)?,
+            path: b.tree.siblings(&key).to_vec(),
+        });
+        posts.push((*token, key, after));
+    }
+    let mut rel_keys = Vec::new();
+    for leg in legs {
+        let rel = TraderRelationshipLeaf { vault_id: leg.vault, leaf: leg.base };
+        let rel_key = EconomicLeafState::Relationship(rel.clone()).leaf_key(&g, &d);
+        if b.tree.get(&rel_key) != Some(&derive::trader_relationship_leaf_value(&rel)) {
+            return Err("the trader holds no relationship leaf at the base the operation names".into());
+        }
+        entries.push(CoreEntry::Relationship {
+            genesis: g,
+            device_id: d,
+            vault_id: leg.vault,
+            base: leg.base,
+            path: b.tree.siblings(&rel_key).to_vec(),
+        });
+        rel_keys.push(rel_key);
+    }
+    entries.sort_by_key(CoreEntry::key);
+    let core = TraderCore::new(g, d, q, b.root, entries).map_err(why("T°"))?;
+    let c_t = derive::trader_core_digest(&core.encode().map_err(why("T°"))?);
+    let mut dlvs = legs
+        .iter()
+        .map(|leg| {
+            DlvCore::new(
+                leg.vault,
+                leg.vault_root,
+                g,
+                d,
+                leg.base,
+                vec![CoreEntry::Read {
+                    key: derive::vault_state_key(&leg.vault),
+                    value: derive::vault_genesis_locator(&leg.vault),
+                    path: vec![leg.vault_root; dsm::economic::tree::ECONOMIC_SMT_HEIGHT],
+                }],
+            )
+            .map_err(why("V°"))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    dlvs.sort_by_key(|c| *c.vault_id());
+    let c_vs = dlvs
+        .iter()
+        .map(|c| Ok(derive::dlv_core_digest(&c.encode().map_err(why("V°"))?)))
+        .collect::<Result<Vec<_>, String>>()?;
+    let closure = PreEClosureIndex::new(vec![parent.validation_ref(&g, &d, p)]).map_err(why("the closure"))?;
+    let one = legs.first().ok_or("an operation of no leg")?;
+    let settlement = match settle {
+        Settle::Swap(hops) => SettlementBody::Swap {
+            token_in: hops[0].0,
+            amount_in: hops[0].1,
+            token_out: hops[hops.len() - 1].2,
+            exact_out: hops[hops.len() - 1].3,
+            hops: hops
+                .iter()
+                .zip(legs)
+                .map(|(&(token_in, amount_in, token_out, amount_out), leg)| SwapHop {
+                    vault_id: leg.vault,
+                    parent_root: leg.vault_root,
+                    setup_ref: leg.setup_ref,
+                    token_in,
+                    amount_in,
+                    token_out,
+                    amount_out,
+                })
+                .collect(),
+            trader_core: c_t,
+            dlv_cores: c_vs,
+            closure,
+        },
+        Settle::Close { reserve_a, reserve_b } => SettlementBody::Close {
+            vault_id: one.vault,
+            parent_root: one.vault_root,
+            setup_ref: one.setup_ref,
+            owner_authority: OwnerAuthority::Origin,
+            reserve_a: reserve_a.1,
+            reserve_b: reserve_b.1,
+            trader_core: c_t,
+            dlv_core: c_vs[0],
+            closure,
+        },
+        Settle::Release { amount, verdict_cell, outcome, .. } => SettlementBody::Release {
+            vault_id: one.vault,
+            parent_root: one.vault_root,
+            setup_ref: one.setup_ref,
+            verdict_cell,
+            outcome,
+            amount,
+            trader_core: c_t,
+            dlv_core: c_vs[0],
+            closure,
+        },
+    };
+    let preimage = SettlementPreimage::new(settlement, core.clone(), dlvs).map_err(why("P(E)"))?;
+    let e = derive::recompute_e(&preimage).map_err(why("E"))?;
+    let core_realize = dsm::sofi::validation::realize_root(&core, &e).map_err(|r| format!("realize_root: {r:?}"))?;
+    // The tree a realized operation leaves.
+    let mut tree = b.tree.clone();
+    let mut balances = b.balances.clone();
+    for (commit, key, amount) in posts {
+        match balance(commit, amount)? {
+            Some(state) => {
+                tree.insert(key, state.leaf_value().map_err(why("a leaf value"))?);
+                balances.insert(commit, amount);
+            }
+            None => {
+                tree.remove(&key);
+                balances.remove(&commit);
+            }
+        }
+    }
+    for (leg, rel_key) in legs.iter().zip(rel_keys) {
+        let next = TraderRelationshipLeaf { vault_id: leg.vault, leaf: derive::relationship_leaf_next(&leg.base, &e) };
+        tree.insert(rel_key, derive::trader_relationship_leaf_value(&next));
+    }
+    if tree.root() != core_realize {
+        return Err("Core's realize root is not the tree the operation leaves".into());
+    }
+    let mut precommit_legs: Vec<PrecommitLeg> = legs
+        .iter()
+        .map(|leg| PrecommitLeg { vault_id: leg.vault, parent_root: leg.vault_root, setup_ref: leg.setup_ref })
+        .collect();
+    precommit_legs.sort_by_key(|l| l.vault_id);
+    let precommit = TraderPrecommitBody::new(
+        g,
+        d,
+        p,
+        parent,
+        e,
+        precommit_legs,
+        core_realize,
+        b.root,
+        canonical_set_id()?,
+        sigalg::SPHINCS_PLUS_SPX256F,
+        &b.id.pk,
+    )
+    .map_err(why("P"))?;
+    let mut policy_fulfillment: Vec<[u8; 32]> =
+        legs.iter().map(|leg| domain_hash_bytes(TAG_DSM_POLICY, &[&e[..], &leg.vault[..]].concat())).collect();
+    policy_fulfillment.sort();
+    let mut attempts: Vec<AttemptEntry> = legs.iter().map(|leg| AttemptEntry { vault_id: leg.vault, attempt: 0 }).collect();
+    attempts.sort_by_key(|a| a.vault_id);
+    let fulfillment = TraderFulfillmentBody::new(
+        derive::precommit_id(&precommit),
+        policy_fulfillment,
+        attempts,
+        q,
+        sigalg::SPHINCS_PLUS_SPX256F,
+        &b.id.pk,
+        b.id.att_a,
+    )
+    .map_err(why("F"))?;
+    let signature = sphincs_sign(&b.id.sk, &derive::fulfillment_signing_digest(&fulfillment))
+        .map_err(why("the AK signs m_F"))?;
+    let f_bytes = dsm::sofi::publication::Publication::Fulfillment { body: &fulfillment, signature: &signature }
+        .object_bytes()
+        .map_err(why("F's envelope"))?;
+    let held = dsm::sofi::wire::AuthorizedSofiResolutionClaim::new(f_bytes, precommit.encode())
+        .map_err(why("C_q"))?
+        .encode();
+    Ok(Trade { precommit, held, realized: (tree, balances), core_realize })
+}
+
+/// Core's words on a resolved position: `F` and `P` recognized as one trade's authorization
+/// (`signature::authorized_resolution_claim`), and, for a realized one, the root its precommit names Core's
+/// `realize_root(T°, E)` (`validation::realize_root`).
+fn resolved_verdict(t: &Trade, realized: bool) -> String {
+    if let Err(refusal) = dsm::sofi::signature::authorized_resolution_claim(&t.held) {
+        return format!("refused: {refusal:?}");
+    }
+    if realized && *t.precommit.realize_root() != t.core_realize {
+        return "refused: the precommit's realize root is not Fold(T°, E)".to_string();
+    }
+    "accepted".to_string()
+}
+
+/// Row `row`: a resolved position of a trader at its next position, its outcome, its settlement's kind and Core's
+/// words.
+#[allow(clippy::too_many_arguments)]
+fn resolved_row(
+    out: &mut Vec<u8>,
+    row: &str,
+    b: &Trader,
+    t: &Trade,
+    realized: bool,
+    parent_envelope: Option<&[u8]>,
+    verdict: &str,
+    settlement_kind: &str,
+) -> Result<(), String> {
+    let mut put = |name: &str, bytes: &[u8]| put(out, &format!("{row}_{name}"), bytes);
+    put("kind", b"resolved")?;
+    put("verdict", verdict.as_bytes())?;
+    put("outcome", if realized { b"realized" } else { b"void" })?;
+    put("genesis", &b.id.genesis)?;
+    put("device", &b.id.devid)?;
+    put("position_prev", &b.position.to_be_bytes())?;
+    put("root_prev", &b.root)?;
+    put("root", if realized { t.precommit.realize_root() } else { &b.root })?;
+    put("held", &t.held)?;
+    put("claim_entry", &dsm::storage_cell::entry_digest(&t.held))?;
+    if let Some(envelope) = parent_envelope {
+        put("parent", envelope)?;
+    }
+    put("settlement_kind", settlement_kind.as_bytes())?;
+    Ok(())
+}
+
+/// B's payment of `amount` T to `to` at its next position, admitted by Core's producer (`build_write_set`) and signed:
+/// the root claim after a resolved position names C_q's entry as its parent claim (A48). Row `row` holds what a debit
+/// row holds; its verdict is the producer's admission (this vector's store resolves no conditional position, so no
+/// receiver-side peer check runs over it here).
+fn payment_after(
+    world: &mut World,
+    b: &mut Trader,
+    row: &str,
+    to: &Ident,
+    t: &Token,
+    amount: u64,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let op = b.id.signs(&Operation::Transfer {
+        to_device_id: to.devid.to_vec(),
+        to_genesis: to.genesis,
+        amount: Balance::amount(amount),
+        policy_commit: t.commit,
+        token_policy: t.policy.clone(),
+        terms_commitment: TransferTerms {
+            token_id: b"TKN".to_vec(),
+            nonce: vec![0x77; 32],
+            mode: TransactionMode::Unilateral,
+            memo: String::new(),
+            salt: vec![0x5A; 32],
+        }
+        .commitment(),
+        signature: Vec::new(),
+        authority_policy: None,
+    })?;
+    let step = b.admit_op(world, &op, CreditSourceFacts::None, &Substrate::plain())?;
+    world.cells.pop();
+    let mut out = Vec::new();
+    let mut put = |name: &str, bytes: &[u8]| put(&mut out, &format!("{row}_{name}"), bytes);
+    put("kind", b"debit")?;
+    put("verdict", b"admitted")?;
+    put("genesis", &b.id.genesis)?;
+    put("device", &b.id.devid)?;
+    put("position_prev", &(step.position - 1).to_be_bytes())?;
+    put("root_prev", &step.root_prev)?;
+    put("authority", &b.id.authority)?;
+    put("authority_position", &b.id.authority_position)?;
+    put("ak", &b.id.pk)?;
+    put("claim", &step.claim)?;
+    put("manifest", &step.manifest)?;
+    put("witness", &step.witness)?;
+    put("successor", &step.successor)?;
+    put("root", &step.root)?;
+    put("policy", &t.policy)?;
+    put("policy_commit", &t.commit)?;
+    Ok((out, step.claim))
+}
+
+/// A's close of its market vault, for [`resolved_book`]: A at its position, the claim there, A's relationship with
+/// the vault, and the vault's two reserves.
+struct OwnerClose<'a> {
+    owner: &'a Trader,
+    claim: &'a [u8],
+    leg: Leg,
+    reserve_a: ([u8; 32], u64),
+    reserve_b: ([u8; 32], u64),
+}
+
+/// B's escrow vault for [`resolved_book`]: B's relationship with it, its token, amount and terms.
+struct Escrow {
+    leg: Leg,
+    token: [u8; 32],
+    amount: u64,
+    terms: EscrowTerms,
+}
+
+/// B after b3: resolved positions of each settlement kind on its lineage, and A's close of its market vault.
+///
+/// - `r1`: a realized swap of 10 ERA for 247 T in A's market vault at 4, its parent b3's single-root claim.
+/// - `r2`: a realized swap of 10 ERA for 240 T at 5, its parent r1's conditional claim, the relationship advanced by
+///   r1's E.
+/// - `r3`: a void position at 6, its parent r2's conditional claim: the lineage stays at r2's root.
+/// - `d7`: a payment of 100 T to A at 7, after the void position.
+/// - `r4`: a realized release of A's ERA escrow vault (1,000 ERA, outcome "yes", B the recipient) at 8, its parent
+///   d7's single-root claim.
+/// - `m1`: a realized route of two legs at 9 (10 ERA for 5 NT in the market vault, 5 NT for 200 T in the escrow
+///   vault), its parent r4's conditional claim. Its C_q is Core's two-leg form (P's two legs, F's two policy
+///   fulfillments and two attempts) and its realize root Core's fold; its vault side is not Core-valid (an escrow vault
+///   is no swap hop, and B holds no NT): `vault_side` says so.
+/// - `c1`: A's realized close of its market vault at 8 (its reserves, 2,000 ERA and 50,000 T, to A), its parent a7's
+///   single-root claim.
+///
+/// The vault side of every row (V°'s reads, the vault's terms and reserves, the verdicts) is Core's when the position
+/// is current and is not judged here; the words are `authorized_resolution_claim`'s on (F, P) and, for a realized
+/// row, `realize_root(T°, E)` against P's realize root.
+#[allow(clippy::too_many_arguments)]
+fn resolved_book(
+    b: &mut Trader,
+    world: &mut World,
+    b3_claim: &[u8],
+    leg: Leg,
+    escrow: Escrow,
+    token: &Token,
+    nt: &[u8; 32],
+    a: &Ident,
+    close: OwnerClose<'_>,
+) -> Result<Vec<u8>, String> {
+    let t = &token.commit;
+    let era = era();
+    let mut out = Vec::new();
+    let mut names = Vec::new();
+    let mut leg = leg;
+    let mut escrow_leg = escrow.leg.clone();
+    let single = ParentClaimRef::SingleRoot { claim_ref: derive::claim_ref(b3_claim) };
+
+    // Each row's operation, from B's position as it stands, and whether it realizes.
+    fn next_parent(fulfillment_id: Option<[u8; 32]>, b: &Trader) -> Option<ParentClaimRef> {
+        fulfillment_id.map(|fulfillment_id| ParentClaimRef::Conditional { fulfillment_id, claim_entry: b.claim_entry })
+    }
+    fn fulfillment_of(held: &[u8]) -> Result<[u8; 32], String> {
+        let decoded = dsm::sofi::wire::AuthorizedSofiResolutionClaim::decode(held).map_err(why("C_q"))?;
+        let signed = dsm::sofi::wire::SignedSofiObject::decode(decoded.fulfillment()).map_err(why("F's envelope"))?;
+        let body = dsm::sofi::wire::TraderFulfillmentBody::decode(signed.body_ccb()).map_err(why("F"))?;
+        Ok(derive::fulfillment_id(&body))
+    }
+    // B takes the position: its claim C_q, and for a realized one the root and tree, each leg advanced by E.
+    fn take(b: &mut Trader, made: Trade, realized: bool, legs: &mut [&mut Leg]) {
+        b.position += 1;
+        b.claim_entry = dsm::storage_cell::entry_digest(&made.held);
+        if realized {
+            b.root = *made.precommit.realize_root();
+            for leg in legs.iter_mut() {
+                leg.base = derive::relationship_leaf_next(&leg.base, made.precommit.external_commitment());
+            }
+            (b.tree, b.balances) = made.realized;
+        }
+    }
+    fn accepted(row: &str, made: &Trade, realized: bool) -> Result<String, String> {
+        let verdict = resolved_verdict(made, realized);
+        if verdict != "accepted" {
+            return Err(format!("{row}: Core gives {verdict}"));
+        }
+        Ok(verdict)
+    }
+
+    let mut fulfillment_id = None;
+    for (row, amounts, realized) in [("r1", (10, 247), true), ("r2", (10, 240), true), ("r3", (10, 230), false)] {
+        let (parent, envelope) = match next_parent(fulfillment_id, b) {
+            None => (single, Some(b3_claim)),
+            Some(parent) => (parent, None),
+        };
+        let made = trade(b, parent, &[&leg], Settle::Swap(vec![(era, amounts.0, *t, amounts.1)]))?;
+        let verdict = accepted(row, &made, realized)?;
+        resolved_row(&mut out, row, b, &made, realized, envelope, &verdict, "swap")?;
+        names.push(row);
+        fulfillment_id = Some(fulfillment_of(&made.held)?);
+        take(b, made, realized, &mut [&mut leg]);
+    }
+    // d7: a payment of 100 T to A after the void position, its claim naming r3's C_q.
+    let (d7, d7_claim) = payment_after(world, b, "d7", a, token, 100)?;
+    out.extend(d7);
+    names.push("d7");
+
+    // r4: the escrow's release to B, over d7's single-root claim.
+    let parent = ParentClaimRef::SingleRoot { claim_ref: derive::claim_ref(&d7_claim) };
+    let release = Settle::Release {
+        token: escrow.token,
+        amount: escrow.amount,
+        verdict_cell: dsm::sofi::escrow::verdict_cell_of(&escrow.terms),
+        outcome: b"yes".to_vec(),
+    };
+    let made = trade(b, parent, &[&escrow_leg], release)?;
+    let verdict = accepted("r4", &made, true)?;
+    resolved_row(&mut out, "r4", b, &made, true, Some(&d7_claim), &verdict, "release")?;
+    names.push("r4");
+    let r4_fulfillment = fulfillment_of(&made.held)?;
+    take(b, made, true, &mut [&mut escrow_leg]);
+
+    // m1: a route of two legs, over r4's conditional claim.
+    let parent = ParentClaimRef::Conditional { fulfillment_id: r4_fulfillment, claim_entry: b.claim_entry };
+    let made = trade(b, parent, &[&leg, &escrow_leg], Settle::Swap(vec![(era, 10, *nt, 5), (*nt, 5, *t, 200)]))?;
+    let verdict = accepted("m1", &made, true)?;
+    resolved_row(&mut out, "m1", b, &made, true, None, &verdict, "swap of two legs")?;
+    put(&mut out, "m1_vault_side", b"not Core-valid: an escrow vault is no swap hop, and B holds no NT")?;
+    names.push("m1");
+    take(b, made, true, &mut [&mut leg, &mut escrow_leg]);
+
+    // c1: A's close of its market vault, over a7's single-root claim.
+    let parent = ParentClaimRef::SingleRoot { claim_ref: derive::claim_ref(close.claim) };
+    let made = trade(
+        close.owner,
+        parent,
+        &[&close.leg],
+        Settle::Close { reserve_a: close.reserve_a, reserve_b: close.reserve_b },
+    )?;
+    let verdict = accepted("c1", &made, true)?;
+    resolved_row(&mut out, "c1", close.owner, &made, true, Some(close.claim), &verdict, "close")?;
+    names.push("c1");
+
+    let mut file = Vec::new();
+    put(&mut file, "network", NETWORK)?;
+    put(&mut file, "storage_set_id", &canonical_set_id()?)?;
+    put(&mut file, "rows", names.join(",").as_bytes())?;
+    file.extend(out);
+    println!("sofi_resolved.bin: {} bytes, {} rows", file.len(), names.len());
+    Ok(file)
 }
