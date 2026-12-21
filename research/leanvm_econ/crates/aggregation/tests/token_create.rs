@@ -14,12 +14,12 @@
 //!
 //! - `register_a_…`: a1 faucet, a2 creation (Core's SHAPE 9 policy shape), a3 transfer, a4 burn of the token, a5 a6
 //!   transfer and burn of the native token.
-//! - `register_g_…`: g carried from its faucet claim (generation 7, over F's generation 6) through g2, its send at
-//!   the store's cap (g3) refused before proving.
+//! - `register_g_…`: g carried from its faucet claim (generation 7, over F's generation 6) through g2 and its send
+//!   at the store's cap (g3).
 //! - `register_b_…`: b carried through its credits of a's debits (b2 of the created token, b3 of the native one),
 //!   a's carry at each debit the source child.
-//! - `registers_c_d_and_e_…`: c (197,923-byte policy, created; its send refused), d (policies at the cap and 998,369
-//!   bytes, created; the send of the second at the cap refused), e (two small creations in a row).
+//! - `registers_c_d_and_e_…`: c (197,923-byte policy, created and sent), d (policies at the cap and 998,369 bytes,
+//!   created; the second sent at the cap), e (two small creations in a row).
 //! - Refused creations: which predicate refuses each (`no_refused_creation_has_a_proof`).
 
 use aggregation::{
@@ -193,6 +193,13 @@ fn debit(worst: &mut Worst, f: &Fields, row: &str, parent: &Proven, mut history:
         EconomicStepKind::Debit(d) => d.witness.root,
         _ => unreachable!("a debit"),
     };
+    let plan = vault_step::successor_seg_program::Plan::transition(p.successor);
+    eprintln!(
+        "TOKEN {row}: {} bytes of successor evidence, {} hashed, {} compressed",
+        p.successor.len(),
+        vault_step::successor_seg_program::hashed(p.successor, &plan)[0],
+        vault_step::successor_seg_program::compressed(p.successor, &plan)[0]
+    );
     let k = work(worst, &format!("{row}: the payment"), std::slice::from_ref(parent), EconomicWork::Transition(&p));
     let sk = k.0.economic.expect("the carry");
     assert_eq!((sk.kind, sk.position, sk.root, sk.owed), (EconomicKind::Carry, at, root, [0; 32]), "{row}: the carry");
@@ -215,12 +222,6 @@ fn summary(worst: &Worst, what: &str, t: std::time::Instant) {
 /// proof over the carry before it, each step's root before the last carry's. A credit's source is its payer's carry
 /// at the debit, looked up in `payers` (the carries of registers carried before). Answers every row's carry.
 fn carried(rows: &[&str], payers: &[(String, Proven)]) -> Vec<(String, Proven)> {
-    carried_then(rows, payers, None)
-}
-
-/// [`carried`], then the debit `refused` over the last carry: refused before proving, its evidence hashing more than
-/// one segment holds.
-fn carried_then(rows: &[&str], payers: &[(String, Proven)], refused: Option<&str>) -> Vec<(String, Proven)> {
     StableProver::init();
     let f = fields();
     let t = std::time::Instant::now();
@@ -255,23 +256,6 @@ fn carried_then(rows: &[&str], payers: &[(String, Proven)], refused: Option<&str
         out.push((row.to_string(), carry.clone()));
     }
     summary(&all, &format!("register {}", &rows[0][..rows[0].len() - 1]), t);
-    if let Some(row) = refused {
-        let i = inputs(&f, row);
-        assert_eq!(i.root_prev, root, "{row} extends the carry before it");
-        let (p, _) = payment(&f, row, &history);
-        assert_eq!(
-            aggregate_economic_work::<StableProver>(std::slice::from_ref(&carry), 1, EconomicWork::Transition(&p)).err(),
-            Some(aggregation::AggregateError::InvalidInput(aggregation::PAST_ONE_SEGMENT)),
-            "{row}: {} bytes of successor evidence",
-            i.successor.len()
-        );
-        let sp = vault_step::successor_seg_program::hashed(i.successor, &vault_step::successor_seg_program::Plan::transition(i.successor))[0];
-        eprintln!(
-            "TOKEN {row}: refused, its {} bytes of successor evidence, {sp} bytes hashed (one segment holds {})",
-            i.successor.len(),
-            vault_step::successor_seg_program::BUDGET.single
-        );
-    }
     out
 }
 
@@ -362,23 +346,23 @@ fn register_b_credits_the_created_token_with_as_carry_as_the_source() {
 
 /// Register `g`, carried from its faucet claim (the reserve's generation 7, extending F's generation 6): g2 creates a
 /// key-heavy token (998,369 policy bytes, sixteen signer keys). g3 sends 10 of it at the store's cap (successor
-/// evidence of exactly 1,048,576 bytes carrying that policy): one segment does not hold it, and it is refused before
-/// proving. g4 (a creation over g3) is not carried.
+/// evidence of exactly 1,048,576 bytes carrying that policy) in its one proof: the policy is a run no step reads, its
+/// whole chunks entering the digests as their chaining values. g4 (a creation over g3) is not carried.
 #[test]
-fn register_g_is_carried_through_its_key_heavy_creation_and_the_payment_refuses_its_send_at_the_cap() {
-    carried_then(&["g1", "g2"], &[], Some("g3"));
+fn register_g_is_carried_through_its_key_heavy_creation_and_its_send_at_the_cap() {
+    carried(&["g1", "g2", "g3"], &[]);
 }
 
-/// Registers `c`, `d` and `e` (`TOKEN_REGISTERS`, default all three): a 197,923-byte policy created, its send (c3,
-/// carrying the policy) refused; a policy at the cap created, a second token of 998,369 bytes created, its send at
-/// the cap (d4) refused (d); two small creations in a row (e).
+/// Registers `c`, `d` and `e` (`TOKEN_REGISTERS`, default all three): a 197,923-byte policy created and sent (c3,
+/// carrying the policy); a policy at the cap created, a second token of 998,369 bytes created and sent at the cap
+/// (d4) (d); two small creations in a row (e). Every one in its one proof.
 #[test]
 fn registers_c_d_and_e_are_carried_through_their_creations() {
     let which = std::env::var("TOKEN_REGISTERS").unwrap_or_else(|_| "c,d,e".to_string());
     for r in which.split(',') {
         match r {
-            "c" => drop(carried_then(&["c1", "c2"], &[], Some("c3"))),
-            "d" => drop(carried_then(&["d1", "d2", "d3"], &[], Some("d4"))),
+            "c" => drop(carried(&["c1", "c2", "c3"], &[])),
+            "d" => drop(carried(&["d1", "d2", "d3", "d4"], &[])),
             "e" => register(&["e1", "e2", "e3"]),
             other => panic!("no register {other}"),
         }

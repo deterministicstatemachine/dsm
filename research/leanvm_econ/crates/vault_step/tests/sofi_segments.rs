@@ -19,7 +19,7 @@ use vault_step::econ;
 use vault_step::reference::D32;
 use vault_step::spx::PK_BYTES;
 use vault_step::successor_seg_program::{
-    BUDGET, Image, Plan, Signer, Streams, arm, hashed, planned_cuts, program_with, segment_hints, statement,
+    BUDGET, Image, Plan, Signer, Streams, arm, compressed, hashed, planned_cuts, program_with, segment_hints, statement,
 };
 use vault_step::successor_stream::{self as stream, SLOTS};
 
@@ -135,11 +135,18 @@ fn every_accepted_sofi_successor_evidence_states_the_reference_fact() {
             let n = plan.segments.len();
             assert_eq!(plan.digests(r.evidence, n - 1, &signer).1, fact, "{}: the fact the plan states", r.name);
             let cycles = run_plan(r.evidence, &plan, &signer).unwrap_or_else(|e| panic!("{}: {e}", r.name));
+            // In a transition's one proof (`Plan::transition`): one segment, its steps under the read's cap of 63
+            // (`ss_segment_of`, `assert log(n) < 64`), what it compresses.
+            let one = Plan::transition(r.evidence);
+            assert_eq!(one.segments.len(), 1, "{}: one segment", r.name);
+            let steps = one.segments[0].steps.len();
+            assert!(steps < 64, "{}: {steps} steps in one segment", r.name);
             eprintln!(
-                "SOFI-SUCC {}: {} bytes, cuts {cuts:?}, hashed {:?}, cycles {cycles:?}",
+                "SOFI-SUCC {}: {} bytes, cuts {cuts:?}, hashed {:?}, cycles {cycles:?}; one proof: {steps} steps, {} compressed",
                 r.name,
                 r.evidence.len(),
-                hashed(r.evidence, &plan)
+                hashed(r.evidence, &plan),
+                compressed(r.evidence, &one)[0]
             );
             read.push(r.name);
         } else if stream::read(r.evidence).is_err() {

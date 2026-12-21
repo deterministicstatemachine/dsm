@@ -186,8 +186,8 @@ pub struct EconomicReserveStep<'a> {
 /// credit or a faucet claim, its source carry (the payer's carry, or RC_n). The node states the carry owing nothing.
 /// The device's own two signatures (the claim's and the successor evidence's), any authority evidence and any token
 /// policy are not read in it: Core checks them natively for the current claim. A step after the first not inheriting
-/// its parent carry's authority ([`AUTHORITY_NOT_INHERITED`]), evidence one segment does not hold
-/// ([`PAST_ONE_SEGMENT`]), or a credit or faucet claim without its source ([`SOURCE_MISSING`]) is refused.
+/// its parent carry's authority ([`AUTHORITY_NOT_INHERITED`]) or a credit or faucet claim without its source
+/// ([`SOURCE_MISSING`]) is refused. Successor evidence of every length the store holds is read in the one segment.
 pub struct EconomicTransition<'a> {
     pub step: EconomicStepKind<'a>,
     pub position_prev: u64,
@@ -675,10 +675,8 @@ fn aggregate_node<P: Prover>(
     if let Some(EconomicWork::ReserveStep(rs)) = economic_work {
         use vault_step::release_seg_program as rp;
         use vault_step::reserve as rv;
+        // No cut: one segment, the whole envelope (`release_seg_program::Plan::new` makes a segment per cut and one).
         let plan = rp::Plan::new(rs.envelope, &[]);
-        if plan.segments.len() != 1 {
-            return Err(AggregateError::InvalidInput(RELEASE_PAST_ONE_SEGMENT));
-        }
         let mut w = rp::Streams::default();
         plan.hints(rs.envelope, 0, &mut w);
         push_all(&mut hints, w.into_entries().into_iter().collect(), &|_| false);
@@ -798,12 +796,11 @@ fn aggregate_node<P: Prover>(
         hints.push("ss_sig", sig_cells(p.claim)?);
         let credit = matches!(step, EconomicStepKind::Credit(_));
         let signer = sp::Signer { key: &decoded.key, signed: &p.owed.sign_digest, credit };
-        // The evidence, read in one segment: no more than the planner's one-segment budget. Any token policy it
-        // carries is hashed with the evidence and not parsed.
+        // The evidence, read in one segment (`Plan::transition` has no cut). Every run no step reads (any token
+        // policy it carries, the operation's own signature field, the entropy, the encapsulated part, a text, the
+        // device's signature) enters the digests as its whole chunks' chaining values (`ss_skip`), so what is
+        // compressed is the fields read and the chunks at each run's ends, whatever the evidence's length.
         let plan = sp::Plan::transition(p.successor);
-        if plan.segments.len() != 1 || sp::hashed(p.successor, &plan)[0] > sp::BUDGET.single {
-            return Err(AggregateError::InvalidInput(PAST_ONE_SEGMENT));
-        }
         let mut w = sp::Streams::default();
         plan.hints(p.successor, 0, &signer, &mut w);
         push_all(&mut hints, w.into_entries().into_iter().collect(), &|n| n.starts_with("sx_"));
@@ -888,14 +885,8 @@ pub(super) fn b3_cells(words: &[u32; 8]) -> [F128; 2] {
 /// the proof reads no authority evidence.
 pub const AUTHORITY_NOT_INHERITED: &str =
     "a step whose authority its parent carry does not hold: the transition's proof reads no authority evidence";
-/// A transition's refusal, before proving, of successor evidence the one segment does not hold
-/// (`successor_seg_program::BUDGET.single`, weighed by `successor_seg_program::Plan::transition`): its bytes as the
-/// digests hash them, any token policy among them (hashed, not parsed). The proof reads one segment.
-pub const PAST_ONE_SEGMENT: &str = "successor evidence hashing more than the transition's one segment holds";
 /// A transition's refusal, before proving, of a step after the first with no parent carry among the children.
 pub const PARENT_MISSING: &str = "a step after the register's first with no parent carry among the children";
 /// A transition's refusal, before proving, of a credit or a faucet claim with no source child (the payer's carry, or
 /// the reserve-lineage carry RC_n).
 pub const SOURCE_MISSING: &str = "a credit or a faucet claim with no source carry among the children";
-/// A reserve step's refusal, before proving, of a release one segment does not hold.
-pub const RELEASE_PAST_ONE_SEGMENT: &str = "a release the reserve step's one segment does not hold";

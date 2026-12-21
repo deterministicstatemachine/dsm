@@ -2,19 +2,19 @@
 //! the one bound Core puts on it), built by Core's producers and accepted by Core
 //! (`research/reserve_vectors/tests/long_successor_vectors.rs`).
 //!
-//! Every transition is one proof (`EconomicWork::Transition`), its successor evidence read in one segment. Evidence one
-//! segment does not hold is refused before proving with a plain error (`aggregation::PAST_ONE_SEGMENT`); there is no
-//! second path.
+//! Every transition is one proof (`EconomicWork::Transition`), its successor evidence read in one segment, whatever its
+//! length: every run no step reads enters the digests as its whole chunks' chaining values (`guests/succ_seg.py`,
+//! ss_skip), so what is compressed is the fields read and the chunks at each run's ends. There is no second path.
 //!
 //! - The debit: Core's register of `economic_debit_step.bin` (its K_1 proven here in its one proof over RC_1) paying
-//!   at position 2 with evidence whose own signature field fills it to the cap: refused before proving.
+//!   at position 2 with evidence whose own signature field fills it to the cap: its one proof, verified.
 //! - The faucet claim: the same register's faucet claim at position 1 with entropy filling its evidence to the cap:
-//!   refused before proving.
+//!   its one proof over RC_1, verified.
 //! - The credit's own evidence (`csucc`): the payee's own transfer to itself at the cap, Core's verifier accepting it:
-//!   more than one segment holds it, so a credit carrying it is refused before proving.
+//!   one segment, its read run in `vault_step`'s `succ_seg_segments` (`evidence_at_the_store_cap_in_the_payments_read`).
 
 use aggregation::{
-    AggregateError, AggregateProof, EconomicClaims, EconomicKind, EconomicStepKind, EconomicTransition, EconomicWork,
+    AggregateProof, EconomicClaims, EconomicKind, EconomicStepKind, EconomicTransition, EconomicWork,
     aggregate_economic_work,
 };
 use isa::Prover;
@@ -22,7 +22,7 @@ use lean_vm_core::StableProver;
 use vault_step::econ::{self, StepInputs};
 use vault_step::econ_final_program as efp;
 use vault_step::spx::PK_BYTES;
-use vault_step::successor_seg_program::{BUDGET, Plan, hashed};
+use vault_step::successor_seg_program::{Plan, compressed, hashed};
 
 type D32 = [u8; 32];
 type Fields = std::collections::BTreeMap<&'static str, &'static [u8]>;
@@ -113,9 +113,9 @@ fn register_at_1() -> (Proven, vault_step::history::Fixed, D32) {
 }
 
 /// The debit at the store's cap: Core accepts the step at position 2 whose evidence's own signature field fills it to
-/// 1,048,576 bytes. One segment does not hold it: the one proof over K_1 is refused before proving.
+/// 1,048,576 bytes. Its one proof over K_1 proves and verifies, a carry at 2 owing nothing.
 #[test]
-fn core_accepts_a_debit_at_the_store_cap_and_the_payment_refuses_it() {
+fn core_accepts_and_the_guest_proves_a_debit_at_the_store_cap() {
     let (k1, history, root_1) = register_at_1();
     let f = fields(LONG);
     let s = step(&f, "debit");
@@ -134,17 +134,24 @@ fn core_accepts_a_debit_at_the_store_cap_and_the_payment_refuses_it() {
         successor: i.successor,
         source: None,
     };
-    assert_eq!(
-        aggregate_economic_work::<StableProver>(std::slice::from_ref(&k1), 1, EconomicWork::Transition(&payment)).err(),
-        Some(AggregateError::InvalidInput(aggregation::PAST_ONE_SEGMENT)),
-        "the debit at the cap"
+    let plan = Plan::transition(i.successor);
+    let (h, c) = (hashed(i.successor, &plan)[0], compressed(i.successor, &plan)[0]);
+    let t = std::time::Instant::now();
+    let (claims, proof, stats) =
+        aggregate_economic_work::<StableProver>(std::slice::from_ref(&k1), 1, EconomicWork::Transition(&payment))
+            .unwrap_or_else(|e| panic!("the debit at the cap: {e}"));
+    let ms = t.elapsed().as_millis();
+    assert!(proof.verify_economic(&claims), "the debit's carry verifies");
+    let k2 = claims.economic.expect("K_2");
+    assert_eq!((k2.kind, k2.position, k2.owed), (EconomicKind::Carry, 2, [0; 32]), "K_2");
+    eprintln!(
+        "LONG debit at the cap: {h} bytes hashed, {c} compressed; cycles={} rows={:?} committed={} memory_used={} prove_ms={ms}",
+        stats.cycles, stats.table_heights, stats.total_committed, stats.memory_used
     );
-    let sp = hashed(i.successor, &Plan::transition(i.successor))[0];
-    eprintln!("LONG debit at the cap: {sp} bytes hashed (one segment holds {})", BUDGET.single);
 }
 
 /// The faucet claim at the store's cap: Core accepts the claim at position 1 whose entropy fills its evidence to
-/// 1,048,576 bytes. One segment does not hold it: its one proof over RC_1 is refused before proving.
+/// 1,048,576 bytes. Its one proof over RC_1 proves and verifies, K_1 owing nothing.
 #[test]
 fn core_accepts_and_the_guest_proves_a_faucet_claim_at_the_store_cap() {
     StableProver::init();
@@ -154,16 +161,25 @@ fn core_accepts_and_the_guest_proves_a_faucet_claim_at_the_store_cap() {
     assert_eq!(s.inputs.successor.len(), CAP, "evidence at the store's cap");
     let faucet = econ::faucet_step(&s.inputs, release).unwrap_or_else(|e| panic!("the step reference: {}", e.0));
     assert_eq!(faucet.owed[3].key, s.key);
-    assert_eq!(
-        aggregate_economic_work::<StableProver>(&[rc1(release)], 1, EconomicWork::Transition(&faucet_of(&s.inputs, faucet))).err(),
-        Some(AggregateError::InvalidInput(aggregation::PAST_ONE_SEGMENT)),
-        "the faucet claim at the cap"
+    let plan = Plan::transition(s.inputs.successor);
+    let (h, c) = (hashed(s.inputs.successor, &plan)[0], compressed(s.inputs.successor, &plan)[0]);
+    let t = std::time::Instant::now();
+    let (claims, proof, stats) =
+        aggregate_economic_work::<StableProver>(&[rc1(release)], 1, EconomicWork::Transition(&faucet_of(&s.inputs, faucet)))
+            .unwrap_or_else(|e| panic!("the faucet claim at the cap: {e}"));
+    let ms = t.elapsed().as_millis();
+    assert!(proof.verify_economic(&claims), "K_1 verifies");
+    let k1 = claims.economic.expect("K_1");
+    assert_eq!((k1.kind, k1.position, k1.owed), (EconomicKind::Carry, 1, [0; 32]), "K_1");
+    eprintln!(
+        "LONG faucet claim at the cap: {h} bytes hashed, {c} compressed; cycles={} rows={:?} committed={} memory_used={} prove_ms={ms}",
+        stats.cycles, stats.table_heights, stats.total_committed, stats.memory_used
     );
 }
 
 /// The credit's own evidence at the store's cap: Core's verifier accepts the payee's own transfer to itself whose
-/// signature field fills the evidence to 1,048,576 bytes. The planner's one-segment plan does not hold it, so a credit
-/// carrying it is refused before proving.
+/// signature field fills the evidence to 1,048,576 bytes. It is one segment, of a few thousand compressed bytes; the
+/// read itself runs in `vault_step`'s `succ_seg_segments` (`evidence_at_the_store_cap_in_the_payments_read`).
 #[test]
 fn core_accepts_and_the_guest_proves_a_credits_own_evidence_at_the_store_cap() {
     let f = fields(LONG);
@@ -173,7 +189,8 @@ fn core_accepts_and_the_guest_proves_a_credits_own_evidence_at_the_store_cap() {
     let _key: [u8; PK_BYTES] = f["credit_ak"].try_into().expect("a key");
     let _ = (d32(f["credit_genesis"]), d32(f["credit_device"]));
     let plan = Plan::transition(evidence);
-    let sp = hashed(evidence, &plan)[0];
-    assert!(plan.segments.len() != 1 || sp > BUDGET.single, "one segment holds the credit's own evidence at the cap");
-    eprintln!("LONG the credit's own evidence at the cap: {sp} bytes hashed, {} segments (one segment holds {})", plan.segments.len(), BUDGET.single);
+    let (h, c) = (hashed(evidence, &plan)[0], compressed(evidence, &plan)[0]);
+    assert_eq!(plan.segments.len(), 1, "one segment");
+    assert!(c < 10_000, "the credit's own evidence at the cap compresses {c} bytes");
+    eprintln!("LONG the credit's own evidence at the cap: {h} bytes hashed, {c} compressed, one segment");
 }

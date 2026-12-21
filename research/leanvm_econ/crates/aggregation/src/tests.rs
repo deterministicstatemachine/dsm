@@ -319,12 +319,19 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// policy parse. The facts, discharge, merge, step and segment nodes are gone. 434,747 instructions (compiled for
 /// 2^20). Was
 /// c7a1fd5a5dd05b55fbdd528977b461119c95f120ee865cb9ce0ef7be69c06606.
+///
+/// Re-pinned for the evidence read only where a step reads it (owner, 2026-12-21: "Remove the unnecessary evidence
+/// processing from the proof"): every run of successor evidence no step reads (a carried policy, an operation's own
+/// signature field, entropy, an encapsulated part, a text, the device's signature) enters its digests as its whole
+/// chunks' chaining values (`ss_skip`), the address a lazy stream like the others; the claim id takes S1's chunks
+/// 1-48 as chaining values (`ef_s1cv`). No refusal by evidence length. Was
+/// 0d2d2b70551f138202d442fcb15723270d6e1da19ff5cb69ce77be7567be8292.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "0d2d2b70551f138202d442fcb15723270d6e1da19ff5cb69ce77be7567be8292";
+const SECOND_PROGRAM_IV: &str = "7ce551108bb7865548ad5c80e4895c76424e0e00b55e55c6a0b63d5ed004961b";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
@@ -2206,9 +2213,9 @@ fn e_long_debit() -> vault_step::econ::StepInputs<'static> {
 
 /// Research build: each attack on a debit's one proof (`EconomicWork::Transition`), refused. The check named is the one the run fails at (the
 /// failing line of the program, printed as `NODE proving failed: ... (in <function> (line N))`, read against
-/// `guest_source(V2)`, which this test writes to `PAY_SOURCE` when that is set). Then the shapes the one proof does
-/// not take, each refused before proving with its plain error: evidence one segment does not hold (Core's debit at
-/// the store's cap), and a step not inheriting its parent carry's authority.
+/// `guest_source(V2)`, which this test writes to `PAY_SOURCE` when that is set). Then the shape the one proof does
+/// not take, refused before proving with its plain error: a step not inheriting its parent carry's authority. And
+/// Core's debit at the store's cap, which proves.
 #[test]
 fn a_payment_refuses_each_attack() {
     StableProver::init();
@@ -2435,15 +2442,12 @@ fn a_payment_refuses_each_attack() {
         "a step not inheriting its parent carry's authority"
     );
     // Core's debit at the store's cap (`long_successor.bin`, its own signature field filling the evidence to 1,048,576
-    // bytes): more than one segment holds.
+    // bytes): its one proof, as any debit's. No step reads that field: its whole chunks enter the digests as their
+    // chaining values (`ss_skip`).
     let long = e_long_debit();
     assert_eq!((long.position_prev, long.root_prev), (1, a.root_prev), "a debit at 2 of the same register");
     let dl = vault_step::econ::debit_step(&long).expect("Core's debit at the cap");
-    assert_eq!(
-        e_pay(std::slice::from_ref(&k1), &e_payment(&long, dl, &h2)).err(),
-        Some(AggregateError::InvalidInput(crate::PAST_ONE_SEGMENT)),
-        "evidence one segment does not hold"
-    );
+    e_made("Core's debit at the store's cap", e_pay(std::slice::from_ref(&k1), &e_payment(&long, dl, &h2)));
 }
 
 /// Research build: a payment's one proof on Core's debit at 2 of `economic_debit_step.bin`, A's debit at 2 of

@@ -4,8 +4,8 @@ import CoreAcceptance.Theorems
 /-!
 # One proof per transition: the economic program's `EconomicTransition`
 
-Pinned: `research/leanvm_econ` at 12e6adb06 (branch `feat/mandatory-proof-acceptance`), the second
-program (`GuestVersion::V2`), program IV `0d2d2b70551f…8292`, pinned in
+Pinned: `research/leanvm_econ` on branch `feat/evidence-read-only-needed` (after 4843837b2), the
+second program (`GuestVersion::V2`), program IV `7ce551108bb7…961b`, pinned in
 `crates/aggregation/src/tests.rs` (`SECOND_PROGRAM_IV`), the SDK's `econ_proof/engine.rs`
 (`ECON_PROGRAM_IV`) and Core's `economic/payer_carry.rs` (`ECON_PROGRAM_IV`, checked by
 `engine_pinned`). Paths below are under `research/leanvm_econ/` unless they name Core.
@@ -29,10 +29,12 @@ This module models, at the pinned commit:
    `ef_`/`fx_`/`hx_`/`au_`; `ss_` without `ss_sig`, which the node pushes itself), so only the
    runs' order is read. Results: `guest_reads_node_pushes`, `creation_or_sofi_needs_a_parent`,
    `admitted_flags_name_one_kind`.
-2. **The refusals before proving** (`refusal`, node.rs l.760, 793, 805, 821; messages l.889-901): `PARENT_MISSING`,
-   `AUTHORITY_NOT_INHERITED`, `PAST_ONE_SEGMENT`, `SOURCE_MISSING`. There is no second path: a
-   refused transition gets no proof. (`RELEASE_PAST_ONE_SEGMENT`, l.680, is the reserve step's,
-   `reserve::extend`, which this module takes as given: `Proved.reserve`.)
+2. **The refusals before proving** (`refusal`, node.rs l.758, 791, 816-818; messages l.886-892): `PARENT_MISSING`,
+   `AUTHORITY_NOT_INHERITED`, `SOURCE_MISSING`. There is no second path: a refused transition gets
+   no proof. Successor evidence of every length the store holds is read in the one segment (runs
+   no step reads enter its digests as their chunks' chaining values, `succ_seg.py` `ss_skip`), so
+   no refusal names its length. (The reserve step, `reserve::extend`, is taken as given here:
+   `Proved.reserve`.)
 3. **The statement relation** (`Transition`): the cells `ec_transition` and `ef_carry_of`
    (`guests/econ_final.py`, l.276) write and check, and the second fact
    (`fx_source_fact` l.1872, `fx_reserve_fact` l.1891). Results: `second_fact_forced`,
@@ -332,39 +334,36 @@ theorem admitted_flags_name_one_kind (tc tf td : Bool) (p : StepProgram)
 
 /-! ## The refusals before proving -/
 
-/-- A transition's refusals, before proving, with no second path (node.rs l.889-899). -/
+/-- A transition's refusals, before proving, with no second path (node.rs l.886-892). -/
 inductive Refusal where
-  /-- `PARENT_MISSING` (l.760): a step after the first with no parent carry among the children. -/
+  /-- `PARENT_MISSING` (l.758): a step after the first with no parent carry among the children. -/
   | parentMissing
-  /-- `AUTHORITY_NOT_INHERITED` (l.793): a step after the first whose parent carry's authority fact
+  /-- `AUTHORITY_NOT_INHERITED` (l.791): a step after the first whose parent carry's authority fact
   is not its own (`econ_final_program::inherits`, l.324). -/
   | authorityNotInherited
-  /-- `PAST_ONE_SEGMENT` (l.805): successor evidence the one segment does not hold. -/
-  | pastOneSegment
-  /-- `SOURCE_MISSING` (l.821): a credit or a faucet claim with no source child. -/
+  /-- `SOURCE_MISSING` (l.816-818): a credit or a faucet claim with no source child. -/
   | sourceMissing
   deriving DecidableEq, Repr
 
-/-- The node's refusal, in its order (node.rs l.743-823): `parent` the child the node found
-(`find_map`, l.750-759), `inherits` the authority check, `oneSegment` the plan's segment count
-being 1 within `BUDGET.single`, `source` the source child named, `nkids` the children. -/
-def refusal (k : StepKind) (first : Bool) (parent : Option Nat) (inherits oneSegment : Bool)
+/-- The node's refusal, in its order (node.rs l.743-819): `parent` the child the node found
+(`find_map`, l.750-758), `inherits` the authority check, `source` the source child named, `nkids`
+the children. -/
+def refusal (k : StepKind) (first : Bool) (parent : Option Nat) (inherits : Bool)
     (source : Option Nat) (nkids : Nat) : Option Refusal :=
   if !first && parent.isNone then some .parentMissing
   else if !first && !inherits then some .authorityNotInherited
-  else if !oneSegment then some .pastOneSegment
   else if k.second ≠ 0 && (source.all (nkids ≤ ·)) then some .sourceMissing
   else none
 
 /-- A transition the node does not refuse names a source child for a credit or a faucet claim,
 and a parent for every step after the first. -/
 theorem unrefused_names_its_children {k : StepKind} {first : Bool} {parent : Option Nat}
-    {inherits oneSegment : Bool} {source : Option Nat} {nkids : Nat}
-    (h : refusal k first parent inherits oneSegment source nkids = none) :
-    (first = false → parent.isSome ∧ inherits = true) ∧ oneSegment = true ∧
+    {inherits : Bool} {source : Option Nat} {nkids : Nat}
+    (h : refusal k first parent inherits source nkids = none) :
+    (first = false → parent.isSome ∧ inherits = true) ∧
       (k.second ≠ 0 → ∃ s, source = some s ∧ s < nkids) := by
   unfold refusal at h
-  cases first <;> cases parent <;> cases inherits <;> cases oneSegment <;> cases source <;>
+  cases first <;> cases parent <;> cases inherits <;> cases source <;>
     simp_all <;> omega
 
 /-! ## The statement relation -/

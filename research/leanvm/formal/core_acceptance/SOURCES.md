@@ -75,10 +75,10 @@ Rust: `with_nothing_kept_the_predecessor_root_is_the_carrys` (the last three row
 
 ## The proof: one per transition (`Transition.lean`)
 
-Pinned separately: `research/leanvm_econ` and Core's `payer_carry.rs` at 12e6adb06 (the receiver-path
-rows above stay pinned at 6d3f76175). Program IV `0d2d2b70…8292`, the same in
-`crates/aggregation/src/tests.rs:327`, `dsm_sdk/src/sdk/econ_proof/engine.rs:47` and
-`dsm/src/economic/payer_carry.rs:78`.
+Pinned separately: `research/leanvm_econ` and Core's `payer_carry.rs` on `feat/evidence-read-only-needed`
+(the receiver-path rows above stay pinned at 6d3f76175). Program IV `7ce55110…961b`, the same in
+`crates/aggregation/src/tests.rs:334`, `dsm_sdk/src/sdk/econ_proof/engine.rs:49` and
+`dsm/src/economic/payer_carry.rs:81`.
 
 | What | Source | Model |
 |---|---|---|
@@ -87,7 +87,7 @@ rows above stay pinned at 6d3f76175). Program IV `0d2d2b70…8292`, the same in
 | The guest's pops | `guest.rs:189-210` (`ECON_SLOT`), `234-351` (`ec_transition`); `econ_final.py:361`, `succ_seg.py:2769` (`ss_sig`) | `guestRead`; `guest_reads_node_pushes` |
 | Step flag 24 (`act`) | `econ_program.rs:238,294,423`; `econ_create.py:394`; `econ_sofi.py:572` | `StepKind.act`; `creation_or_sofi_needs_a_parent` |
 | Flag checks, branch | `guest.rs:236-256`; `econ_step.py:1542` | `flagsAdmitted`, `allowed`; `admitted_flags_name_one_kind` |
-| Refusals, no second path | `node.rs:760,793,805,821` (`PARENT_MISSING`, `AUTHORITY_NOT_INHERITED`, `PAST_ONE_SEGMENT`, `SOURCE_MISSING`) | `refusal`; `unrefused_names_its_children` |
+| Refusals, no second path | `node.rs:758,791,816,818` (`PARENT_MISSING`, `AUTHORITY_NOT_INHERITED`, `SOURCE_MISSING`); no refusal by evidence length (`succ_seg.py` `ss_skip`) | `refusal`; `unrefused_names_its_children` |
 | Parent carry checks | `guest.rs:289-302`; node's pick `node.rs:750-759` | `ParentOk`; `parent_pick_passes_guest` |
 | Authority: stated at the first step, inherited after | `econ_final.py:433-435`; `econ_final_program.rs:324` (`inherits`) | `Transition`, `Chain`; `proved_carry_chain` |
 | Second fact (credit: payer carry; faucet: RC_n) | `guest.rs:324-350`; `econ_final.py:1872` (`fx_source_fact`), `1891` (`fx_reserve_fact`), `537-550`, `476-499` | `transitionFacts`, `mergeFacts`; `second_fact_forced` |

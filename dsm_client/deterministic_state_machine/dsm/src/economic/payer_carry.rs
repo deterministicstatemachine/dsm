@@ -74,8 +74,11 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// per transition: a credit, a faucet claim, a creation and a SoFi step
 /// each one proof like a payment (a credit's payer carry and a faucet
 /// claim's RC_n its second child), RC_n one proof, no authority read and no
-/// device signature in any proof.
-pub const ECON_PROGRAM_IV: &str = "0d2d2b70551f138202d442fcb15723270d6e1da19ff5cb69ce77be7567be8292";
+/// device signature in any proof; then from 0d2d2b70... for every run no
+/// read takes (and the claim's S1 in the claim id) entering its digests as
+/// its whole chunks' chaining values, so evidence of every length the store
+/// holds is one proof.
+pub const ECON_PROGRAM_IV: &str = "7ce551108bb7865548ad5c80e4895c76424e0e00b55e55c6a0b63d5ed004961b";
 /// Why a payer's carry is refused. Each is a refusal: the step is not
 /// accepted through that carry, and nothing accepts it without one.
 #[derive(Debug, Clone, PartialEq, Eq)]

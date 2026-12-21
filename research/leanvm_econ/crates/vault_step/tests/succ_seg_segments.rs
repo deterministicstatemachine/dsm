@@ -1380,6 +1380,75 @@ fn every_debits_evidence_in_the_payments_read() {
     assert!(before.is_empty(), "refused before proving: {before:?}");
 }
 
+/// The steps of a transition's one segment (`Plan::transition`) for every evidence Core accepted: each under the read's
+/// cap of 63 (`ss_segment_of`, `assert log(n) < 64`). (Evidence Core refuses may take more, `commitment_33_bytes`
+/// 79: the read refuses it, `every_evidence_core_refuses_fails_in_the_payments_read`.) In one proof every run is one
+/// step (a run no step reads is skipped whole, `ss_skip`, and a text is such a run), so the steps are the fields the
+/// operation has: a fixed list per kind, with a loop only over escrow branches (at most 16, Core's
+/// `ESCROW_MAX_BRANCHES`) and funding policies (at most two, `Image::funding`).
+#[test]
+fn every_transitions_segment_is_under_the_step_cap() {
+    let (native, other) = all_accepted();
+    let mut most = (0usize, String::new());
+    let all: Vec<(String, &[u8])> = native
+        .iter()
+        .chain(other.iter())
+        .map(|a| (a.e.name.clone(), a.e.bytes))
+        .collect();
+    for (name, e) in &all {
+        let plan = Plan::transition(e);
+        assert_eq!(plan.segments.len(), 1, "{name}: one segment");
+        let steps = plan.segments[0].steps.len();
+        assert!(steps < 64, "{name}: {steps} steps");
+        if steps > most.0 {
+            most = (steps, name.clone());
+        }
+    }
+    println!("{} evidences, the most steps {} ({})", all.len(), most.0, most.1);
+}
+
+/// Evidence at the store's cap (1,048,576 bytes, `long_successor.bin`, Core's producers, Core's verdict accepted): the
+/// debit whose own signature field fills it, the faucet claim whose entropy fills it, and the credit's own transfer
+/// whose signature field fills it. Each is read in the payment's one segment, the debit's fact asserted, the others'
+/// statements but the fact (a credit's own evidence read as the credit reads it, `credit` set).
+#[test]
+fn evidence_at_the_store_cap_in_the_payments_read() {
+    const LONG: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/long_successor.bin");
+    let f: BTreeMap<&'static str, &'static [u8]> = vector_fields(LONG).expect("the vector's fields");
+    for row in ["debit", "faucet", "credit"] {
+        assert_eq!(f[format!("{row}_verdict").as_str()], b"accepted", "{row}: Core's verdict");
+        let e = Evidence {
+            name: format!("long_successor.bin {row}"),
+            bytes: f[format!("{row}_successor").as_str()],
+            genesis: d32(&f, &format!("{row}_genesis")),
+            device: d32(&f, &format!("{row}_device")),
+            key: key(&f, &format!("{row}_ak")),
+        };
+        assert_eq!(e.bytes.len(), 1 << 20, "{}: at the store's cap", e.name);
+        let a = accepted(&e).unwrap_or_else(|| panic!("{}: the reference states no fact", e.name));
+        let plan = Plan::transition(e.bytes);
+        assert_eq!(plan.segments.len(), 1, "{}: one segment", e.name);
+        let credit = row == "credit";
+        let signer = Signer { key: &a.e.key, signed: &a.signed, credit };
+        let w = payment_entries(e.bytes, &signer).expect("not shorter than a signature");
+        let got = match (row, a.paid) {
+            ("debit", Some(paid)) => run_entries(program_payment(), w, statement(true, true, &start_digest(SLOTS), &paid)),
+            _ => run_entries(program_payment_any_end(), w, statement(true, true, &start_digest(SLOTS), &[0; 32])),
+        };
+        let cost = got.unwrap_or_else(|why| panic!("{}: the payment's read: {}", e.name, &why[..why.len().min(400)]));
+        println!(
+            "{:34} {:?}: {} bytes, {} hashed, {} compressed, {} cycles, rows {:?}",
+            e.name,
+            a.form,
+            e.bytes.len(),
+            hashed(e.bytes, &plan)[0],
+            compressed(e.bytes, &plan)[0],
+            cost.cycles,
+            cost.rows
+        );
+    }
+}
+
 /// Every evidence Core refused, in the payment's read (whole, one segment), or refused before proving (evidence
 /// shorter than a signature). Each fails but three kinds, each Core's own check in a payment: the carried policy's
 /// faults (`moved_token_policy`: the policy is hashed with the evidence and not parsed, `ss_len` SR_PAID), the device's
