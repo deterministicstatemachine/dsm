@@ -168,7 +168,8 @@ theorem gap_is_predecessor_validity {env : Env} {st : Storage} {ct : Contact} {B
   exact Valid.advance hprev step
 
 /-- What a step proof that verifies its parent's proof supplies, under sound recursion: the
-statement's predecessor root is reached from the empty root by Core steps, one per proof. -/
+statement's predecessor root is reached from the empty root by Core steps, one per proof. The
+economic program's one proof per transition gives it: `Transition.proved_carry_carried`. -/
 inductive Carried (env : Env) (G : Genesis) (D : DevId) : Nat → State → Prop where
   | activate : Carried env G D 0 State.empty
   | step {p pre op post} :

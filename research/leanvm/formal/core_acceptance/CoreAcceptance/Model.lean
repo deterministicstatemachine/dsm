@@ -13,8 +13,10 @@ Every definition names its source. The source table is `SOURCES.md` beside this 
   (`claim_envelope.rs:264`), `C_dsm+` is the tuple it hashes (`types/device_state.rs:461`).
 * **Signatures are unforgeable.** A signed object records the key that signed it; verification
   under `k` is `signer = k` (SPHINCS+ via `sphincs_verify`). Only `k`'s holder makes such an object.
-* **Proofs are sound.** A verified step proof's statement is true (`proof.verify_economic`,
-  `payer_carry.rs:491`); see `Proof.lean`.
+* **Proofs are sound.** A carry that `verified_carry` accepts (`payer_carry.rs:317`, its
+  `proof.verify_economic` l.348, under the pinned engine and program, `engine_pinned` l.226) holds
+  its node's relation with every child verified: `Proved`, `Transition.lean`, which models the one
+  proof per transition at 12e6adb06.
 These are stronger than the real primitives: every attack the model admits needs no break of any.
 -/
 

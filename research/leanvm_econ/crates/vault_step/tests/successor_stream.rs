@@ -41,8 +41,6 @@ const VECTORS: &[(&str, &[u8])] = &[
     vector!("shape_3_entropy.bin"),
     vector!("shape_4_encapsulated.bin"),
     vector!("shape_5_credit_online_checked.bin"),
-    vector!("shape_6_authority.bin"),
-    vector!("shape_7_authority_unconsulted.bin"),
     vector!("shape_8_release.bin"),
     vector!("shape_credit_other_operation.bin"),
     vector!("shape_credit_same_operation.bin"),
@@ -273,7 +271,10 @@ fn the_stream_read_agrees_with_todays_readers_on_every_vector() {
     for name in &only_new {
         println!("  {name}");
     }
-    assert!(debit >= 20 && faucet >= 8 && pair >= 30 && same_fact >= 30);
+    // The floors are the kept vectors' counts (55 evidences, 5 faucet claims, 27 facts equal to today's): shapes 6
+    // and 7 (authority evidence) and shape 8's variants of another directory entry are no longer kept, since no
+    // economic proof reads authority evidence or a release's own segments.
+    assert!(debit >= 20 && faucet >= 5 && pair >= 30 && same_fact >= 27);
     // The layouts today's fact functions have no program for, which Core accepted as debits: the operation's own
     // signature field empty and of seven bytes, entropy absent, of 31 and of 64 bytes, an encapsulated part of 32
     // and of 1,088 bytes, and a transfer of a created token.

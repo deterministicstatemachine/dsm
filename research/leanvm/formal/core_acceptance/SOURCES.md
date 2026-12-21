@@ -73,5 +73,36 @@ Rust: `with_nothing_kept_the_predecessor_root_is_the_carrys` (the last three row
   honestly over the same step at q; it reads nothing at the payer's positions before q.
 - **Offline and SoFi arms of the receiver path.** Not on a plain payment's path.
 
+## The proof: one per transition (`Transition.lean`)
+
+Pinned separately: `research/leanvm_econ` and Core's `payer_carry.rs` at 12e6adb06 (the receiver-path
+rows above stay pinned at 6d3f76175). Program IV `0d2d2b70…8292`, the same in
+`crates/aggregation/src/tests.rs:327`, `dsm_sdk/src/sdk/econ_proof/engine.rs:47` and
+`dsm/src/economic/payer_carry.rs:78`.
+
+| What | Source | Model |
+|---|---|---|
+| Kinds: debit/burn, faucet, credit, create, SoFi | `node.rs:75-88` (`EconomicStepKind`) | `StepKind` (resolved SoFi position: pending, named place in its docstring) |
+| The node's pushes | `node.rs:647-648`, `725-835` | `nodePushes` |
+| The guest's pops | `guest.rs:189-210` (`ECON_SLOT`), `234-351` (`ec_transition`); `econ_final.py:361`, `succ_seg.py:2769` (`ss_sig`) | `guestRead`; `guest_reads_node_pushes` |
+| Step flag 24 (`act`) | `econ_program.rs:238,294,423`; `econ_create.py:394`; `econ_sofi.py:572` | `StepKind.act`; `creation_or_sofi_needs_a_parent` |
+| Flag checks, branch | `guest.rs:236-256`; `econ_step.py:1542` | `flagsAdmitted`, `allowed`; `admitted_flags_name_one_kind` |
+| Refusals, no second path | `node.rs:760,793,805,821` (`PARENT_MISSING`, `AUTHORITY_NOT_INHERITED`, `PAST_ONE_SEGMENT`, `SOURCE_MISSING`) | `refusal`; `unrefused_names_its_children` |
+| Parent carry checks | `guest.rs:289-302`; node's pick `node.rs:750-759` | `ParentOk`; `parent_pick_passes_guest` |
+| Authority: stated at the first step, inherited after | `econ_final.py:433-435`; `econ_final_program.rs:324` (`inherits`) | `Transition`, `Chain`; `proved_carry_chain` |
+| Second fact (credit: payer carry; faucet: RC_n) | `guest.rs:324-350`; `econ_final.py:1872` (`fx_source_fact`), `1891` (`fx_reserve_fact`), `537-550`, `476-499` | `transitionFacts`, `mergeFacts`; `second_fact_forced` |
+| Step programs' position and activation | `econ_step.py:372-376`, `388-391`, `708`, `1275` | `StepPrograms.succ`, `.first` (transcribed, not proved from the zkDSL) |
+| Receiver | `payer_carry.rs:317` (`verified_carry`), `348` (`verify_economic`), `226` (`engine_pinned`) | `VerifiedCarry`; `receiver_valid` |
+
+Not in any proof, so not in `Transition`: the device's own two signatures (`ss_sig` cells hinted,
+not verified), authority evidence, token policy parsing (`SR_PAID`), encodings. Core checks them
+natively on the current claim (`NativeChecks`).
+
+Assumptions of `Transition.lean`: ideal hashes (as above); sound recursion (`Proved`: what
+`verify_economic` accepting gives; one node's soundness is `formal/Statement`'s, across levels it is
+this hypothesis); `StepPrograms`' two transcribed facts; and, for `proved_carry_carried` and
+`receiver_valid`, `hstep`: each step program run is a Core step (per step, not cumulative).
+
 ## Results
-See `Theorems.lean`. Axioms: Lean's own `propext`, `Quot.sound` only (`Axioms.lean`).
+See `Theorems.lean` and `Transition.lean`. Axioms: Lean's own `propext`, `Quot.sound`,
+`Classical.choice` only (`Axioms.lean`).

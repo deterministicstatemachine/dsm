@@ -151,7 +151,7 @@ async fn a_restore_waits_for_an_open_position_and_then_takes_its_result() {
     assert!(!waiting.success, "nothing decides position {q} yet");
     let why = waiting.error_message.expect("a refusal says why");
     assert!(
-        why.contains(&format!("not decided past position {}", q - 1)) && why.contains("try again"),
+        why.contains(&format!("at {q} is a SoFi position not resolved yet")) && why.contains("try again"),
         "{why}"
     );
     assert!(

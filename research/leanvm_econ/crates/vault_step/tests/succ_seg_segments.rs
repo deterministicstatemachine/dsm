@@ -55,8 +55,6 @@ const VECTORS: &[(&str, &[u8])] = &[
     vector!("shape_3_entropy.bin"),
     vector!("shape_4_encapsulated.bin"),
     vector!("shape_5_credit_online_checked.bin"),
-    vector!("shape_6_authority.bin"),
-    vector!("shape_7_authority_unconsulted.bin"),
     vector!("shape_8_release.bin"),
     vector!("shape_credit_other_operation.bin"),
     vector!("shape_credit_same_operation.bin"),
@@ -545,7 +543,9 @@ fn every_accepted_evidence_whole_and_cut_after_every_step() {
         forms[1],
         forms[2]
     );
-    assert!(forms[0] >= 25 && forms[1] >= 8 && forms[2] >= 4, "{forms:?}");
+    // Three faucet claims since shape 8 keeps only its claim of generation two: its variants of another directory
+    // entry, which exercised authority evidence and the release's own segments, are no longer kept.
+    assert!(forms[0] >= 25 && forms[1] >= 8 && forms[2] >= 3, "{forms:?}");
 }
 
 /// Where a cut is tried inside a run `[first, end)`: beside its ends, in its middle, and at and beside the first two
