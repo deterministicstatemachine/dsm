@@ -163,6 +163,7 @@ fn step(position: u64, pre: [u8; 32], post: [u8; 32]) -> Step {
         crate::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
         &d.pk,
         d.att_a,
+        crate::economic::lineage::activation_parent(),
     )
     .expect("a claim body");
     let claim = crate::economic::claim_envelope::sign_economic_root_claim(&body, &d.sk)
@@ -237,6 +238,7 @@ fn a_claim_repeating_the_paying_step_at_the_next_position_is_never_accepted() {
             economic_position: 2,
             economic_root: root_2,
             claim_ref: [0xC2; 32],
+            claim_entry: crate::economic::lineage::activation_parent(),
         },
     )
     .expect("the payer's paying position");

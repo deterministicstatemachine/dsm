@@ -592,6 +592,12 @@ pub mod schema {
         // could not be witnessed at all. Schema 2 adds `0x0075`; the source
         // sequence of schema 1 bytes is not that of schema 2.
         (super::class::ECONOMIC_TRANSITION_WITNESS, 1),
+        // Schema 2 of the economic root claim named no parent: its signature
+        // covered the position and the root it installed, never the claim
+        // before it. Schema 3 adds field 10, `parent_claim_ref`, the entry
+        // digest of the exact claim holding the predecessor's root cell, so
+        // each signature covers every earlier claim (CLAUDE.md, section 3).
+        (super::class::ECONOMIC_ROOT_CLAIM_BODY, 2),
         (super::class::VAULT_STATE_V2, 1),
         (super::class::VAULT_STATE_V2, 2),
         // Schema 3 nested `0x0002` at schema 2, i.e. a storage set of bare

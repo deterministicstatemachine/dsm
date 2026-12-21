@@ -154,7 +154,7 @@ impl EconomicAdmissionManifest {
     }
 }
 
-/// `0x001B` schema 2 — the signed body a trader registers at its economic
+/// `0x001B` schema 3 — the signed body a trader registers at its economic
 /// position.
 ///
 /// `root_register_storage_set_id` is a member of the **signed** body, not
@@ -167,6 +167,12 @@ impl EconomicAdmissionManifest {
 /// and recognition requires `derive_devid(claimant_public_key, claimant_att_a)
 /// == trader_devid`. A key that does not derive the named device signs no
 /// claim that can occupy that device's cell.
+///
+/// `parent_claim_ref` (schema 3) is the rolling commitment: the entry digest
+/// (`storage_cell::entry_digest`) of the exact bytes holding the root cell at
+/// the position before; at position 1, whose parent is the activation root
+/// and no claim, `lineage::activation_parent`. The signature over this body therefore
+/// covers the previous signed claim, and through it every earlier one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EconomicRootClaimBody {
     pub trader_genesis: [u8; 32],
@@ -178,11 +184,12 @@ pub struct EconomicRootClaimBody {
     pub signature_alg: u16,
     pub claimant_public_key: Vec<u8>,
     pub claimant_att_a: [u8; 32],
+    pub parent_claim_ref: [u8; 32],
 }
 
 impl CcbObject for EconomicRootClaimBody {
     const CLASS: u16 = class::ECONOMIC_ROOT_CLAIM_BODY;
-    const SCHEMA: u16 = 2;
+    const SCHEMA: u16 = 3;
 }
 
 impl EconomicRootClaimBody {
@@ -199,6 +206,7 @@ impl EconomicRootClaimBody {
         signature_alg: u16,
         claimant_public_key: &[u8],
         claimant_att_a: [u8; 32],
+        parent_claim_ref: [u8; 32],
     ) -> Result<Self, CcbError> {
         let expected = sigalg::public_key_len(signature_alg)
             .ok_or(CcbError::UnknownSignatureAlg { alg: signature_alg })?;
@@ -219,10 +227,11 @@ impl EconomicRootClaimBody {
             signature_alg,
             claimant_public_key: claimant_public_key.to_vec(),
             claimant_att_a,
+            parent_claim_ref,
         })
     }
 
-    /// Fields 1..9 in registry order.
+    /// Fields 1..10 in registry order.
     pub fn encode(&self) -> Result<Vec<u8>, CcbError> {
         let mut out = Vec::new();
         push_envelope::<Self>(&mut out);
@@ -235,6 +244,7 @@ impl EconomicRootClaimBody {
         push_u16(&mut out, self.signature_alg); // 7
         push_bytes(&mut out, &self.claimant_public_key)?; // 8
         push_digest32(&mut out, &self.claimant_att_a); // 9
+        push_digest32(&mut out, &self.parent_claim_ref); // 10
         Ok(out)
     }
 

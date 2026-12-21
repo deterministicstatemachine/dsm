@@ -300,6 +300,7 @@ struct ProvedState {
     device_id: [u8; 32],
     economic_position: u64,
     economic_root: [u8; 32],
+    claim_entry: [u8; 32],
     accepted: ParentClaimRef,
 }
 
@@ -771,6 +772,7 @@ fn step_failure(position: u64, e: EconomicValidationError) -> PeerLineageFailure
             | P::RegisterNotResolvable(..) => invalid_at(&p),
         },
         EconomicValidationError::PreRootIsNotThePredecessor { .. }
+        | EconomicValidationError::ParentClaimIsNotThePredecessors { .. }
         | EconomicValidationError::PositionIsNotSuccessor { .. }
         | EconomicValidationError::RegisteredClaimNamesAnotherTrader
         | EconomicValidationError::SetupPositionIsNotThePredecessor { .. }
@@ -1711,7 +1713,11 @@ impl Verifier<'_> {
         let witness = crate::economic::decode::decode_transition_witness(&witness_bytes)
             .map_err(|e| invalid(format!("witness at {position}: {e}")))?;
         Ok(ChainPoint {
-            root: authenticated_root(position - 1, witness.pre_economic_root),
+            root: authenticated_root(
+                position - 1,
+                witness.pre_economic_root,
+                body.parent_claim_ref,
+            ),
             accepted: None,
         })
     }
@@ -1795,7 +1801,7 @@ impl Verifier<'_> {
                     let registered = RegisteredEconomicRoot::from_verified_single_root(&claim);
                     if registered.post_economic_root() == named {
                         parents.push(ChainPoint {
-                            root: authenticated_root(back, named),
+                            root: authenticated_root(back, named, registered.claim_entry()),
                             accepted: Some(ParentClaimRef::SingleRoot {
                                 claim_ref: registered.claim_ref(),
                             }),
@@ -1805,7 +1811,11 @@ impl Verifier<'_> {
                 RegisteredEconomicClaim::ConditionalSofi(before) => {
                     if before.realize_root == named || before.void_root == named {
                         parents.push(ChainPoint {
-                            root: authenticated_root(back, named),
+                            root: authenticated_root(
+                                back,
+                                named,
+                                crate::storage_cell::entry_digest(&before.encode()),
+                            ),
                             accepted: Some(ParentClaimRef::Conditional {
                                 fulfillment_id: before.fulfillment_id,
                             }),
@@ -2090,6 +2100,7 @@ impl Verifier<'_> {
             device_id: *device_id,
             economic_position: position,
             economic_root: point.root.economic_root(),
+            claim_entry: point.root.claim_entry(),
             accepted,
         };
         self.proved
@@ -2122,7 +2133,11 @@ impl Verifier<'_> {
         device_id: &[u8; 32],
     ) -> Result<OwnReplay, PeerLineageFailure> {
         let mut point = ChainPoint {
-            root: authenticated_root(0, crate::economic::tree::empty_economic_root()),
+            root: authenticated_root(
+                0,
+                crate::economic::tree::empty_economic_root(),
+                crate::economic::lineage::activation_parent(),
+            ),
             accepted: None,
         };
         let mut reached = 0u64;
@@ -2233,6 +2248,7 @@ impl Verifier<'_> {
                         economic_position: position,
                         economic_root: root,
                         claim_ref,
+                        claim_entry: kept.claim_entry,
                     });
                 }
                 Some(Replayed::Resolved {
@@ -2287,6 +2303,7 @@ impl Verifier<'_> {
                         selected_root: root,
                         fulfillment_id: *fulfillment_id,
                         claim_ref: *claim_ref,
+                        claim_entry: kept.claim_entry,
                     });
                 }
                 None => {
@@ -2506,12 +2523,14 @@ impl Verifier<'_> {
     }
 }
 
-/// The root at `position` a step is validated from: the root of a state this
-/// check proved, the activation root, or the root a claim's own witness at `position + 1` was built on, taken
-/// only because that claim is final at the cell routed from it and its step
-/// is then validated from it. Never a root a peer merely states.
-fn authenticated_root(position: u64, root: [u8; 32]) -> ValidatedEconomicRoot {
-    ValidatedEconomicRoot::from_verifier_memo(position, root)
+/// The root at `position` a step is validated from, with the claim holding
+/// it: the root and claim before a carried step, which the carry proves; the
+/// activation root; or the root a claim's own witness at `position + 1` was
+/// built on and the parent its signed body names, taken only because that
+/// claim is final at the cell routed from it and its step is then validated
+/// from them. Never a root or claim a peer merely states.
+fn authenticated_root(position: u64, root: [u8; 32], claim_entry: [u8; 32]) -> ValidatedEconomicRoot {
+    ValidatedEconomicRoot::from_verifier_memo(position, root, claim_entry)
 }
 
 /// A step's claim and the four objects its manifest names, exact bytes.
@@ -2622,7 +2641,7 @@ fn carried_parent(
         });
     }
     Ok(ChainPoint {
-        root: authenticated_root(before, carried.root_prev),
+        root: authenticated_root(before, carried.root_prev, carried.claim_prev),
         accepted: None,
     })
 }
@@ -3268,7 +3287,7 @@ mod tests {
                 &PEER_G,
                 &peer_d(),
                 position,
-                &authenticated_root(position - 1, [0x30; 32]),
+                &authenticated_root(position - 1, [0x30; 32], [0x31; 32]),
             )
         };
         assert!(
@@ -3625,6 +3644,7 @@ mod tests {
             crate::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
             &peer().pk,
             peer().att_a,
+            crate::economic::lineage::activation_parent(),
         )
         .expect("a claim body");
         crate::economic::claim_envelope::sign_economic_root_claim(&body, &peer().sk)
@@ -3802,7 +3822,7 @@ mod tests {
                 &PEER_G,
                 &peer_d(),
                 position,
-                &authenticated_root(position - 1, [0x41; 32]),
+                &authenticated_root(position - 1, [0x41; 32], [0x42; 32]),
             );
             assert!(
                 matches!(outcome, Err(PeerLineageFailure::Incomplete(ref m)) if m.contains("not final yet")),
@@ -3828,7 +3848,11 @@ mod tests {
             held: &SofiResolutionClaim,
         ) -> Result<(ValidatedEconomicRoot, AcceptedClaim), PeerLineageFailure> {
             Ok((
-                authenticated_root(self.root_position, held.realize_root),
+                authenticated_root(
+                    self.root_position,
+                    held.realize_root,
+                    crate::storage_cell::entry_digest(&held.encode()),
+                ),
                 AcceptedClaim::at_coordinate_for_test(
                     self.genesis,
                     self.device_id,

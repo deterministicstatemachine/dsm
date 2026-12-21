@@ -3045,6 +3045,7 @@ pub(crate) mod fixtures {
                 economic_position: SETUP_POS,
                 economic_root: token(0x9A),
                 claim_ref: SETUP_CLAIM_REF,
+                claim_entry: crate::economic::lineage::activation_parent(),
             },
         )
         .expect("an ordinary admitted position")
@@ -3374,6 +3375,7 @@ pub(crate) mod fixtures {
             SIG_ALG,
             &trader_keys().0,
             TRADER_ATT_A,
+            crate::economic::lineage::activation_parent(),
         )
         .expect("a root claim body");
         crate::economic::claim_envelope::sign_economic_root_claim(&body, &trader_keys().1)
@@ -6190,6 +6192,7 @@ pub(crate) mod tests {
                 economic_position: SETUP_POS,
                 economic_root: token(0x9A),
                 claim_ref: SETUP_CLAIM_REF,
+                claim_entry: crate::economic::lineage::activation_parent(),
             },
         )
         .unwrap();

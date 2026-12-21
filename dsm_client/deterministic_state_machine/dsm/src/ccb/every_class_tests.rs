@@ -542,6 +542,7 @@ fn every_class() -> Vec<Shown> {
             ALG,
             &key(),
             b(0x56),
+            crate::economic::lineage::activation_parent(),
         ),
         "economic root claim",
     );

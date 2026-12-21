@@ -102,7 +102,7 @@ fn cfgs() -> Vec<Cfg> {
     }
     // What the guest's call sites state, as read there (the last six as fx_successor's stated them).
     let stated: Vec<(usize, Vec<(usize, usize)>)> = vec![
-        (50_163, vec![(307, 3116)]),
+        (50_195, vec![(339, 3116)]),
         (100_329, vec![(355, 3116), (50_362, 3116)]),
         (50_106, vec![(256, 3115)]),
         (50_236, vec![(349, 3115)]),
@@ -1116,7 +1116,7 @@ fn merged(q: &str) -> (Vec<u8>, efp::Slot, efp::Owed, Vec<D32>, D32) {
         step.claim.device,
         root_prev,
         step.witness.root,
-        parent("claim"),
+        claim_at(q).1.parent_claim_ref,
         parent("proof"),
         step.successor.operation_digest,
         step.manifest.witness_addr,
@@ -1151,25 +1151,25 @@ fn zz_merge_states_the_carry() {
     }
 }
 
-/// The claim's bytes the merge still takes byte by byte (its first 294): the 13 under the signature (281 .. 294)
+/// The claim's bytes the merge still takes byte by byte (its first 326): the 13 under the signature (313 .. 326)
 /// are read by nothing now, and the byte before them is.
 #[test]
 fn zz_merge_prefix_bytes_under_and_beside_the_signature() {
     let (claim, step, owed, sib, digest) = merged("q2");
     let (w, public) = efp::hints(&claim, &step, &digest, &owed, &sib);
     let bit = |byte: usize| if byte < 8 { F128::new(1 << (8 * byte), 0) } else { F128::new(0, 1 << (8 * (byte - 8))) };
-    for at in 281..294usize {
+    for at in 313..326usize {
         let x = with(&w, "ef_bytes", at / 16, |e| e[0] = e[0] + bit(at % 16));
         assert_eq!(run(merge_program(), &x, public), Ok(0), "claim byte {at} (under the signature)");
     }
-    for at in [272usize, 276, 277, 278, 279, 280] {
+    for at in [272usize, 276, 277, 300, 308, 309, 310, 311, 312] {
         let x = with(&w, "ef_bytes", at / 16, |e| e[0] = e[0] + bit(at % 16));
         assert!(run(merge_program(), &x, public).is_err(), "claim byte {at} (before the signature)");
     }
     // The carry of a claim whose signature differs in one byte, proven with Core's signature's streams: the id is
     // of the signature checked. First and last bytes, and the bytes at the id's chunk boundaries.
     let (fin_at, a1) = (efp::CLAIM_SIG_AT, 26 + efp::CLAIM_SIG_AT);
-    for at in [0usize, 1, 12, 13, 15, 16, 1024 - a1 - 1, 1024 - a1, 48 * 1024 - a1 - 1, 48 * 1024 - a1, 49_855] {
+    for at in [0usize, 1, 12, 13, 15, 16, 1024 - a1 - 1, 1024 - a1, 48 * 1024 - a1 - 1, 48 * 1024 - a1, 49 * 1024 - a1 - 1, 49 * 1024 - a1, 49_855] {
         let mut other = claim.clone();
         other[fin_at + at] ^= 1;
         let (decoded, _) = vault_step::econ::claim(&other).expect("Core decodes it");
@@ -1246,10 +1246,10 @@ fn zz_every_region_byte_is_read_unless_a_source_holds_it() {
     let (claim, step, owed, sib, digest) = merged("q2");
     let (w, public) = efp::hints(&claim, &step, &digest, &owed, &sib);
     let bit = |byte: usize| if byte < 8 { F128::new(1 << (8 * byte), 0) } else { F128::new(0, 1 << (8 * (byte - 8))) };
-    let dead: Vec<usize> = (0..294usize)
+    let dead: Vec<usize> = (0..326usize)
         .filter(|&at| run(merge_program(), &with(&w, "ef_bytes", at / 16, |e| e[0] = e[0] + bit(at % 16)), public).is_ok())
         .collect();
-    assert_eq!(dead, (281..294).collect::<Vec<_>>());
+    assert_eq!(dead, (313..326).collect::<Vec<_>>());
 }
 
 /// Every cell of the copy that holds a byte of the operation's signature field is read (M's cells 22 to 3,138:

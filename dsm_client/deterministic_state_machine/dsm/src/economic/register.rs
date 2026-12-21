@@ -567,6 +567,14 @@ pub struct RegisteredEconomicRoot {
     storage_set_id: [u8; 32],
     /// `ClaimRef`: the digest of the exact envelope the claim arrived in.
     claim_ref: [u8; 32],
+    /// The root cell's id of the claim: the entry digest of the exact bytes
+    /// it arrived in. What the claim at the next position names as its
+    /// `parent_claim_ref`.
+    claim_entry: [u8; 32],
+    /// The entry digest of the exact claim at the position before, as this
+    /// claim's signed body names it (`lineage::activation_parent` at
+    /// position 1).
+    parent_claim_ref: [u8; 32],
 }
 
 impl RegisteredEconomicRoot {
@@ -588,7 +596,21 @@ impl RegisteredEconomicRoot {
             admission_manifest_addr: body.admission_manifest_addr,
             storage_set_id: body.root_register_storage_set_id,
             claim_ref: crate::sofi::derive::claim_ref(claim.envelope_bytes()),
+            claim_entry: crate::storage_cell::entry_digest(claim.envelope_bytes()),
+            parent_claim_ref: body.parent_claim_ref,
         }
+    }
+
+    /// The entry digest of the exact claim envelope this root was registered
+    /// in: the root cell's id of it, and what the next claim names.
+    pub fn claim_entry(&self) -> [u8; 32] {
+        self.claim_entry
+    }
+
+    /// The entry digest of the exact claim at the position before, as this
+    /// claim's signed body names it.
+    pub fn parent_claim_ref(&self) -> [u8; 32] {
+        self.parent_claim_ref
     }
 
     /// The digest of the exact claim envelope this root was registered in.
@@ -686,6 +708,7 @@ mod registered_root_construction_tests {
             crate::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
             &d.pk,
             d.att_a,
+            crate::economic::lineage::activation_parent(),
         )
         .unwrap();
         let envelope = sign_economic_root_claim(&body, &d.sk).unwrap();
@@ -780,6 +803,7 @@ mod registered_root_construction_tests {
                 crate::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
                 &squatter.pk,
                 squatter.att_a,
+                crate::economic::lineage::activation_parent(),
             )
             .unwrap(),
             &squatter.sk,

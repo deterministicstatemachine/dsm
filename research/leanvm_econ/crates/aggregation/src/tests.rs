@@ -282,12 +282,16 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// Re-pinned after the third program was removed: a step's parent is a carry of this program among the children, and
 /// a statement carries no other program's seed or bytecode claim. 469,451 instructions (compiled for 2^20). Was
 /// e2991da8a2b620f20de3ec323c0fd5651f3295f9795c94fa3c80b70c4eedfddf.
+///
+/// Re-pinned for Core's schema-3 claim (field 10, `parent_claim_ref`, 32 bytes more): the merge reads the longer claim
+/// and checks its field 10 is the step's claim before, which a first step states as Core's activation parent. Was
+/// a244922e7233b121c36a79cfc811c90056f53c57dcb2477d83b4d1ba0d3bd833.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "a244922e7233b121c36a79cfc811c90056f53c57dcb2477d83b4d1ba0d3bd833";
+const SECOND_PROGRAM_IV: &str = "559f564a60480b34b78511e1a56a465e3d1e28d05d6543fc9264a782b969cd99";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";

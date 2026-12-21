@@ -13,13 +13,13 @@
 # Published: BLAKE3(set id || rho_prev || claim id || anchors), the anchors H(anchors tag, the five ByteCommit
 # digests). The claimant's signature, part of recognition, is owed: the merge requires it.
 #
-# Layout. The claim is 50,137 bytes: 3 header bytes, a 274-byte body, 4 header bytes, a 49,856-byte signature.
-#   claim id  I = tag(26) || claim                       50,163 bytes, 49 chunks
+# Layout. The claim is 50,169 bytes: 3 header bytes, a 306-byte body (schema 3: its field 10, the parent claim's entry
+# digest, at claim bytes 277..309), 4 header bytes, a 49,856-byte signature.
+#   claim id  I = tag(26) || claim                       50,195 bytes, 50 chunks (49 whole, 19 bytes)
 #   a copy    E = tag(26) || head(80) || claim || tail    the head ends the value's length, so the claim sits at the same
 #                                                         16-byte phase in I and E: E cell k+5 is I cell k from cell 2
-# The claim's first 294 bytes are hinted byte by byte (the fields are read there). Its signature S1 is in no stream of
+# The claim's first 326 bytes are hinted byte by byte (the fields are read there). Its signature S1 is in no stream of
 # its own: the claim's id reads it from the cells its check writes.
-# Every copy's first 49 chunks are the same bytes, hashed once.
 
 EF_TAG_ENTRY = EF_TAG_ENTRY_PLACEHOLDER
 EF_TAG_ROOT_KEY = EF_TAG_ROOT_KEY_PLACEHOLDER
@@ -140,11 +140,15 @@ FX_KAUTH0 = FX_KAUTH0_PLACEHOLDER
 FX_KAUTH1 = FX_KAUTH1_PLACEHOLDER
 FX_NET0 = FX_NET0_PLACEHOLDER
 FX_NET1 = FX_NET1_PLACEHOLDER
-EF_CLAIM_LEN = 50137
-EF_PREFIX = 294
+# Core's lineage::activation_parent, the parent claim reference at position 1 (the entry digest of the empty economic
+# root), two cells: a first step's claim before.
+EF_ACT_PARENT0 = EF_ACT_PARENT0_PLACEHOLDER
+EF_ACT_PARENT1 = EF_ACT_PARENT1_PLACEHOLDER
+EF_CLAIM_LEN = 50169
+EF_PREFIX = 326
 # The claim's fixed bytes: its header, the body's envelope, the algorithm and key length, the signature's header.
-EF_FIXED_AT = [0, 1, 2, 3, 4, 5, 6, 175, 176, 177, 178, 179, 180, 277, 278, 279, 280]
-EF_FIXED = [10, 146, 2, 0, 27, 0, 2, 0, 2, 0, 0, 0, 64, 18, 192, 133, 3]
+EF_FIXED_AT = [0, 1, 2, 3, 4, 5, 6, 175, 176, 177, 178, 179, 180, 309, 310, 311, 312]
+EF_FIXED = [10, 178, 2, 0, 27, 0, 3, 0, 2, 0, 0, 0, 64, 18, 192, 133, 3]
 
 
 # ======================================================================== finality: functions
@@ -274,12 +278,12 @@ def ef_carry(step, sd0, sd1, carry):
     cm = HeapBuf(EF_PREFIX)
     dm = HeapBuf(128)
     km = HeapBuf(128)
-    ep = HeapBuf(400)
+    ep = HeapBuf(432)
     im = HeapBuf(128)
     ip = HeapBuf(32)
     ct = HeapBuf(50)
-    ich = HeapBuf(98)
-    sgm = HeapBuf(320)
+    ich = HeapBuf(100)
+    sgm = HeapBuf(352)
     om = HeapBuf(544)
     fab = HeapBuf(28)
     fub = HeapBuf(24)
@@ -295,7 +299,7 @@ def ef_carry(step, sd0, sd1, carry):
     # The step it merges: a step, never a carry.
     assert step[GEN ** 0] == 2
 
-    # ---- the claim's first 294 bytes, byte by byte; its fixed bytes; its device id.
+    # ---- the claim's first 326 bytes, byte by byte; its fixed bytes; its device id.
     ef_bytes(cm, 0, EF_PREFIX)
     for f in unroll(0, len(EF_FIXED)):
         assert cm[GEN ** EF_FIXED_AT[f]] == EF_FIXED[f]
@@ -314,6 +318,9 @@ def ef_carry(step, sd0, sd1, carry):
     for k in unroll(0, 8):
         qv = qv + cm[GEN ** (71 + k)] * GEN ** (8 * (7 - k))
     assert qv == step[GEN ** 1]
+    # The claim's parent (field 10, Core's parent_claim_ref) is the step's claim before: the entry digest of the claim
+    # at the position before, or at the first step the activation parent the step states.
+    ef_same32(cm, 277, step[GEN ** 12], step[GEN ** 13])
 
     # ---- K = H(root-key tag, G || DevID || q), with G, DevID and q the claim's own: the claim's cells below are laid
     # out as a copy's (tag, header naming K, claim), so that the claim's own chunks fall on whole cells.
@@ -321,7 +328,7 @@ def ef_carry(step, sd0, sd1, carry):
         km[GEN ** (0 + k)] = EF_TAG_ROOT_KEY[k]
     ef_copy(km, len(EF_TAG_ROOT_KEY), cm, 7, 72)
     k0, k1 = fo_hash(km, len(EF_TAG_ROOT_KEY) + 72)
-    # ---- the claim's head, laid out as a copy's (the tag, the header naming K, the claim's first 294 bytes).
+    # ---- the claim's head, laid out as a copy's (the tag, the header naming K, the claim's first 326 bytes).
     for k in unroll(0, len(EF_TAG_ENTRY)):
         ep[GEN ** (0 + k)] = EF_TAG_ENTRY[k]
     ep[GEN ** (26 + 0)] = 10
@@ -332,7 +339,7 @@ def ef_carry(step, sd0, sd1, carry):
     ep[GEN ** (68 + 1)] = 32
     fo_put32(ep, 70, k0, k1)
     ep[GEN ** (102 + 0)] = 26
-    ep[GEN ** (102 + 1)] = 217
+    ep[GEN ** (102 + 1)] = 249
     ep[GEN ** (102 + 2)] = 135
     ep[GEN ** (102 + 3)] = 3
     ef_copy(ep, 106, cm, 0, EF_PREFIX)
@@ -341,17 +348,17 @@ def ef_carry(step, sd0, sd1, carry):
     # last 49,856 bytes; its check writes the signature it verified to the cells the claim id then reads.
     for k in unroll(0, len(EF_TAG_SIGN)):
         sgm[GEN ** k] = EF_TAG_SIGN[k]
-    ef_copy(sgm, len(EF_TAG_SIGN), cm, 3, 274)
-    sg0, sg1 = fo_hash(sgm, len(EF_TAG_SIGN) + 274)
+    ef_copy(sgm, len(EF_TAG_SIGN), cm, 3, 306)
+    sg0, sg1 = fo_hash(sgm, len(EF_TAG_SIGN) + 306)
     ky = StackBuf(4)
     for k in unroll(0, 4):
         ky[k] = ef_cell(cm, 181 + 16 * k)
     sb = fx_srcbuf(3116)
     sx_verify(ky[0], ky[1], ky[2], ky[3], sg0, sg1, sb * GEN ** 3)
 
-    # ---- the claim's id: I = the entry tag || the claim, 49 chunks. Its own cells are the tag and the claim's
+    # ---- the claim's id: I = the entry tag || the claim, 50 chunks. Its own cells are the tag and the claim's
     # bytes before the signature (the head's from its byte 112: I's byte 32 on), zero under the signature, which
-    # runs from I's byte EF_S1_AT - 80 to its end and is read in place (fx_hash1): im holds chunk 0 and chunk 48.
+    # runs from I's byte EF_S1_AT - 80 to its end and is read in place (fx_hash1): im holds chunk 0 and chunk 49.
     for k in unroll(0, len(EF_TAG_ENTRY)):
         ip[GEN ** (0 + k)] = EF_TAG_ENTRY[k]
     ef_copy(ip, 26, cm, 0, 6)
@@ -367,9 +374,11 @@ def ef_carry(step, sd0, sd1, carry):
     for c in unroll(64, 128):
         im[GEN ** c] = 0
     fx_hash1(im, ich, ct, EF_S1_AT - 80 + 49856, sb, EF_S1_AT - 80, 3116)
+    # BLAKE3's tree over 50 chunks: 32 | (16 | (1 | 1)).
     ia = ef_subtree(ich, 0, 5)
     ibt = ef_subtree(ich, 32, 4)
-    ir = ef_parent(ibt[0], ibt[1], ich[GEN ** 96], ich[GEN ** 97], 0)
+    ic = ef_parent(ich[GEN ** 96], ich[GEN ** 97], ich[GEN ** 98], ich[GEN ** 99], 0)
+    ir = ef_parent(ibt[0], ibt[1], ic[0], ic[1], 0)
     cid = ef_parent(ia[0], ia[1], ir[0], ir[1], 1)
 
     # ---- what stays owed, as a list of facts.

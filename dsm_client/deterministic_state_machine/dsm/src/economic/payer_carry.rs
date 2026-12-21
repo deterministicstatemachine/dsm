@@ -58,9 +58,10 @@ pub const CARRY_RECORD_MAGIC: &[u8] = b"DSM/economic-proof/carry-record/v2";
 /// The economic engine's version: its own, apart from beta's vault engine.
 pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// The economic program (the narrowed carry's) under the economic engine: the
-/// Fiat-Shamir digest of its bytecode. Re-pinned from e2991da8... after the
-/// third program was removed.
-pub const ECON_PROGRAM_IV: &str = "a244922e7233b121c36a79cfc811c90056f53c57dcb2477d83b4d1ba0d3bd833";
+/// Fiat-Shamir digest of its bytecode. Re-pinned from a244922e... for the
+/// schema-3 claim (field 10, `parent_claim_ref`), which the merge checks is
+/// the step's claim before.
+pub const ECON_PROGRAM_IV: &str = "559f564a60480b34b78511e1a56a465e3d1e28d05d6543fc9264a782b969cd99";
 /// Why a payer's carry is refused. Each is a refusal: the step is not
 /// accepted through that carry, and nothing accepts it without one.
 #[derive(Debug, Clone, PartialEq, Eq)]

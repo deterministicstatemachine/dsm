@@ -105,7 +105,7 @@ fn debit_slot(r: &Row, history: &D32) -> (Slot, Owed) {
         step.claim.device,
         root_prev,
         step.witness.root,
-        parent("claim"),
+        step.claim.parent_claim_ref,
         parent("proof"),
         step.successor.operation_digest,
         step.manifest.witness_addr,

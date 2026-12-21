@@ -139,7 +139,7 @@ pub fn recover(
         return Ok(None);
     };
     let (q, root, claim_ref) = match head {
-        AdmittedEconomicPosition::SingleRoot { economic_position, economic_root, claim_ref } => {
+        AdmittedEconomicPosition::SingleRoot { economic_position, economic_root, claim_ref, .. } => {
             (*economic_position, *economic_root, *claim_ref)
         }
         AdmittedEconomicPosition::ResolvedSofi { economic_position, .. } => {

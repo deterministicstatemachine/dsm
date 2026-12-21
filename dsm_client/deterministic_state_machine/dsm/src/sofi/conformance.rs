@@ -1169,6 +1169,7 @@ mod tests {
             SIG_ALG,
             pk,
             crate::sofi::validation::fixtures::TRADER_ATT_A,
+            crate::economic::lineage::activation_parent(),
         )
         .unwrap();
         crate::economic::claim_envelope::sign_economic_root_claim(&body, sk).unwrap()

@@ -287,8 +287,9 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
             own_econ[GEN ** 37] = 0
             ec_act = ec_out[GEN ** 24]
             if ec_act == 1:
-                own_econ[GEN ** 12] = 0
-                own_econ[GEN ** 13] = 0
+                # A first step's claim before: Core's activation parent, which its claim's field 10 names.
+                own_econ[GEN ** 12] = EF_ACT_PARENT0
+                own_econ[GEN ** 13] = EF_ACT_PARENT1
                 own_econ[GEN ** 14] = ec_out[GEN ** 22]
                 own_econ[GEN ** 15] = ec_out[GEN ** 23]
                 own_econ[GEN ** 20] = 0

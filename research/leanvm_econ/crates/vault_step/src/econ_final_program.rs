@@ -16,10 +16,10 @@ const TAG_DEVID: &[u8] = b"DSM/devid";
 pub const SLOT_CELLS: usize = 38;
 pub type Slot = [F128; SLOT_CELLS];
 /// The claim's length the program is written for: a single-root claim with a SPHINCS+-256f signature.
-pub const CLAIM_BYTES: usize = 50_137;
+pub const CLAIM_BYTES: usize = 50_169;
 /// The member id length the program is written for (the tail's lengths are fixed for it).
 pub const MEMBER_LEN: usize = 10;
-const PREFIX: usize = 294;
+const PREFIX: usize = 326;
 
 fn list<T: ToString>(v: impl IntoIterator<Item = T>) -> String {
     let v: Vec<String> = v.into_iter().map(|x| x.to_string()).collect();
@@ -555,7 +555,7 @@ pub const SUCCESSOR_SIG_AT: usize = 50_247;
 pub const FAUCET_SUCCESSOR_SIG_AT: usize = 221;
 pub const RELEASE_SIG_AT: usize = 152_012;
 pub const RELEASE_ENTRY_SIG_AT: usize = 102_152;
-pub const CLAIM_SIG_AT: usize = 281;
+pub const CLAIM_SIG_AT: usize = 313;
 
 /// The signature at `at` of `bytes`.
 fn at_sig(bytes: &[u8], at: usize) -> &[u8] {
@@ -1458,6 +1458,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
     let [f0, f1] = cells(&crate::reference::h(crate::facts::TAG_FAUCET_SUCCESSOR, &[]));
     let [r0, r1] = cells(&crate::reference::h(crate::facts::TAG_RELEASE_FACT, &[]));
     let [n0, n1] = cells(&crate::facts::network(crate::facts::NETWORK));
+    let [ap0, ap1] = cells(&crate::econ::activation_parent());
     let [cs0, cs1] = cells(&crate::reference::h(crate::facts::TAG_CREDIT_SUCCESSOR, &[]));
     let [so0, so1] = cells(&crate::reference::h(crate::credit_facts::TAG_SOURCE_FACT, &[]));
     let [cr0, cr1] = cells(&crate::reference::h(crate::facts::TAG_CREATE_SUCCESSOR, &[]));
@@ -1484,6 +1485,8 @@ pub fn placeholders() -> BTreeMap<String, String> {
         ("FX_KREL1", r1),
         ("FX_NET0", n0),
         ("FX_NET1", n1),
+        ("EF_ACT_PARENT0", ap0),
+        ("EF_ACT_PARENT1", ap1),
         ("FX_KCSUCC0", cs0),
         ("FX_KCSUCC1", cs1),
         ("FX_KSRC0", so0),
@@ -1697,7 +1700,7 @@ pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblin
     );
     // S1, verified in the claim's own bytes: the key and the signing digest of the body as the program reads them.
     let key: [u8; crate::spx::PK_BYTES] = claim[181..245].try_into().expect("the claim's key");
-    s.spx(&key, &crate::reference::h(crate::econ::TAG_ROOT_CLAIM_SIGN, &[&claim[3..277]]), at_sig(claim, CLAIM_SIG_AT));
+    s.spx(&key, &crate::reference::h(crate::econ::TAG_ROOT_CLAIM_SIGN, &[&claim[3..309]]), at_sig(claim, CLAIM_SIG_AT));
     let inherit = match crate::econ::claim(claim) {
         Ok((decoded, _)) => inherits(step, owed, &decoded),
         Err(_) => false,

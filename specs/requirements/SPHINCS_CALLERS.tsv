@@ -269,12 +269,12 @@ dsm_client/deterministic_state_machine/dsm/src/dlv/vault_state_anchor_v3.rs	45	u
 dsm_client/deterministic_state_machine/dsm/src/dlv/vault_state_anchor_v3.rs	52	/// (`RecoveryAuthorityAnchor` passes its digest straight to `sphincs_sign`).
 dsm_client/deterministic_state_machine/dsm/src/dlv/vault_state_anchor_v3.rs	82	let signature = sphincs_sign(secret_key, &digest)?;
 dsm_client/deterministic_state_machine/dsm/src/dlv/vault_state_anchor_v3.rs	100	let ok = sphincs_verify(&anchor.candidate_public_key, &digest, &anchor.signature)?;
-dsm_client/deterministic_state_machine/dsm/src/economic/claim_envelope.rs	184	let signature = crate::crypto::sphincs::sphincs_sign(claimant_secret_key, &digest)
-dsm_client/deterministic_state_machine/dsm/src/economic/claim_envelope.rs	245	let ok = crate::crypto::sphincs::sphincs_verify(
-dsm_client/deterministic_state_machine/dsm/src/economic/claim_envelope.rs	459	let (pk, sk) = crate::crypto::sphincs::generate_sphincs_keypair()?;
-dsm_client/deterministic_state_machine/dsm/src/economic/claim_envelope.rs	538	let signature = crate::crypto::sphincs::sphincs_sign(
-dsm_client/deterministic_state_machine/dsm/src/economic/claim_envelope.rs	835	let mut signature = crate::crypto::sphincs::sphincs_sign(
-dsm_client/deterministic_state_machine/dsm/src/economic/claim_envelope.rs	923	let (_, other_sk) = crate::crypto::sphincs::generate_sphincs_keypair().unwrap();
+dsm_client/deterministic_state_machine/dsm/src/economic/claim_envelope.rs	186	let signature = crate::crypto::sphincs::sphincs_sign(claimant_secret_key, &digest)
+dsm_client/deterministic_state_machine/dsm/src/economic/claim_envelope.rs	247	let ok = crate::crypto::sphincs::sphincs_verify(
+dsm_client/deterministic_state_machine/dsm/src/economic/claim_envelope.rs	461	let (pk, sk) = crate::crypto::sphincs::generate_sphincs_keypair()?;
+dsm_client/deterministic_state_machine/dsm/src/economic/claim_envelope.rs	540	let signature = crate::crypto::sphincs::sphincs_sign(
+dsm_client/deterministic_state_machine/dsm/src/economic/claim_envelope.rs	838	let mut signature = crate::crypto::sphincs::sphincs_sign(
+dsm_client/deterministic_state_machine/dsm/src/economic/claim_envelope.rs	926	let (_, other_sk) = crate::crypto::sphincs::generate_sphincs_keypair().unwrap();
 dsm_client/deterministic_state_machine/dsm/src/economic/native_reserve.rs	927	let signature = crate::crypto::sphincs::sphincs_sign(secret_key, &digest)
 dsm_client/deterministic_state_machine/dsm/src/economic/native_reserve.rs	963	let ok = crate::crypto::sphincs::sphincs_verify(body.signer(), &digest, &env.signature)
 dsm_client/deterministic_state_machine/dsm/src/economic/peer_acceptance.rs	43	use crate::crypto::sphincs::sphincs_verify;
@@ -292,7 +292,7 @@ dsm_client/deterministic_state_machine/dsm/src/owned_cell.rs	246	write_signature
 dsm_client/deterministic_state_machine/dsm/src/owned_cell.rs	383	if sphincs_verify(public_key, target, signature)
 dsm_client/deterministic_state_machine/dsm/src/owned_cell.rs	550	use crate::crypto::sphincs::generate_keypair_from_seed;
 dsm_client/deterministic_state_machine/dsm/src/owned_cell.rs	598	write_signature: sphincs_sign(&stranger.secret_key, &target).expect("signed"),
-dsm_client/deterministic_state_machine/dsm/src/owned_cell.rs	991	let f_signature = crate::crypto::sphincs::sphincs_sign(
+dsm_client/deterministic_state_machine/dsm/src/owned_cell.rs	993	let f_signature = crate::crypto::sphincs::sphincs_sign(
 dsm_client/deterministic_state_machine/dsm/src/recovery/activation.rs	220	use crate::crypto::sphincs::{generate_keypair_from_seed, SphincsVariant};
 dsm_client/deterministic_state_machine/dsm/src/recovery/activation.rs	230	let kp = generate_keypair_from_seed(SphincsVariant::SPX256f, &[0x42; 32]).expect("kp");
 dsm_client/deterministic_state_machine/dsm/src/recovery/assembly.rs	303	use crate::crypto::sphincs::{generate_keypair_from_seed, sphincs_sign, SphincsVariant};
@@ -358,9 +358,9 @@ dsm_client/deterministic_state_machine/dsm/src/sofi/computed.rs	1215	use crate::
 dsm_client/deterministic_state_machine/dsm/src/sofi/computed.rs	1389	let kp = generate_keypair_from_seed(SphincsVariant::SPX256f, &[seed; 32]).expect("keypair");
 dsm_client/deterministic_state_machine/dsm/src/sofi/conformance.rs	765	use crate::crypto::sphincs::{generate_sphincs_keypair, sphincs_sign};
 dsm_client/deterministic_state_machine/dsm/src/sofi/conformance.rs	838	sphincs_sign(sk(), &derive::fulfillment_signing_digest(f)).unwrap()
-dsm_client/deterministic_state_machine/dsm/src/sofi/conformance.rs	1233	let f_sig = sphincs_sign(sk, &derive::fulfillment_signing_digest(&fulfillment)).unwrap();
-dsm_client/deterministic_state_machine/dsm/src/sofi/conformance.rs	1506	&sphincs_sign(sk(), &precommit_id(&r.precommit)).unwrap(),
-dsm_client/deterministic_state_machine/dsm/src/sofi/conformance.rs	1520	let other_sig = sphincs_sign(&other_sk, &derive::fulfillment_signing_digest(&f)).unwrap();
+dsm_client/deterministic_state_machine/dsm/src/sofi/conformance.rs	1234	let f_sig = sphincs_sign(sk, &derive::fulfillment_signing_digest(&fulfillment)).unwrap();
+dsm_client/deterministic_state_machine/dsm/src/sofi/conformance.rs	1507	&sphincs_sign(sk(), &precommit_id(&r.precommit)).unwrap(),
+dsm_client/deterministic_state_machine/dsm/src/sofi/conformance.rs	1521	let other_sig = sphincs_sign(&other_sk, &derive::fulfillment_signing_digest(&f)).unwrap();
 dsm_client/deterministic_state_machine/dsm/src/sofi/escrow.rs	135	let signature = crate::crypto::sphincs::sphincs_sign(secret_key, &digest)?;
 dsm_client/deterministic_state_machine/dsm/src/sofi/escrow.rs	553	use crate::crypto::sphincs::{generate_keypair_from_seed, SphincsVariant};
 dsm_client/deterministic_state_machine/dsm/src/sofi/escrow.rs	560	let kp = generate_keypair_from_seed(SphincsVariant::SPX256f, &[seed; 32]).expect("keypair");
@@ -368,8 +368,8 @@ dsm_client/deterministic_state_machine/dsm/src/sofi/exercise.rs	830	crate::crypt
 dsm_client/deterministic_state_machine/dsm/src/sofi/exercise.rs	1025	use crate::crypto::sphincs::generate_sphincs_keypair;
 dsm_client/deterministic_state_machine/dsm/src/sofi/exercise.rs	1206	let (other_pk, other_sk) = crate::crypto::sphincs::generate_sphincs_keypair().unwrap();
 dsm_client/deterministic_state_machine/dsm/src/sofi/exercise.rs	1217	let foreign_sig = crate::crypto::sphincs::sphincs_sign(
-dsm_client/deterministic_state_machine/dsm/src/sofi/lineage.rs	2739	build(crate::crypto::sphincs::sphincs_sign(&trader_keys().1, &signing).unwrap());
-dsm_client/deterministic_state_machine/dsm/src/sofi/lineage.rs	3121	build(crate::crypto::sphincs::sphincs_sign(&trader_keys().1, &signing).unwrap());
+dsm_client/deterministic_state_machine/dsm/src/sofi/lineage.rs	2755	build(crate::crypto::sphincs::sphincs_sign(&trader_keys().1, &signing).unwrap());
+dsm_client/deterministic_state_machine/dsm/src/sofi/lineage.rs	3137	build(crate::crypto::sphincs::sphincs_sign(&trader_keys().1, &signing).unwrap());
 dsm_client/deterministic_state_machine/dsm/src/sofi/publication.rs	523	crate::crypto::sphincs::sphincs_sign(&trader_keys().1, &digest).unwrap()
 dsm_client/deterministic_state_machine/dsm/src/sofi/publication.rs	760	let (_, other_sk) = crate::crypto::sphincs::generate_sphincs_keypair().unwrap();
 dsm_client/deterministic_state_machine/dsm/src/sofi/publication.rs	763	signature: &crate::crypto::sphincs::sphincs_sign(
@@ -397,19 +397,19 @@ dsm_client/deterministic_state_machine/dsm/src/sofi/signature.rs	687	let signatu
 dsm_client/deterministic_state_machine/dsm/src/sofi/signature.rs	805	let sig = sphincs_sign(&sk, &derive::fulfillment_signing_digest(&f_naming_it)).unwrap();
 dsm_client/deterministic_state_machine/dsm/src/sofi/signature.rs	829	sphincs_sign(&other_sk, &derive::fulfillment_signing_digest(&g_naming)).unwrap();
 dsm_client/deterministic_state_machine/dsm/src/sofi/validation.rs	2936	let signature = crate::crypto::sphincs::sphincs_sign(
-dsm_client/deterministic_state_machine/dsm/src/sofi/validation.rs	3060	KEYS.get_or_init(|| crate::crypto::sphincs::generate_sphincs_keypair().expect("keypair"))
-dsm_client/deterministic_state_machine/dsm/src/sofi/validation.rs	3155	let signature = crate::crypto::sphincs::sphincs_sign(
-dsm_client/deterministic_state_machine/dsm/src/sofi/validation.rs	6102	let (other_pk, other_sk) = crate::crypto::sphincs::generate_sphincs_keypair().unwrap();
-dsm_client/deterministic_state_machine/dsm/src/sofi/validation.rs	6107	signature: &crate::crypto::sphincs::sphincs_sign(
-dsm_client/deterministic_state_machine/dsm/src/sofi/validation.rs	6139	signature: &crate::crypto::sphincs::sphincs_sign(
+dsm_client/deterministic_state_machine/dsm/src/sofi/validation.rs	3061	KEYS.get_or_init(|| crate::crypto::sphincs::generate_sphincs_keypair().expect("keypair"))
+dsm_client/deterministic_state_machine/dsm/src/sofi/validation.rs	3156	let signature = crate::crypto::sphincs::sphincs_sign(
+dsm_client/deterministic_state_machine/dsm/src/sofi/validation.rs	6104	let (other_pk, other_sk) = crate::crypto::sphincs::generate_sphincs_keypair().unwrap();
+dsm_client/deterministic_state_machine/dsm/src/sofi/validation.rs	6109	signature: &crate::crypto::sphincs::sphincs_sign(
+dsm_client/deterministic_state_machine/dsm/src/sofi/validation.rs	6141	signature: &crate::crypto::sphincs::sphincs_sign(
 dsm_client/deterministic_state_machine/dsm/src/types/crypto_error.rs	17	/// Name of the cryptographic operation that failed (e.g., "blake3_hash", "sphincs_sign").
 dsm_client/deterministic_state_machine/dsm/src/types/crypto_error.rs	56	operation: "sphincs_sign".into(),
 dsm_client/deterministic_state_machine/dsm/src/types/crypto_error.rs	62	"CryptoError [sphincs_sign]: sign failed (source: invalid key material)"
-dsm_client/deterministic_state_machine/dsm/src/types/device_state.rs	5290	use crate::crypto::sphincs::{generate_sphincs_keypair, sphincs_sign};
-dsm_client/deterministic_state_machine/dsm/src/types/device_state.rs	5326	let over_the_operation = sphincs_sign(
-dsm_client/deterministic_state_machine/dsm/src/types/device_state.rs	5347	let signed = sphincs_sign(&sk, &derive::setup_signing_digest(&body)).unwrap();
-dsm_client/deterministic_state_machine/dsm/src/types/device_state.rs	5498	use crate::crypto::sphincs::sphincs_sign;
-dsm_client/deterministic_state_machine/dsm/src/types/device_state.rs	5514	let sign = |message: &[u8]| sphincs_sign(&keys.secret_key, message).expect("signs");
+dsm_client/deterministic_state_machine/dsm/src/types/device_state.rs	5291	use crate::crypto::sphincs::{generate_sphincs_keypair, sphincs_sign};
+dsm_client/deterministic_state_machine/dsm/src/types/device_state.rs	5327	let over_the_operation = sphincs_sign(
+dsm_client/deterministic_state_machine/dsm/src/types/device_state.rs	5348	let signed = sphincs_sign(&sk, &derive::setup_signing_digest(&body)).unwrap();
+dsm_client/deterministic_state_machine/dsm/src/types/device_state.rs	5499	use crate::crypto::sphincs::sphincs_sign;
+dsm_client/deterministic_state_machine/dsm/src/types/device_state.rs	5515	let sign = |message: &[u8]| sphincs_sign(&keys.secret_key, message).expect("signs");
 dsm_client/deterministic_state_machine/dsm/src/types/offline_chain.rs	175	crate::crypto::sphincs::verify(
 dsm_client/deterministic_state_machine/dsm/src/types/offline_chain.rs	176	crate::crypto::sphincs::SphincsVariant::SPX128f,
 dsm_client/deterministic_state_machine/dsm/src/types/offline_chain.rs	958	let kp = crate::crypto::sphincs::generate_keypair_from_seed(
@@ -471,22 +471,22 @@ dsm_client/deterministic_state_machine/dsm/src/wallet_backup.rs	408	use crate::c
 dsm_client/deterministic_state_machine/dsm/tests/authority_resolver_obligations.rs	25	use dsm::crypto::sphincs::sphincs_sign;
 dsm_client/deterministic_state_machine/dsm/tests/authority_resolver_obligations.rs	55	grk_signature: sphincs_sign(&grk.secret_key, &msg).expect("fixture"),
 dsm_client/deterministic_state_machine/dsm/tests/authority_resolver_obligations.rs	63	delegate_signature: sphincs_sign(&key.secret_key, &msg).expect("fixture"),
-dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	723	dsm::crypto::sphincs::generate_sphincs_keypair().expect("another trader's keypair")
-dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1392	fn spx(variant: dsm::crypto::sphincs::SphincsVariant, seed: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
-dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1394	dsm::crypto::sphincs::generate_keypair_from_seed(variant, seed).expect("a keypair");
-dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1400	Ok(spx(dsm::crypto::sphincs::SphincsVariant::SPX128f, seed))
-dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1403	Ok(dsm::crypto::sphincs::sign(
-dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1404	dsm::crypto::sphincs::SphincsVariant::SPX128f,
-dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1412	dsm::crypto::sphincs::verify(dsm::crypto::sphincs::SphincsVariant::SPX128f, pk, digest, sig),
-dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1418	dsm::crypto::sphincs::verify(dsm::crypto::sphincs::SphincsVariant::SPX256f, pk_on, digest, sig),
-dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1423	Ok(spx(dsm::crypto::sphincs::SphincsVariant::SPX256f, seed))
-dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1426	Ok(dsm::crypto::sphincs::sign(
-dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1427	dsm::crypto::sphincs::SphincsVariant::SPX256f,
-dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1534	let signature = dsm::crypto::sphincs::sign(
-dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1535	dsm::crypto::sphincs::SphincsVariant::SPX256f,
-dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	2170	&dsm::crypto::sphincs::sphincs_sign(&sk, &canonical).expect("signs"),
+dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	740	dsm::crypto::sphincs::generate_sphincs_keypair().expect("another trader's keypair")
+dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1485	fn spx(variant: dsm::crypto::sphincs::SphincsVariant, seed: &[u8; 32]) -> (Vec<u8>, Vec<u8>) {
+dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1487	dsm::crypto::sphincs::generate_keypair_from_seed(variant, seed).expect("a keypair");
+dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1493	Ok(spx(dsm::crypto::sphincs::SphincsVariant::SPX128f, seed))
+dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1496	Ok(dsm::crypto::sphincs::sign(
+dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1497	dsm::crypto::sphincs::SphincsVariant::SPX128f,
+dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1505	dsm::crypto::sphincs::verify(dsm::crypto::sphincs::SphincsVariant::SPX128f, pk, digest, sig),
+dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1511	dsm::crypto::sphincs::verify(dsm::crypto::sphincs::SphincsVariant::SPX256f, pk_on, digest, sig),
+dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1516	Ok(spx(dsm::crypto::sphincs::SphincsVariant::SPX256f, seed))
+dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1519	Ok(dsm::crypto::sphincs::sign(
+dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1520	dsm::crypto::sphincs::SphincsVariant::SPX256f,
+dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1627	let signature = dsm::crypto::sphincs::sign(
+dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	1628	dsm::crypto::sphincs::SphincsVariant::SPX256f,
+dsm_client/deterministic_state_machine/dsm/tests/economic_admission_lifecycle.rs	2269	&dsm::crypto::sphincs::sphincs_sign(&sk, &canonical).expect("signs"),
 dsm_client/deterministic_state_machine/dsm/tests/economic_lineage_register.rs	164	dsm::crypto::sphincs::generate_sphincs_keypair().expect("keypair")
-dsm_client/deterministic_state_machine/dsm/tests/economic_lineage_register.rs	288	let (pk, sk) = dsm::crypto::sphincs::generate_sphincs_keypair().expect("a keypair");
+dsm_client/deterministic_state_machine/dsm/tests/economic_lineage_register.rs	289	let (pk, sk) = dsm::crypto::sphincs::generate_sphincs_keypair().expect("a keypair");
 dsm_client/deterministic_state_machine/dsm/tests/economic_peer_evidence.rs	12	use dsm::crypto::sphincs::{generate_sphincs_keypair, sphincs_sign};
 dsm_client/deterministic_state_machine/dsm/tests/economic_peer_evidence.rs	232	receipt.sig_a = sphincs_sign(&ek_sk_a, &a_target).unwrap();
 dsm_client/deterministic_state_machine/dsm/tests/economic_peer_evidence.rs	236	signature: sphincs_sign(&sender_ak_sk, &transfer_bytes).unwrap(),
@@ -539,7 +539,7 @@ dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/cert_resync_flow.rs	
 dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/cert_resync_flow.rs	1892	new_key: dsm::crypto::sphincs::generate_sphincs_keypair()
 dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/connect_e2e_tests.rs	926	dsm::crypto::sphincs::generate_keypair(dsm::crypto::sphincs::SphincsVariant::SPX256f)
 dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/connect_e2e_tests.rs	930	signature: dsm::crypto::sphincs::sphincs_sign(
-dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/counterfeit_acceptance_tests.rs	439	let signature = dsm::crypto::sphincs::sphincs_sign(
+dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/counterfeit_acceptance_tests.rs	440	let signature = dsm::crypto::sphincs::sphincs_sign(
 dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/first_inbox_e2e_tests.rs	17	use dsm::crypto::sphincs::{generate_keypair_from_seed, SphincsVariant};
 dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/first_inbox_e2e_tests.rs	60	let own_key = generate_keypair_from_seed(SphincsVariant::SPX256f, &[0x66; 32])
 dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/node_e2e_tests.rs	1724	dsm::crypto::sphincs::sphincs_sign(&sk, &derive::fulfillment_signing_digest(&fulfillment))
@@ -551,8 +551,8 @@ dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/node_e2e_tests.rs	39
 dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/node_e2e_tests.rs	4296	dsm::crypto::sphincs::sphincs_sign(&secret_key, &derive::fulfillment_signing_digest(&f_a))
 dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/node_e2e_tests.rs	5357	let signature = dsm::crypto::sphincs::sphincs_sign(
 dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/node_e2e_tests.rs	7563	let m_lock = dsm::crypto::sphincs::generate_keypair_from_seed(
-dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/node_e2e_tests.rs	8135	signature: &dsm::crypto::sphincs::sphincs_sign(
-dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/node_e2e_tests.rs	8447	let signature = dsm::crypto::sphincs::sphincs_sign(
+dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/node_e2e_tests.rs	8136	signature: &dsm::crypto::sphincs::sphincs_sign(
+dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/node_e2e_tests.rs	8448	let signature = dsm::crypto::sphincs::sphincs_sign(
 dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/recipient_dispatch.rs	1179	let signature = dsm::crypto::sphincs::sphincs_sign(&a_secret, &canonical).expect("A signs");
 dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/recipient_dispatch.rs	1779	let signature = dsm::crypto::sphincs::sphincs_sign(
 dsm_client/deterministic_state_machine/dsm_sdk/src/handlers/relationship_finalized.rs	193	let foreign_sk = dsm::crypto::sphincs::generate_sphincs_keypair()
@@ -587,10 +587,10 @@ dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/connect/pinned_tls.rs	488
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/connect/pinned_tls.rs	491	signature: dsm::crypto::sphincs::sphincs_sign(&sk, &body).expect("a signature"),
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/connect/signed.rs	19	dsm::crypto::sphincs::sphincs_sign(&sk, &statement(kind, body))
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/connect/wager.rs	184	dsm::crypto::sphincs::generate_sphincs_keypair().expect("a SPHINCS+ key pair");
-dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/core_sdk.rs	1653	let sig = dsm::crypto::sphincs::sphincs_sign(&sk, &payload).map_err(|e| {
-dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/core_sdk.rs	3519	let signature = dsm::crypto::sphincs::sphincs_sign(&secret, &digest)?;
-dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/core_sdk.rs	3604	let signature = dsm::crypto::sphincs::sphincs_sign(&secret, &digest)?;
-dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/core_sdk.rs	3811	let signature = dsm::crypto::sphincs::sphincs_sign(&secret, &digest)?;
+dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/core_sdk.rs	1655	let sig = dsm::crypto::sphincs::sphincs_sign(&sk, &payload).map_err(|e| {
+dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/core_sdk.rs	3521	let signature = dsm::crypto::sphincs::sphincs_sign(&secret, &digest)?;
+dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/core_sdk.rs	3606	let signature = dsm::crypto::sphincs::sphincs_sign(&secret, &digest)?;
+dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/core_sdk.rs	3813	let signature = dsm::crypto::sphincs::sphincs_sign(&secret, &digest)?;
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/email_receipts.rs	127	request.signature = dsm::crypto::sphincs::sphincs_sign(&sk, &signing_digest(&request))
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/email_receipts.rs	293	dsm::crypto::sphincs::sphincs_verify(
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/identity_presentation.rs	45	use dsm::crypto::sphincs::sphincs_sign;
@@ -619,7 +619,7 @@ dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/recovery_sdk.rs	316	let k
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/recovery_sdk.rs	317	dsm::crypto::sphincs::SphincsVariant::SPX256f,
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/recovery_sdk.rs	1924	let authority = dsm::crypto::sphincs::generate_keypair_from_seed(
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/recovery_sdk.rs	1925	dsm::crypto::sphincs::SphincsVariant::SPX256f,
-dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/route_seats.rs	2084	signature: &dsm::crypto::sphincs::sphincs_sign(
+dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/route_seats.rs	2085	signature: &dsm::crypto::sphincs::sphincs_sign(
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/sofi_flow.rs	230	dsm::crypto::sphincs::sphincs_sign(&secret_key, message)
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/token_sdk.rs	450	dsm::crypto::sphincs::sphincs_sign(&signing_key, &payload).map_err(|e| {
 dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/wallet_sdk.rs	597	dsm::crypto::sphincs::sphincs_sign(&private_key, payload).map_err(|e| {

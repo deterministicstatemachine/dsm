@@ -588,7 +588,22 @@ fn registered_naming(
     post_root: [u8; 32],
     manifest_addr: [u8; 32],
 ) -> RegisteredEconomicRoot {
-    registered_for_trader(g(), trader(), atta(), position, post_root, manifest_addr)
+    registered_naming_parent(
+        position,
+        post_root,
+        manifest_addr,
+        dsm::economic::lineage::activation_parent(),
+    )
+}
+
+/// A registered root whose signed claim names `parent` as the claim before it.
+fn registered_naming_parent(
+    position: u64,
+    post_root: [u8; 32],
+    manifest_addr: [u8; 32],
+    parent: [u8; 32],
+) -> RegisteredEconomicRoot {
+    registered_for_trader(g(), trader(), atta(), position, post_root, manifest_addr, parent)
 }
 
 /// A registered root of the trader `(genesis, derive_devid(pk, att_a))`,
@@ -600,6 +615,7 @@ fn registered_for_trader(
     position: u64,
     post_root: [u8; 32],
     manifest_addr: [u8; 32],
+    parent: [u8; 32],
 ) -> RegisteredEconomicRoot {
     let (pk, sk) = signer;
     let body = dsm::economic::claim::EconomicRootClaimBody::new(
@@ -612,6 +628,7 @@ fn registered_for_trader(
         dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
         pk,
         att_a,
+        parent,
     )
     .expect("a claim body");
     let envelope =
@@ -723,7 +740,15 @@ fn a_registered_claim_of_another_trader_is_refused() {
         dsm::crypto::sphincs::generate_sphincs_keypair().expect("another trader's keypair")
     });
     for (genesis, signer, att_a) in [([0x99; 32], trader(), atta()), (g(), other, [0x98; 32])] {
-        let foreign = registered_for_trader(genesis, signer, att_a, 1, fx.post_root, addr);
+        let foreign = registered_for_trader(
+            genesis,
+            signer,
+            att_a,
+            1,
+            fx.post_root,
+            addr,
+            dsm::economic::lineage::activation_parent(),
+        );
         assert!(matches!(
             run(&fx, &foreign, &manifest, &fx.witness, &accepted),
             Err(EconomicValidationError::RegisteredClaimNamesAnotherTrader)
@@ -842,6 +867,74 @@ fn the_manifest_must_name_the_substrate_evidence_actually_used() {
     match run(&fx, &registered, &wrong_kind, &fx.witness, &accepted) {
         Err(EconomicValidationError::SubstrateKindMismatch) => {}
         other => panic!("a substrate kind mismatch must be refused, got {other:?}"),
+    }
+}
+
+/// The rolling commitment (claim schema 3): a claim whose signed body names
+/// any parent other than the exact claim holding the predecessor's root cell
+/// is refused, here at position 1, whose parent is the activation root's
+/// [`activation_parent`](dsm::economic::lineage::activation_parent). An
+/// earlier real claim substituted for it is refused as any other digest is.
+#[test]
+fn a_claim_naming_another_parent_is_refused() {
+    let fx = faucet_fixture(1);
+    let manifest = manifest_for(&fx.op, &fx.witness);
+    let accepted = accepted_for(&fx.op);
+    let addr = manifest.addr().expect("addressable");
+    let another_claim = registered_naming(1, [0x5B; 32], [0x5C; 32]).claim_entry();
+    for (why, named) in [("an arbitrary digest", [0x5A; 32]), ("another real claim", another_claim)] {
+        let registered = registered_naming_parent(1, fx.post_root, addr, named);
+        assert_eq!(registered.parent_claim_ref(), named);
+        match run(&fx, &registered, &manifest, &fx.witness, &accepted) {
+            Err(EconomicValidationError::ParentClaimIsNotThePredecessors {
+                predecessor,
+                named: refused,
+            }) => {
+                assert_eq!(predecessor, dsm::economic::lineage::activation_parent(), "{why}");
+                assert_eq!(refused, named, "{why}");
+            }
+            other => panic!("a claim naming {why} as its parent must be refused, got {other:?}"),
+        }
+    }
+    // The honest parent validates, and the claim at position 1 is what the
+    // next claim must name.
+    let registered = registered_naming_parent(
+        1,
+        fx.post_root,
+        addr,
+        dsm::economic::lineage::activation_parent(),
+    );
+    let advanced = run(&fx, &registered, &manifest, &fx.witness, &accepted).expect("validates");
+    assert_eq!(advanced.root.claim_entry(), registered.claim_entry());
+}
+
+/// A claim body without its parent field is no schema-3 claim: it does not
+/// decode.
+#[test]
+fn a_claim_body_without_its_parent_does_not_decode() {
+    let registered_body = dsm::economic::claim::EconomicRootClaimBody::new(
+        g(),
+        *dev(),
+        1,
+        [0x5D; 32],
+        [0x5E; 32],
+        canonical_set_id(),
+        dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
+        &trader().0,
+        atta(),
+        dsm::economic::lineage::activation_parent(),
+    )
+    .expect("a claim body");
+    let bytes = registered_body.encode().expect("encodable");
+    assert_eq!(
+        dsm::economic::claim_envelope::decode_economic_root_claim_body(&bytes)
+            .expect("the whole body decodes"),
+        registered_body
+    );
+    match dsm::economic::claim_envelope::decode_economic_root_claim_body(&bytes[..bytes.len() - 32])
+    {
+        Err(dsm::ccb::decode::DecodeError::Truncated) => {}
+        other => panic!("a body without field 10 must be refused as truncated, got {other:?}"),
     }
 }
 
@@ -1636,7 +1729,12 @@ fn validate_boundary(
         witness.derived_provenance_index(),
     )
     .expect("valid manifest");
-    let registered = registered_for(&manifest, position, witness.post_economic_root);
+    let registered = registered_naming_parent(
+        position,
+        witness.post_economic_root,
+        manifest.addr().expect("addressable"),
+        previous.claim_entry(),
+    );
     advance_validated(
         previous,
         &registered,
@@ -2041,6 +2139,7 @@ fn register_vector_with(last: u64, policy_2: Option<dsm::types::operations::Auth
         dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
         &pk,
         atta(),
+        dsm::economic::lineage::activation_parent(),
     )
     .expect("a claim body");
     let first_claim = sign_economic_root_claim(&first_body, &sk).expect("sign");
@@ -2222,6 +2321,7 @@ fn register_vector_with(last: u64, policy_2: Option<dsm::types::operations::Auth
             dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
             &pk,
             atta(),
+            previous.claim_entry(),
         )
         .expect("a claim body");
         let claim = sign_economic_root_claim(&body, &sk).expect("sign");
@@ -2236,6 +2336,46 @@ fn register_vector_with(last: u64, policy_2: Option<dsm::types::operations::Auth
             manifest
         );
         let read_witness = decode_transition_witness(&witness_bytes).expect("decodes");
+        if position == 3 {
+            // The claim two back, a real signed claim of this device, named
+            // as the parent: refused.
+            let stale_body = EconomicRootClaimBody::new(
+                g(),
+                *dev(),
+                position,
+                post_root,
+                manifest.addr().expect("addressable"),
+                canonical_set_id(),
+                dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
+                &pk,
+                atta(),
+                first_registered.claim_entry(),
+            )
+            .expect("a claim body");
+            let stale = RegisteredEconomicRoot::from_verified_single_root(
+                decode_registered_economic_claim(
+                    &sign_economic_root_claim(&stale_body, &sk).expect("sign"),
+                )
+                .expect("decodes")
+                .single_root()
+                .expect("a single-root claim"),
+            );
+            assert!(matches!(
+                advance_validated(
+                    &previous,
+                    &stale,
+                    &manifest,
+                    &read_witness,
+                    &accepted_over(&successor),
+                    &ticket,
+                    &g(),
+                    dev(),
+                    b"dsm-testnet",
+                    &facts.proven_ak,
+                ),
+                Err(EconomicValidationError::ParentClaimIsNotThePredecessors { .. })
+            ));
+        }
         let advanced = advance_validated(
             &previous,
             &registered,

@@ -137,7 +137,7 @@ impl core::fmt::Display for ClaimEnvelopeError {
 
 impl std::error::Error for ClaimEnvelopeError {}
 
-/// Decode an `EconomicRootClaimBody` — class `0x001B`, schema 2, strict.
+/// Decode an `EconomicRootClaimBody` — class `0x001B`, schema 3, strict.
 pub fn decode_economic_root_claim_body(bytes: &[u8]) -> Result<EconomicRootClaimBody, DecodeError> {
     use crate::ccb::decode::{invalid, Cursor};
     let mut c = Cursor { b: bytes, i: 0 };
@@ -152,6 +152,7 @@ pub fn decode_economic_root_claim_body(bytes: &[u8]) -> Result<EconomicRootClaim
     let key_len = c.u32()? as usize;
     let claimant_public_key = c.take(key_len)?.to_vec();
     let claimant_att_a = c.digest32()?;
+    let parent_claim_ref = c.digest32()?;
     if c.i != bytes.len() {
         return Err(DecodeError::TrailingBytes {
             extra: bytes.len() - c.i,
@@ -169,6 +170,7 @@ pub fn decode_economic_root_claim_body(bytes: &[u8]) -> Result<EconomicRootClaim
         signature_alg,
         &claimant_public_key,
         claimant_att_a,
+        parent_claim_ref,
     )
     .map_err(invalid)
 }
@@ -644,6 +646,7 @@ mod tests {
             ALG,
             &signer.pk,
             att_a,
+            crate::economic::lineage::activation_parent(),
         )
         .unwrap()
     }

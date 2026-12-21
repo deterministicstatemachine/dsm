@@ -730,6 +730,7 @@ mod tests {
             let body = EconomicRootClaimBody::new(
                 genesis, trader.devid, 1, root, [0x0F; 32], [0x5E; 32], ALG, &trader.pk,
                 trader.att_a,
+                crate::economic::lineage::activation_parent(),
             )
             .expect("a claim body");
             sign_economic_root_claim(&body, &trader.sk).expect("signed")
@@ -877,6 +878,7 @@ mod tests {
             ALG,
             &trader.pk,
             trader.att_a,
+            crate::economic::lineage::activation_parent(),
         )
         .expect("a claim body");
         let signed = sign_economic_root_claim(&body, &trader.sk).expect("signed");

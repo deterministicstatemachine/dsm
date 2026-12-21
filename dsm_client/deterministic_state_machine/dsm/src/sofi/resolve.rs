@@ -3700,7 +3700,8 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                 NotEstablished::ParentUnresolved { .. }
                 | NotEstablished::AttemptLiveness { .. }
                 | NotEstablished::OutcomeProgramNotRegistered { .. }
-                | NotEstablished::NotThisExercise(..) => {
+                | NotEstablished::NotThisExercise(..)
+                | NotEstablished::NotAHeldClaim(..) => {
                     Unresolved(format!("position {q}: the facts: {why:?}"))
                 }
             })?;
@@ -3797,6 +3798,7 @@ mod tests {
                     economic_position: position,
                     economic_root: [0x77; 32],
                     claim_ref: [0xC7; 32],
+                    claim_entry: crate::economic::lineage::activation_parent(),
                 },
             )
             .expect("an ordinary admitted position")

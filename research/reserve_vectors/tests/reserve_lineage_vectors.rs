@@ -3,9 +3,10 @@
 //! The faucet reserve's lineage, each row built with DSM Core's public API and given Core's verdict.
 //!
 //! Nothing here is under Core: the harness is the one `dsm/tests/economic_acceptance_shapes.rs` uses (an in-memory
-//! store Core's check of a peer reads, `validate_peer_step`), copied, with the reserve's rows added. Core's verdict on
+//! store Core's check of a peer reads, `peer_root_at`), copied, with the reserve's rows added. Core's verdict on
 //! a release is `ReserveLineage::establish` from the lineage before it (decode, both signatures, the entry's own
-//! verification, `release_constructible`); on a claim, `validate_peer_step`; on a release far down the lineage,
+//! verification, `release_constructible`); on a claim, `peer_root_at` (the step from the parent its claim names, DSM
+//! Amendment A14); on a release far down the lineage,
 //! `release_constructible` from the state `NativeReserveState::at_generation` gives.
 //!
 //! ## The vector (`vectors/reserve_lineage.bin`)
@@ -55,8 +56,7 @@ use dsm::economic::native_reserve::{
     NativeReserveReleaseBody, NativeReserveState, ReleaseSource, ReserveLineage, ERA_FAUCET_PAYOUT,
 };
 use dsm::economic::peer_lineage::{
-    validate_peer_step, ConditionalPositionResolver, KeptPeerState, KeptPeerStates, OfflineRecords,
-    PeerEvidenceFetcher, PeerOfflineAccount,
+    peer_root_at, ConditionalPositionResolver, OfflineRecords, PeerEvidenceFetcher, PeerOfflineAccount,
 };
 use dsm::economic::provenance::{PeerLineageFailure, ReserveReleaseWin};
 use dsm::economic::register::{pinned_root_register_members, resolve_root_register_profile, RootCell};
@@ -329,15 +329,33 @@ fn incomplete(why: impl Into<String>) -> PeerLineageFailure {
 }
 
 impl PeerEvidenceFetcher for World {
+    /// What every member holds under `K_root(position)`: the leader's copy of each claim written to a root cell of
+    /// that key, where Core's check looks for the claim it then reads final at the cell routed from the parent the
+    /// claim names (DSM Amendment A14).
     fn register_key_values(
+        &self,
+        genesis: &[u8; 32],
+        device_id: &[u8; 32],
+        position: u64,
+    ) -> Result<Vec<Vec<u8>>, PeerLineageFailure> {
+        let key = dsm::economic::register::economic_root_register_key(genesis, device_id, position);
+        Ok(self
+            .cells
+            .iter()
+            .filter(|(cell, _)| cell.routed().key() == &key)
+            .map(|(cell, claim)| leader_copy(cell.routed(), claim).encode())
+            .collect())
+    }
+
+    /// No carry is published in this store: Core's check of one position from its own parent (`peer_root_at`) reads
+    /// none.
+    fn payer_carries(
         &self,
         _genesis: &[u8; 32],
         _device_id: &[u8; 32],
-        position: u64,
+        _position: u64,
     ) -> Result<Vec<Vec<u8>>, PeerLineageFailure> {
-        Err(incomplete(format!(
-            "this store answers routed cell reads only, not a key read at {position}"
-        )))
+        Ok(Vec::new())
     }
 
     fn register_cell(&self, cell: &RootCell) -> Result<CellEvidence, PeerLineageFailure> {
@@ -442,17 +460,6 @@ impl OfflineRecords for NothingKept {
     }
 }
 
-impl KeptPeerStates for NothingKept {
-    fn kept_below(
-        &self,
-        _genesis: &[u8; 32],
-        _device_id: &[u8; 32],
-        _position: u64,
-    ) -> Result<Option<KeptPeerState>, PeerLineageFailure> {
-        Ok(None)
-    }
-}
-
 struct NoConditional;
 
 impl ConditionalPositionResolver for NoConditional {
@@ -475,10 +482,11 @@ impl ConditionalPositionResolver for NoConditional {
     }
 }
 
-/// Core's verdict on `(id, position)`: `accepted`, or `refused: ` and Core's own words.
+/// Core's verdict on `(id, position)`: Core's check of the step there from the parent its claim names (DSM Amendment
+/// A14, `peer_root_at`), nothing of the peer kept: `accepted`, or `refused: ` and Core's own words.
 fn core_verdict(world: &World, id: &Ident, position: u64, root: &[u8; 32]) -> String {
     world.served.borrow_mut().clear();
-    match validate_peer_step(
+    match peer_root_at(
         world,
         NETWORK,
         &id.genesis,
@@ -488,7 +496,7 @@ fn core_verdict(world: &World, id: &Ident, position: u64, root: &[u8; 32]) -> St
         &NoConditional,
     ) {
         Ok(checked) => {
-            let validated = checked.answer().validated_root();
+            let (validated, _) = checked.answer();
             assert_eq!(validated.economic_position(), position);
             assert_eq!(&validated.economic_root(), root);
             "accepted".to_string()
@@ -536,6 +544,9 @@ struct Trader {
     balances: BTreeMap<[u8; 32], u64>,
     position: u64,
     root: [u8; 32],
+    /// The entry digest of the exact claim at `position` (`activation_parent()` at the activation root): what the
+    /// claim at the next position names as its `parent_claim_ref`.
+    claim_entry: [u8; 32],
 }
 
 impl Trader {
@@ -546,6 +557,7 @@ impl Trader {
             balances: BTreeMap::new(),
             position: 0,
             root: empty_economic_root(),
+            claim_entry: dsm::economic::lineage::activation_parent(),
         }
     }
 
@@ -651,6 +663,7 @@ impl Trader {
             sigalg::SPHINCS_PLUS_SPX256F,
             &self.id.pk,
             self.id.att_a,
+            self.claim_entry,
         )
         .map_err(why("the claim body"))?;
         let claim = sign_economic_root_claim(&body, &self.id.sk).map_err(why("the claim"))?;
@@ -675,6 +688,7 @@ impl Trader {
         };
         self.position = position;
         self.root = built.post_root;
+        self.claim_entry = dsm::storage_cell::entry_digest(&admitted.claim);
         Ok(admitted)
     }
 }

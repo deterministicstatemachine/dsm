@@ -1618,6 +1618,16 @@ async fn finish_locked(
                      local identity incoherent; refusing to sign a claim for its cell",
                 ));
             }
+            // The rolling commitment: the claim names the exact claim holding
+            // the predecessor's root cell, the one this admission is built on.
+            if validated.economic_position().checked_add(1) != Some(pending.economic_position) {
+                return Err(DsmError::invalid_operation(format!(
+                    "root claim: the admission at position {} is not the successor of the \
+                     validated position {}",
+                    pending.economic_position,
+                    validated.economic_position()
+                )));
+            }
             let body = dsm::economic::claim::EconomicRootClaimBody::new(
                 genesis,
                 devid,
@@ -1628,6 +1638,7 @@ async fn finish_locked(
                 dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
                 &public_key,
                 att_a,
+                validated.claim_entry(),
             )
             .map_err(|e| storage_err("root claim body", e))?;
             let bytes = sign_economic_root_claim(&body, &secret_key)

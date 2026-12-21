@@ -7658,6 +7658,7 @@ async fn a_register_keeps_the_claim_its_trader_authorized_whoever_delivers_it() 
             dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
             &ak,
             att_a,
+            dsm::economic::lineage::activation_parent(),
         )
         .expect("a claim body")
     };

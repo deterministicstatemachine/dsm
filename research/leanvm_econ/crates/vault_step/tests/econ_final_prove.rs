@@ -59,8 +59,9 @@ fn sib(q: &str) -> Vec<D32> {
     history_at(q).siblings(fin.position)
 }
 
-/// The step slot a node states for Core's transfer at `q` (2 or 3): the step program's fields. The parent carry's
-/// four (claim and proof before, authority fact, parent) are stand-in digests: the merge copies them and checks none.
+/// The step slot a node states for Core's transfer at `q` (2 or 3): the step program's fields. The claim before is
+/// the claim's own field 10 (Core's parent claim reference), which the merge checks against it; the parent carry's
+/// other three (proof before, authority fact, parent) are stand-in digests: the merge copies them and checks none.
 /// Its history root is [`history_at`]'s.
 fn step_at(q: &str) -> (Slot, Owed) {
     let fields = vector_fields(STEPS).expect("the step vector's fields");
@@ -75,7 +76,7 @@ fn step_at(q: &str) -> (Slot, Owed) {
         step.claim.device,
         root_prev,
         step.witness.root,
-        parent("claim"),
+        claim_at(q).1.parent_claim_ref,
         parent("proof"),
         step.successor.operation_digest,
         step.manifest.witness_addr,
@@ -212,8 +213,18 @@ fn the_merge_refuses_a_claim_that_does_not_name_the_step() {
         &witness_of(&other_claim, &step, &digest, &owed, &sib("q2")),
         statement(&carry(&step, &digest, &owed, &other, &sib("q2"))),
     );
-    // A step offered as what the claim names: another root after, manifest, position, register, device, genesis.
-    for (what, at) in [("root", 10), ("manifest", 22), ("position", 1), ("network", 2), ("device", 6), ("genesis", 4)] {
+    // A step offered as what the claim names: another root after, manifest, position, register, device, genesis, or
+    // claim before (the claim's field 10, Core's parent claim reference, either cell).
+    for (what, at) in [
+        ("root", 10),
+        ("manifest", 22),
+        ("position", 1),
+        ("network", 2),
+        ("device", 6),
+        ("genesis", 4),
+        ("claim before", 12),
+        ("claim before", 13),
+    ] {
         let mut other = step;
         other[at] = other[at] + F128::new(1, 0);
         let w = with(&witness, "ef_step", 0, |e| e[at] = other[at]);

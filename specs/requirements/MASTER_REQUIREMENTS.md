@@ -14,10 +14,12 @@ Every extraction in this round is taken against exactly these bytes:
 
 | File | `git hash-object` | Lines |
 |---|---|---|
-| `specs/DSM_High_Level_Explainer.md` | `e14f8de8b2429123c87821c0bf573cfed6ee0d73` | 4612 |
+| `specs/DSM_High_Level_Explainer.md` | `31c5f81c4fa4d8416479b773b12d5d648d7f8500` | 4620 |
 | `specs/SoFi_Settlement_Specification.md` | `b388a301a86857e233690c62a3390cd7312af3d0` | 3226 |
 | `specs/dBTC_Native_Specification.md` | `233a3e72a5b16a023af830f4c8ffaad4ba9391a8` | 2160 |
 | `specs/DSM_Storage_Node_Specification.md` | `341cde0a9623de0542e5b89f3172b4f6c05b1beb` | 655 |
+
+Explainer pin updated 2026-12-20 again, for DSM Amendment A48, a claim names its parent claim and a receiver keeps nothing of a payer (owner, 2026-12-20: "They don't need to see the previous state, you idiot. Not anymore."; on the project instructions naming `parent_claim_ref`, "I approve and demand you make the changes."; and "Yes, start it"): the claim body is schema 3 with field 10, `parent_claim_ref`, and Core refuses a claim naming any parent but its predecessor's claim. Rows added: MR-DSM-0428 to 0430. A48 is inserted after A47, so no earlier line moves.
 
 Explainer and SoFi pins updated 2026-12-20, for the merge of the branch that adopted Amendments A46 and S46 (2026-12-10) into the branch that made acceptance through a carry mandatory (A47, 2026-12-14): both texts are kept in document order, A46's rows are MR-DSM-0410 to 0422, and A47's rows, first numbered 0410 to 0414, are MR-DSM-0423 to 0427.
 
@@ -268,7 +270,7 @@ Reconciled on 2026-09-22 from two extractions: `claude-chat` (798 rows) and `cha
 | DSM_Storage_Node_Specification.md | 128 | 122 | 6 |
 | **Total** | **859** | **652** | **207** |
 
-Added afterwards by amendment (§7.1): DSM 152, SoFi 154, storage 37, for 1207 canonical requirements in all.
+Added afterwards by amendment (§7.1): DSM 155, SoFi 154, storage 37, for 1210 canonical requirements in all.
 
 Columns: **ID** is the canonical ID (`MR-<spec>-nnnn`, in document order). **Sources** are the extraction IDs merged into the row (`cc:` claude-chat, `gpt:` chatgpt); the first source locates the quote. **Flags** carry the findings in §8.7 that bear on the row.
 
@@ -698,6 +700,9 @@ Columns: **ID** is the canonical ID (`MR-<spec>-nnnn`, in document order). **Sou
 | MR-DSM-0425 | invariant | explicit | Accepting a payer's step reads nothing of the payer's register but the step the carry covers: no position between the head the receiver kept and the step, and none when no carry binds. | amendment: DSM Amendment A47 (2026-12-14) | owner | none |
 | MR-DSM-0426 | obligation | explicit | Core links the economic engine's verifier only; the prover is the wallet's. A payer publishes its carry under the locator of its genesis, device and debit position, and a receiver reads at most eight candidates there. | amendment: DSM Amendment A47 (2026-12-14) | owner | none |
 | MR-DSM-0427 | prohibition | explicit | A step the carry does not cover is refused for want of one: non-ERA token transfers, token creation, SoFi conditional positions and vault or escrow creation are not accepted until the economic engine proves them. | amendment: DSM Amendment A47 (2026-12-14) | owner | none |
+| MR-DSM-0428 | obligation | explicit | The economic root claim body is schema 3. Its field 10, `parent_claim_ref`, signed with the body, is the storage-cell entry digest of the exact bytes at the claimant's root cell one position back: the previous signed claim envelope, or after a resolved SoFi position the exact `K_root(q)` value, `F` under its signature and `P`; at position 1, the entry digest of the canonical empty economic root. Schema 2 is not decoded. | amendment: DSM Amendment A48 (2026-12-20) | owner | none |
+| MR-DSM-0429 | prohibition | explicit | Core does not advance a validated economic lineage on a claim whose `parent_claim_ref` is not the entry of the predecessor position's claim; such a claim is invalid. | amendment: DSM Amendment A48 (2026-12-20) | owner | none |
+| MR-DSM-0430 | prohibition | explicit | A receiver keeps no state of any payer: it validates the payer's current position from the newest signed claim and one carry, and reads back, walks or fetches nothing of the payer's earlier positions or proofs. | amendment: DSM Amendment A48 (2026-12-20) | owner | none |
 
 ### 8.2 SoFi settlement specification
 

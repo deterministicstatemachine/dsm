@@ -543,11 +543,16 @@ fn derive_resolved<'e>(
     };
     // C_q is DERIVED from (P, F): the claim accepted at q is the one they
     // derive, never one read out of a register.
-    let derived_digest =
-        derive::claim_ref(&derive::resolution_claim(precommit, fulfillment).encode());
+    let c_q = derive::resolution_claim(precommit, fulfillment).encode();
+    let derived_digest = derive::claim_ref(&c_q);
+    // What the next claim names as its parent: the root cell's id of the
+    // claim holding it (`economic::register::read_root_cell`).
+    // The claim at q + 1 names K_root(q)'s exact value, F under its one
+    // signature and P, as its parent (DSM Amendment A48).
+    let claim_entry = *established.claim_entry();
     Ok(Derived {
         resolution,
-        root: ValidatedEconomicRoot::from_resolved_sofi_position(q, root),
+        root: ValidatedEconomicRoot::from_resolved_sofi_position(q, root, claim_entry),
         claim: crate::economic::lineage::AcceptedClaim::from_resolved_sofi_position(
             *precommit.genesis(),
             *precommit.device_id(),
@@ -1226,6 +1231,8 @@ mod tests {
     const G: D32 = [0x11; 32];
     use crate::sofi::validation::fixtures::dev;
     const P_POS: u64 = 5;
+    /// The entry digest of `K_root(q)`'s value the stated facts carry.
+    const HELD_ENTRY: D32 = [0x7C; 32];
     const SIG_ALG: u16 = crate::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F;
 
     fn d(byte: u8) -> D32 {
@@ -1281,6 +1288,7 @@ mod tests {
                 economic_position: P_POS,
                 economic_root: root,
                 claim_ref: d(0x66),
+                claim_entry: crate::economic::lineage::activation_parent(),
             },
         )
         .expect("an ordinary admitted position")
@@ -1342,6 +1350,7 @@ mod tests {
             .collect();
         Established::Facts(Box::new(EstablishedFacts {
             fulfillment_id: derive::fulfillment_id(f),
+            claim_entry: HELD_ENTRY,
             external_commitment: e,
             pair: PairStanding::Registered,
             conformance: Validation::Valid,
@@ -1408,6 +1417,9 @@ mod tests {
         assert_eq!(advanced.effect, PositionEffect::InstallRealizeRoot);
         assert_eq!(advanced.root.economic_position(), P_POS + 1);
         assert_eq!(advanced.root.economic_root(), *p.realize_root());
+        // The claim at q + 1 names K_root(q)'s exact value, the one the facts
+        // were established over (DSM Amendment A48).
+        assert_eq!(advanced.root.claim_entry(), HELD_ENTRY);
         // The claim accepted at q is C_q, derived from (P, F).
         assert_eq!(
             (
@@ -1538,6 +1550,7 @@ mod tests {
         let refuted = |pair| {
             Established::RefutedInHand(RefutedPosition {
                 fulfillment_id: derive::fulfillment_id(&f),
+                claim_entry: HELD_ENTRY,
                 external_commitment: *p.external_commitment(),
                 refuted: RefutedInHand::Conformance,
                 pair,
@@ -2058,6 +2071,7 @@ mod tests {
                         economic_position: P_POS + 3,
                         economic_root: pre,
                         claim_ref: d(0x66),
+                        claim_entry: crate::economic::lineage::activation_parent(),
                     },
                 )
                 .expect("an ordinary admitted position"),
@@ -2363,12 +2377,14 @@ mod tests {
                 economic_position: 4,
                 economic_root: d(0xA0),
                 claim_ref: d(0x66),
+                claim_entry: crate::economic::lineage::activation_parent(),
             },
             AdmittedEconomicPosition::ResolvedSofi {
                 economic_position: 4,
                 selected_root: d(0xA0),
                 fulfillment_id: d(0xF1),
                 claim_ref: d(0x66),
+                claim_entry: crate::economic::lineage::activation_parent(),
             },
             AdmittedEconomicPosition::UnresolvedSofi {
                 economic_position: 4,

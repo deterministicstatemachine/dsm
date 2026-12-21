@@ -815,7 +815,10 @@ fn create_schema(conn: &Connection) -> Result<()> {
             void_root         BLOB,          -- 32B, kind 2
             -- The digest of the claim the lineage accepted at the position:
             -- present for kinds 0 and 1, NULL for kind 2.
-            claim_ref         BLOB          -- 32B or NULL
+            claim_ref         BLOB,         -- 32B or NULL
+            -- The entry digest of what holds the position's root cell: what
+            -- the next claim names as its parent. Kinds 0 and 1, NULL for 2.
+            claim_entry       BLOB          -- 32B or NULL
         );
 
         -- The EK steps this device's checks verified: a later check of the
@@ -949,7 +952,8 @@ fn create_schema(conn: &Connection) -> Result<()> {
             fulfillment_id    BLOB,
             realize_root      BLOB,
             void_root         BLOB,
-            claim_ref         BLOB
+            claim_ref         BLOB,
+            claim_entry       BLOB
         );
 
         -- v8: producer-side R_econ leaves (strategy A). A CACHE, never an

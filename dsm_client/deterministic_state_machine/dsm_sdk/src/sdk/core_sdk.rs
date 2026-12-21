@@ -415,6 +415,7 @@ impl CoreSDK {
             economic_position: registered.economic_position(),
             economic_root: registered.post_economic_root(),
             claim_ref: registered.claim_ref(),
+            claim_entry: registered.claim_entry(),
         };
         self.admit(
             Some(registered),
@@ -450,6 +451,7 @@ impl CoreSDK {
             selected_root: advanced.root.economic_root(),
             fulfillment_id,
             claim_ref: advanced.claim.claim_ref(),
+            claim_entry: advanced.root.claim_entry(),
         };
         self.admit(
             None,

@@ -7781,12 +7781,12 @@ Found on the developer storage set, 2026-11-17, by Sennite's shop suite (`test/r
 
 | Spec | Rows | Met | Partial | Missing | Violated | Not code | Deferred |
 |---|---|---|---|---|---|---|---|
-| DSM high-level (MR-DSM) | 422 | 275 | 51 | 28 | 0 | 41 | 27 |
+| DSM high-level (MR-DSM) | 425 | 278 | 51 | 28 | 0 | 41 | 27 |
 | SoFi (MR-SOFI) | 485 | 405 | 18 | 14 | 1 | 44 | 3 |
 | dBTC (MR-DBTC) | 135 | 0 | 0 | 0 | 0 | 0 | 135 |
 | Storage node (MR-STOR) | 165 | 82 | 13 | 40 | 0 | 20 | 10 |
 | Storage §14 lines added after the pin (STOR-014) | 11 | 11 | 0 | 0 | 0 | 0 | 0 |
-| **All** | **1218** | **773** | **82** | **82** | **1** | **105** | **175** |
+| **All** | **1221** | **776** | **82** | **82** | **1** | **105** | **175** |
 
 ## 8 Per-requirement results
 
@@ -8216,6 +8216,9 @@ Found on the developer storage set, 2026-11-17, by Sennite's shop suite (`test/r
 | MR-DSM-0425 | Partial | `dsm::economic::peer_lineage::Verifier::carried_step` | `dsm::economic::peer_lineage::tests::a_peer_step_without_a_carry_is_refused_and_nothing_of_its_register_is_read`; `dsm_sdk::handlers::one_hop_verification_tests::a_payment_without_its_carry_is_not_accepted_and_nothing_of_the_payer_is_read` | DSM Amendment A47 (2026-12-14). Gap: the read set of an acceptance through a published carry (the covered step's cell alone) is not measured on the storage nodes; the test devices make no carries. |
 | MR-DSM-0426 | Met | `dsm::economic::payer_carry::engine_pinned`; `dsm_sdk::sdk::payer_carries::payer_carries`; `dsm_sdk::sdk::payer_carries::read_under` | `dsm::economic::peer_lineage::tests::the_economic_engine_is_pinned_apart_from_the_vault_engine`; `dsm_sdk::sdk::econ_proof::tests::the_locator_names_payer_device_and_position` | DSM Amendment A47 (2026-12-14). Core's manifest links the economic engine's `aggregation`, `vault_step` and `verifier`, never its prover. |
 | MR-DSM-0427 | Met | `dsm::economic::peer_lineage::Verifier::carried_step` (a conditional claim refused as a step no carry covers); `dsm::economic::payer_carry::bind_to_debit` | `dsm::economic::peer_lineage::tests::a_conditional_peer_position_is_refused_without_a_carry_and_never_invalid`; `dsm::economic::peer_lineage::tests::no_validated_root_is_minted_from_either_branch_of_an_unresolved_claim` | DSM Amendment A47 (2026-12-14). No carry is made for a non-ERA transfer, token creation, a SoFi conditional position or vault or escrow creation, so each is refused for want of one until the economic engine proves it. |
+| MR-DSM-0428 | Met | `dsm::economic::claim::EconomicRootClaimBody::encode`; `dsm::economic::claim_envelope::decode_economic_root_claim_body`; `dsm::economic::lineage::activation_parent`; `dsm::sofi::facts::held_claim_entry` | `dsm::economic_admission_lifecycle::a_claim_body_without_its_parent_does_not_decode`; `dsm::economic_admission_lifecycle::a_claim_naming_another_parent_is_refused`; `dsm::sofi::lineage::tests::a_realized_position_installs_the_realize_root` | DSM Amendment A48 (2026-12-20). A resolved position's entry is taken from the exercise's own `F`, signed, and `P`, the bytes a relayer writes at `K_root(q)`. |
+| MR-DSM-0429 | Met | `dsm::economic::lineage::advance_validated` | `dsm::economic_admission_lifecycle::a_claim_naming_another_parent_is_refused`; `dsm::economic_admission_lifecycle::a_longer_register_extends_the_pinned_vector` | DSM Amendment A48 (2026-12-20). An arbitrary parent, another real claim's entry and a stale parent are each refused with `ParentClaimIsNotThePredecessors`. |
+| MR-DSM-0430 | Met | `dsm::economic::peer_lineage::Verifier::carried_step`; `dsm::economic::payer_carry::verified_carry` | `dsm_sdk::sdk::econ_proof::tests::core_accepts_a_step_only_through_its_own_bound_carry` | DSM Amendment A48 (2026-12-20). Core's peer verifier reads and returns no kept head; the SDK keeps no peer state. |
 
 ### 8.2 SoFi settlement specification
 

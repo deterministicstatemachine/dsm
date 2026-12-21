@@ -215,3 +215,18 @@ fn the_second_step_follows_the_first() {
         .is_err()
     );
 }
+
+/// Each claim's field 10 (schema 3, Core's `parent_claim_ref`) is the entry digest of the claim at the position
+/// before; the claim at position 1 names `lineage::activation_parent`.
+#[test]
+fn each_claim_names_the_claim_before() {
+    let f = fields();
+    let (first, _) = vector_first(&f).expect("position 1");
+    let [a, b] = vector_steps(&f).expect("positions 2 and 3");
+    let c = |bytes: &[u8]| claim(bytes).expect("a schema-3 claim").0;
+    let (c1, c2, c3) = (c(first.claim), c(a.claim), c(b.claim));
+    assert_eq!((c1.position, c2.position, c3.position), (1, 2, 3));
+    assert_eq!(c1.parent_claim_ref, activation_parent(), "position 1 names the activation parent");
+    assert_eq!(c2.parent_claim_ref, c1.entry_digest, "position 2 names position 1's claim");
+    assert_eq!(c3.parent_claim_ref, c2.entry_digest, "position 3 names position 2's claim");
+}

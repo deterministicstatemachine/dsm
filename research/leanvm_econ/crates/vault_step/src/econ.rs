@@ -13,7 +13,7 @@
 //! - The witness is one balance mutation and no credit source.
 //! - The authority evidence is one delegation and one device tree transition, the shape of a device that has not
 //!   rotated its tree.
-//! - The claim is a single-root claim, schema 2.
+//! - The claim is a single-root claim, schema 3 (field 10 the parent claim's entry digest).
 
 use crate::reference::{ABSENT_LEAF, D32, HEIGHT, econ_leaf, econ_node, get_bit, h};
 use crate::spx;
@@ -212,6 +212,9 @@ pub struct Claim {
     pub storage_set_id: D32,
     pub key: [u8; spx::PK_BYTES],
     pub att_a: D32,
+    /// Field 10, `parent_claim_ref`: the entry digest of the claim at the position before (at position 1,
+    /// `lineage::activation_parent`).
+    pub parent_claim_ref: D32,
     /// `signing_digest`: what the claimant signs.
     pub sign_digest: D32,
     /// `economic_root_claim_envelope_digest`, the claim's reference.
@@ -231,7 +234,7 @@ pub fn claim(envelope: &[u8]) -> Checked<(Claim, &[u8])> {
     require(!body.is_empty() && body.len() <= MAX_KEY_OR_SIG_BYTES, WHAT)?;
     require(!signature.is_empty() && signature.len() <= MAX_KEY_OR_SIG_BYTES, WHAT)?;
     let mut c = Cursor::new(body, "the claim body does not decode");
-    c.envelope(CLASS_CLAIM_BODY, 2)?;
+    c.envelope(CLASS_CLAIM_BODY, 3)?;
     let (genesis, device, position, root) = (c.digest()?, c.digest()?, c.u64()?, c.digest()?);
     let (manifest_addr, storage_set_id) = (c.digest()?, c.digest()?);
     require(c.u16()? == SPX256F, "the claim's signature algorithm is unknown")?;
@@ -239,7 +242,7 @@ pub fn claim(envelope: &[u8]) -> Checked<(Claim, &[u8])> {
         .bytes()?
         .try_into()
         .map_err(|_| Refused("the claim's key is not its algorithm's length"))?;
-    let att_a = c.digest()?;
+    let (att_a, parent_claim_ref) = (c.digest()?, c.digest()?);
     c.end()?;
     require(h(TAG_DEVID, &[&key, &att_a]) == device, "KeyIsNotTheNamedDevices")?;
     let claim = Claim {
@@ -251,6 +254,7 @@ pub fn claim(envelope: &[u8]) -> Checked<(Claim, &[u8])> {
         storage_set_id,
         key,
         att_a,
+        parent_claim_ref,
         sign_digest: h(TAG_ROOT_CLAIM_SIGN, &[body]),
         claim_ref: h(TAG_ROOT_CLAIM_ENVELOPE, &[envelope]),
         entry_digest: h(TAG_CELL_ENTRY, &[envelope]),
@@ -395,6 +399,12 @@ pub fn balance_leaf(key: &D32, policy_commit: &D32, amount: u64) -> D32 {
 /// `tree::empty_economic_root`: the empty tree's root, the activation root `ρ_0`.
 pub fn empty_root() -> D32 {
     (0..HEIGHT).fold(ABSENT_LEAF, |node, _| econ_node(&node, &node))
+}
+
+/// `lineage::activation_parent`: the parent claim reference (field 10) of a claim at position 1, whose parent is the
+/// activation root and no claim, `storage_cell::entry_digest(empty_economic_root())`.
+pub fn activation_parent() -> D32 {
+    h(TAG_CELL_ENTRY, &[&empty_root()])
 }
 
 /// DSM Amendment A46 (not in force): `c_0 = H(DSM/economic-proof/activation/v1 ‖ N ‖ G ‖ DevID ‖ ρ_0)`, what the

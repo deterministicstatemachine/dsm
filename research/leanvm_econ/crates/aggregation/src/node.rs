@@ -1313,7 +1313,14 @@ fn aggregate_node<P: Prover>(
         // authority's facts again only when the step's differs.
         // And its parent's history root: at the first step, the empty tree's.
         let (claim_prev, proof_prev, anchors, parent_digest, history) = match parent {
-            None => ([0; 32], c0, [0; 32], c0, vault_step::history::empty(vault_step::history::DEPTH)),
+            // A first step's claim before is Core's activation parent, the field 10 of a claim at position 1.
+            None => (
+                vault_step::econ::activation_parent(),
+                c0,
+                [0; 32],
+                c0,
+                vault_step::history::empty(vault_step::history::DEPTH),
+            ),
             Some(None) => {
                 // No carry to extend: the program is told the first child, which is none, and refuses the run.
                 hints.push("ec_extends", vec![count(0)]);

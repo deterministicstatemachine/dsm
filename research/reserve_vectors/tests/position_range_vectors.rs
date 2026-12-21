@@ -5,18 +5,16 @@
 //!
 //! Core's economic position is a `u64` (`economic/register.rs`, `claim_envelope.rs`: `c.u64()`), and Core's check of
 //! a peer's step names no bound below `u64::MAX`: `advance_validated` requires the registered position to be the
-//! state before's plus one (`lineage.rs`, `saturating_add(1)`), and the walk validates each target from the state
-//! proved strictly below it (`peer_lineage.rs` `proved_below`, `economic_position >= position` refused). So a step at
-//! 2^32 or at 2^64 - 1 is as valid as one at 2: what the research proofs must cover.
+//! state before's plus one (`lineage.rs`, `saturating_add(1)`). So a step at 2^32 or at 2^64 - 1 is as valid as one
+//! at 2: what the research proofs must cover.
 //!
-//! A register cannot be walked to 2^32 here. Each row is checked as a receiver checks a payer, from the state it kept
-//! (`KeptPeerState::rehydrate_kept`, what a receiver's store reads back; the owner's lock of 2026-11-15: "A receiver
-//! keeps each payer's last proven state and checks the payer's steps from that state forward"). The first state of
-//! each run is a record at a far position with the root Core's own check of the register's faucet claim left at
-//! position 1; every later one is the state Core's check of the step before returned (`Checked::kept_states`).
+//! A register cannot be walked to 2^32 here, and nothing of a peer is kept. Each row is checked by Core from the
+//! parent its claim names (DSM Amendment A14, `peer_root_at`): the root its witness was built on and the entry digest
+//! of the claim before (`parent_claim_ref`), its claim final at the cell routed from that root. Each run stands at a
+//! far position with the root and claim of the register's faucet claim at position 1, which Core's own check
+//! accepted; every later row names the claim of the row before.
 //!
-//! The harness is `long_successor_vectors.rs`'s (an in-memory store Core's check of a peer reads), copied, with a
-//! receiver's kept-state store in place of none.
+//! The harness is `long_successor_vectors.rs`'s (an in-memory store Core's check of a peer reads), copied.
 //!
 //! ## The vector (`vectors/position_range.bin`)
 //!
@@ -24,14 +22,14 @@
 //! `storage_set_id` and `rows` (the row names, comma separated) once, then for each row, every field prefixed
 //! `{row}_`: the step's fields as the shape vectors write them (`genesis`, `device`, `position_prev`, `root_prev`,
 //! `authority`, `authority_position`, `ak`, `claim`, `manifest`, `witness`, `successor`, `root`, and `release` for a
-//! faucet claim), `kind` (`debit` or `faucet`), and `verdict`, Core's check of a peer (`validate_peer_step`) on the
-//! step from the receiver's kept state at `position_prev`.
+//! faucet claim), `kind` (`debit` or `faucet`), and `verdict`, Core's check of the step from the parent its claim
+//! names at `position_prev` (`peer_root_at`).
 //!
-//! - `q32m1`, `q32`, `q32p1`: the register of seed 0x72, funded by its faucet claim at position 1, kept at 2^32 - 2,
-//!   paying 0x0A0B ERA at 2^32 - 1, 2^32 and 2^32 + 1, each from the state Core's check of the one before kept.
-//! - `q63`: the same register, kept at 2^63 - 1, paying at 2^63.
-//! - `qmax`: kept at 2^64 - 2, paying at 2^64 - 1, the last position a `u64` holds.
-//! - `f32`: kept at 2^32 - 1, its faucet claim of the reserve's second generation at 2^32.
+//! - `q32m1`, `q32`, `q32p1`: the register of seed 0x72, funded by its faucet claim at position 1, standing at
+//!   2^32 - 2, paying 0x0A0B ERA at 2^32 - 1, 2^32 and 2^32 + 1, each naming the one before.
+//! - `q63`: the same register, standing at 2^63 - 1, paying at 2^63.
+//! - `qmax`: standing at 2^64 - 2, paying at 2^64 - 1, the last position a `u64` holds.
+//! - `f32`: standing at 2^32 - 1, its faucet claim of the reserve's second generation at 2^32.
 //!
 //! A verdict is `accepted`, or `refused: ` and Core's words.
 //!
@@ -65,8 +63,7 @@ use dsm::economic::native_reserve::{
     ReserveLineage, ERA_FAUCET_PAYOUT,
 };
 use dsm::economic::peer_lineage::{
-    validate_peer_step, ConditionalPositionResolver, KeptPeerState, KeptPeerStates, OfflineRecords,
-    PeerEvidenceFetcher, PeerOfflineAccount,
+    peer_root_at, ConditionalPositionResolver, OfflineRecords, PeerEvidenceFetcher, PeerOfflineAccount,
 };
 use dsm::economic::provenance::{PeerLineageFailure, ReserveReleaseWin};
 use dsm::economic::register::{pinned_root_register_members, resolve_root_register_profile, RootCell};
@@ -342,15 +339,33 @@ fn incomplete(why: impl Into<String>) -> PeerLineageFailure {
 }
 
 impl PeerEvidenceFetcher for World {
+    /// What every member holds under `K_root(position)`: the leader's copy of each claim written to a root cell of
+    /// that key, where Core's check looks for the claim it then reads final at the cell routed from the parent the
+    /// claim names (DSM Amendment A14).
     fn register_key_values(
+        &self,
+        genesis: &[u8; 32],
+        device_id: &[u8; 32],
+        position: u64,
+    ) -> Result<Vec<Vec<u8>>, PeerLineageFailure> {
+        let key = dsm::economic::register::economic_root_register_key(genesis, device_id, position);
+        Ok(self
+            .cells
+            .iter()
+            .filter(|(cell, _)| cell.routed().key() == &key)
+            .map(|(cell, claim)| leader_copy(cell.routed(), claim).encode())
+            .collect())
+    }
+
+    /// No carry is published in this store: Core's check of one position from its own parent (`peer_root_at`) reads
+    /// none.
+    fn payer_carries(
         &self,
         _genesis: &[u8; 32],
         _device_id: &[u8; 32],
-        position: u64,
+        _position: u64,
     ) -> Result<Vec<Vec<u8>>, PeerLineageFailure> {
-        Err(incomplete(format!(
-            "this store answers routed cell reads only, not a key read at {position}"
-        )))
+        Ok(Vec::new())
     }
 
     fn register_cell(&self, cell: &RootCell) -> Result<CellEvidence, PeerLineageFailure> {
@@ -441,11 +456,10 @@ impl PeerEvidenceFetcher for World {
     }
 }
 
-/// The receiver's store: the states it kept of each peer, the highest strictly below a position answered.
-#[derive(Default)]
-struct Kept(Vec<KeptPeerState>);
+/// The receiver's records: no offline account of any peer, and nothing kept of a peer's state.
+struct NothingKept;
 
-impl OfflineRecords for Kept {
+impl OfflineRecords for NothingKept {
     fn offline_account_below(
         &self,
         _genesis: &[u8; 32],
@@ -454,22 +468,6 @@ impl OfflineRecords for Kept {
         _position: u64,
     ) -> Result<Option<PeerOfflineAccount>, PeerLineageFailure> {
         Ok(None)
-    }
-}
-
-impl KeptPeerStates for Kept {
-    fn kept_below(
-        &self,
-        genesis: &[u8; 32],
-        device_id: &[u8; 32],
-        position: u64,
-    ) -> Result<Option<KeptPeerState>, PeerLineageFailure> {
-        Ok(self
-            .0
-            .iter()
-            .filter(|k| k.genesis() == genesis && k.device_id() == device_id && k.economic_position() < position)
-            .max_by_key(|k| k.economic_position())
-            .copied())
     }
 }
 
@@ -495,19 +493,18 @@ impl ConditionalPositionResolver for NoConditional {
     }
 }
 
-/// Core's verdict on `(id, position)` from what `kept` holds: `accepted` and the state Core's check kept, or
-/// `refused: ` and Core's own words.
-fn core_verdict(world: &World, id: &Ident, position: u64, root: &[u8; 32], kept: &Kept) -> (String, Option<KeptPeerState>) {
+/// Core's verdict on `(id, position)`: Core's check of the step there from the parent its claim names (DSM Amendment
+/// A14, `peer_root_at`), nothing of the peer kept: `accepted`, or `refused: ` and Core's own words.
+fn core_verdict(world: &World, id: &Ident, position: u64, root: &[u8; 32]) -> String {
     world.served.borrow_mut().clear();
-    match validate_peer_step(world, NETWORK, &id.genesis, &id.devid, position, kept, &NoConditional) {
+    match peer_root_at(world, NETWORK, &id.genesis, &id.devid, position, &NothingKept, &NoConditional) {
         Ok(checked) => {
-            let validated = checked.answer().validated_root();
+            let (validated, _) = checked.answer();
             assert_eq!(validated.economic_position(), position);
             assert_eq!(&validated.economic_root(), root);
-            let state = checked.kept_states().iter().find(|k| k.economic_position() == position).copied();
-            ("accepted".to_string(), state)
+            "accepted".to_string()
         }
-        Err(failure) => (format!("refused: {failure}"), None),
+        Err(failure) => format!("refused: {failure}"),
     }
 }
 
@@ -602,6 +599,9 @@ struct Trader {
     balances: BTreeMap<[u8; 32], u64>,
     position: u64,
     root: [u8; 32],
+    /// The entry digest of the exact claim at `position` (`activation_parent()` at the activation root): what the
+    /// claim at the next position names as its `parent_claim_ref`.
+    claim_entry: [u8; 32],
 }
 
 impl Trader {
@@ -612,6 +612,7 @@ impl Trader {
             balances: BTreeMap::new(),
             position: 0,
             root: empty_economic_root(),
+            claim_entry: dsm::economic::lineage::activation_parent(),
         }
     }
 
@@ -695,6 +696,7 @@ impl Trader {
             sigalg::SPHINCS_PLUS_SPX256F,
             &self.id.pk,
             self.id.att_a,
+            self.claim_entry,
         )
         .map_err(why("the claim body"))?;
         let claim = sign_economic_root_claim(&body, &self.id.sk).map_err(why("the claim"))?;
@@ -719,6 +721,7 @@ impl Trader {
         };
         self.position = position;
         self.root = built.post_root;
+        self.claim_entry = dsm::storage_cell::entry_digest(&admitted.claim);
         Ok(admitted)
     }
 
@@ -835,22 +838,15 @@ fn kept_vector(name: &str, bytes: &[u8]) -> Result<(), String> {
 
 
 /// One run of steps from a far position: the register of seed 0x72 funded at position 1 by its faucet claim (Core's
-/// check of it kept), the receiver's record of it at `from` with that state's root and claim, then each step of
-/// `steps` at the next position, every one checked by Core from the state kept before it and written as a row.
+/// check of it accepted), standing at `from` with that step's root and claim (the claim at `from + 1` names it as its
+/// parent), then each step of `steps` at the next position, every one checked by Core from the parent its claim names
+/// and written as a row.
 fn run_from(out: &mut Vec<u8>, names: &mut Vec<String>, from: u64, steps: &[(&str, &str)]) -> Result<(), String> {
     let mut world = World::default();
     let mut trader = Trader::new(ident(0x72)?);
     let first = trader.claims_the_faucet(&mut world, &Substrate::plain())?;
-    let (verdict, at_one) = core_verdict(&world, &trader.id, 1, &first.root, &Kept::default());
+    let verdict = core_verdict(&world, &trader.id, 1, &first.root);
     assert_eq!(verdict, "accepted", "the faucet claim at position 1");
-    let at_one = at_one.ok_or("Core kept no state at position 1")?;
-    let mut kept = Kept(vec![KeptPeerState::rehydrate_kept(
-        trader.id.genesis,
-        trader.id.devid,
-        from,
-        *at_one.economic_root(),
-        *at_one.accepted(),
-    )]);
     trader.position = from;
     for (row, kind) in steps {
         let step = match *kind {
@@ -861,9 +857,8 @@ fn run_from(out: &mut Vec<u8>, names: &mut Vec<String>, from: u64, steps: &[(&st
             "faucet" => trader.claims_the_faucet(&mut world, &Substrate::plain())?,
             other => return Err(format!("no step of kind {other}")),
         };
-        let (verdict, state) = core_verdict(&world, &trader.id, step.position, &step.root, &kept);
+        let verdict = core_verdict(&world, &trader.id, step.position, &step.root);
         assert_eq!(verdict, "accepted", "{row} at {}", step.position);
-        kept.0.push(state.ok_or_else(|| format!("Core kept no state at {}", step.position))?);
         put_step(out, row, &trader.id, &step, &verdict)?;
         put(out, &format!("{row}_kind"), kind.as_bytes())?;
         names.push(row.to_string());
@@ -871,8 +866,8 @@ fn run_from(out: &mut Vec<u8>, names: &mut Vec<String>, from: u64, steps: &[(&st
     Ok(())
 }
 
-/// Steps at 2^32 - 1, 2^32, 2^32 + 1, 2^63 and 2^64 - 1, and a faucet claim at 2^32: Core accepts each from the state
-/// a receiver kept at the position before.
+/// Steps at 2^32 - 1, 2^32, 2^32 + 1, 2^63 and 2^64 - 1, and a faucet claim at 2^32: Core accepts each from
+/// the parent its claim names.
 #[test]
 fn core_accepts_steps_across_the_position_type() -> Result<(), String> {
     let mut rows = Vec::new();

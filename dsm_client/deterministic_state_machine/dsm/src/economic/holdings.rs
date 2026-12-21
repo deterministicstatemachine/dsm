@@ -210,6 +210,7 @@ mod tests {
             economic_position: POSITION,
             economic_root: root,
             claim_ref: [0xC7; 32],
+            claim_entry: crate::economic::lineage::activation_parent(),
         })
         .expect("an ordinary admitted position")
     }

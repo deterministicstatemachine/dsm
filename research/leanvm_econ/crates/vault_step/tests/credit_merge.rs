@@ -35,7 +35,7 @@ fn credit_slot(c: &CreditInputs<'_>) -> Slot {
         c.device,
         c.root_prev,
         c.witness.root,
-        parent("claim"),
+        vault_step::econ::claim(c.claim).expect("the claim").0.parent_claim_ref,
         parent("proof"),
         c.witness.operation_digest,
         c.manifest.witness_addr,

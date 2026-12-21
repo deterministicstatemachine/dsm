@@ -109,7 +109,7 @@ fn at_bound(memory: usize, rows: [usize; 7], steps: u32, d15: u32) -> usize {
 /// The claim's signature (S1, verified in the merge): its chain steps and digits equal to 15.
 fn claim_signature(claim: &[u8]) -> (u32, u32) {
     let key: [u8; PK_BYTES] = claim[181..245].try_into().expect("the claim's key");
-    let signed = vault_step::reference::h(econ::TAG_ROOT_CLAIM_SIGN, &[&claim[3..277]]);
+    let signed = vault_step::reference::h(econ::TAG_ROOT_CLAIM_SIGN, &[&claim[3..309]]);
     let at = efp::CLAIM_SIG_AT;
     steps_and_d15(&key, &signed, &claim[at..at + vault_step::spx::SIG_BYTES])
 }
@@ -165,7 +165,7 @@ fn merge_program_run(i: &StepInputs<'_>, history_root: &D32, siblings: &[D32]) -
         step.claim.device,
         root_prev,
         step.witness.root,
-        parent("claim"),
+        step.claim.parent_claim_ref,
         parent("proof"),
         step.successor.operation_digest,
         step.manifest.witness_addr,

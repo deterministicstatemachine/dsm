@@ -185,6 +185,7 @@ async fn a_claim_whose_witness_names_another_parent_is_never_accepted() {
         dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
         &crate::sdk::signing_authority::current_public_key().expect("the device's AK"),
         crate::sdk::signing_authority::current_att_a().expect("the device's AttA"),
+        dsm::economic::lineage::activation_parent(),
     )
     .expect("a claim body");
     let claim = dsm::economic::claim_envelope::sign_economic_root_claim(
@@ -252,6 +253,7 @@ async fn a_claim_repeating_the_paying_step_at_the_next_position_is_never_accepte
         dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
         &crate::sdk::signing_authority::current_public_key().expect("A's AK"),
         crate::sdk::signing_authority::current_att_a().expect("A's AttA"),
+        dsm::economic::lineage::activation_parent(),
     )
     .expect("a claim body");
     let claim = dsm::economic::claim_envelope::sign_economic_root_claim(
@@ -723,6 +725,7 @@ async fn a_second_claim_off_the_chain(payer: &TestDevice, paid_at: u64) {
         dsm::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
         &crate::sdk::signing_authority::current_public_key().expect("the payer's AK"),
         crate::sdk::signing_authority::current_att_a().expect("the payer's AttA"),
+        dsm::economic::lineage::activation_parent(),
     )
     .expect("a claim body");
     let claim = dsm::economic::claim_envelope::sign_economic_root_claim(

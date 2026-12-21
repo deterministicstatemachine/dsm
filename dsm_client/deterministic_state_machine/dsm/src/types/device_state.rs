@@ -3097,6 +3097,7 @@ pub(crate) mod tests {
                 crate::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F,
                 &d.pk,
                 d.att_a,
+                crate::economic::lineage::activation_parent(),
             )
             .expect("claim body");
             let envelope = crate::economic::claim_envelope::sign_economic_root_claim(&body, &d.sk)

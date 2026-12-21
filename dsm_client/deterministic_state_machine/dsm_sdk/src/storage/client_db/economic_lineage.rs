@@ -81,13 +81,15 @@ type AdmittedRow = (
     Option<Vec<u8>>,
     Option<Vec<u8>>,
     Option<Vec<u8>>,
+    Option<Vec<u8>>,
 );
 
 const SELECT_ADMITTED: &str = "SELECT economic_position, claim_kind, economic_root, \
-     fulfillment_id, realize_root, void_root, claim_ref FROM economic_admitted_v2 WHERE id = 1";
+     fulfillment_id, realize_root, void_root, claim_ref, claim_entry FROM economic_admitted_v2 \
+     WHERE id = 1";
 
 const SELECT_ADMITTED_AT: &str = "SELECT economic_position, claim_kind, economic_root, \
-     fulfillment_id, realize_root, void_root, claim_ref FROM economic_admitted_history \
+     fulfillment_id, realize_root, void_root, claim_ref, claim_entry FROM economic_admitted_history \
      WHERE economic_position = ?1";
 
 fn read_admitted_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AdmittedRow> {
@@ -99,6 +101,7 @@ fn read_admitted_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AdmittedRow> {
         r.get::<_, Option<Vec<u8>>>(4)?,
         r.get::<_, Option<Vec<u8>>>(5)?,
         r.get::<_, Option<Vec<u8>>>(6)?,
+        r.get::<_, Option<Vec<u8>>>(7)?,
     ))
 }
 
@@ -109,7 +112,7 @@ fn read_admitted_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AdmittedRow> {
 /// builds its whole lineage on, and a guess here is a guess about which root
 /// the lineage selected.
 fn admitted_from_row(row: AdmittedRow) -> Result<AdmittedEconomicPosition> {
-    let (position, kind, root, fulfillment, realize, void, claim_ref) = row;
+    let (position, kind, root, fulfillment, realize, void, claim_ref, claim_entry) = row;
     let economic_position =
         u64::try_from(position).map_err(|e| anyhow!("position negative: {e}"))?;
     // EXACT SHAPES, both ways. A missing field for the kind was already
@@ -142,6 +145,11 @@ fn admitted_from_row(row: AdmittedRow) -> Result<AdmittedEconomicPosition> {
                     claim_ref.ok_or_else(|| anyhow!("single-root admission has no claim"))?,
                     "claim_ref",
                 )?,
+                claim_entry: digest32(
+                    claim_entry
+                        .ok_or_else(|| anyhow!("single-root admission has no claim entry"))?,
+                    "claim_entry",
+                )?,
             })
         }
         1 => {
@@ -162,6 +170,11 @@ fn admitted_from_row(row: AdmittedRow) -> Result<AdmittedEconomicPosition> {
                     claim_ref.ok_or_else(|| anyhow!("resolved SoFi admission has no claim"))?,
                     "claim_ref",
                 )?,
+                claim_entry: digest32(
+                    claim_entry
+                        .ok_or_else(|| anyhow!("resolved SoFi admission has no claim entry"))?,
+                    "claim_entry",
+                )?,
             })
         }
         2 => {
@@ -169,6 +182,7 @@ fn admitted_from_row(row: AdmittedRow) -> Result<AdmittedEconomicPosition> {
             // precisely what an unresolved position has not done.
             forbid("selected root", root.is_some())?;
             forbid("accepted claim", claim_ref.is_some())?;
+            forbid("claim entry", claim_entry.is_some())?;
             Ok(AdmittedEconomicPosition::UnresolvedSofi {
                 economic_position,
                 fulfillment_id: digest32(
@@ -417,11 +431,12 @@ pub fn record_admitted_with_conn(
     admitted: &AdmittedEconomicPosition,
     leaves: &[([u8; 32], [u8; 32], Vec<u8>)],
 ) -> Result<()> {
-    let (position, kind, root, fulfillment, realize, void, claim_ref) = admitted_row(admitted)?;
+    let (position, kind, root, fulfillment, realize, void, claim_ref, claim_entry) =
+        admitted_row(admitted)?;
     tx.execute(
         "INSERT INTO economic_admitted_v2 (id, economic_position, claim_kind, economic_root, \
-             fulfillment_id, realize_root, void_root, claim_ref)
-         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             fulfillment_id, realize_root, void_root, claim_ref, claim_entry)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(id) DO UPDATE SET
              economic_position = excluded.economic_position,
              claim_kind = excluded.claim_kind,
@@ -429,8 +444,9 @@ pub fn record_admitted_with_conn(
              fulfillment_id = excluded.fulfillment_id,
              realize_root = excluded.realize_root,
              void_root = excluded.void_root,
-             claim_ref = excluded.claim_ref",
-        params![position, kind, root, fulfillment, realize, void, claim_ref],
+             claim_ref = excluded.claim_ref,
+             claim_entry = excluded.claim_entry",
+        params![position, kind, root, fulfillment, realize, void, claim_ref, claim_entry],
     )?;
     record_admitted_history_with_conn(tx, admitted)?;
     tx.execute("DELETE FROM economic_leaf_cache", [])?;
@@ -453,28 +469,31 @@ pub fn record_admitted_history_with_conn(
     tx: &Transaction<'_>,
     admitted: &AdmittedEconomicPosition,
 ) -> Result<()> {
-    let (position, kind, root, fulfillment, realize, void, claim_ref) = admitted_row(admitted)?;
+    let (position, kind, root, fulfillment, realize, void, claim_ref, claim_entry) =
+        admitted_row(admitted)?;
     tx.execute(
         "INSERT INTO economic_admitted_history (economic_position, claim_kind, economic_root, \
-             fulfillment_id, realize_root, void_root, claim_ref)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             fulfillment_id, realize_root, void_root, claim_ref, claim_entry)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
          ON CONFLICT(economic_position) DO UPDATE SET
              claim_kind = excluded.claim_kind,
              economic_root = excluded.economic_root,
              fulfillment_id = excluded.fulfillment_id,
              realize_root = excluded.realize_root,
              void_root = excluded.void_root,
-             claim_ref = excluded.claim_ref",
-        params![position, kind, root, fulfillment, realize, void, claim_ref],
+             claim_ref = excluded.claim_ref,
+             claim_entry = excluded.claim_entry",
+        params![position, kind, root, fulfillment, realize, void, claim_ref, claim_entry],
     )?;
     Ok(())
 }
 
 /// The columns an admitted row holds: position, kind, root, fulfillment,
-/// realize root, void root, claim reference.
+/// realize root, void root, claim reference, claim entry.
 type AdmittedColumns<'a> = (
     i64,
     i64,
+    Option<&'a [u8]>,
     Option<&'a [u8]>,
     Option<&'a [u8]>,
     Option<&'a [u8]>,
@@ -487,8 +506,9 @@ type AdmittedColumns<'a> = (
 fn admitted_row(admitted: &AdmittedEconomicPosition) -> Result<AdmittedColumns<'_>> {
     let position = i64::try_from(admitted.economic_position())
         .map_err(|e| anyhow!("position overflow: {e}"))?;
-    let (kind, root, fulfillment, realize, void, claim_ref): (
+    let (kind, root, fulfillment, realize, void, claim_ref, claim_entry): (
         i64,
+        Option<&[u8]>,
         Option<&[u8]>,
         Option<&[u8]>,
         Option<&[u8]>,
@@ -498,6 +518,7 @@ fn admitted_row(admitted: &AdmittedEconomicPosition) -> Result<AdmittedColumns<'
         AdmittedEconomicPosition::SingleRoot {
             economic_root,
             claim_ref,
+            claim_entry,
             ..
         } => (
             0,
@@ -506,11 +527,13 @@ fn admitted_row(admitted: &AdmittedEconomicPosition) -> Result<AdmittedColumns<'
             None,
             None,
             Some(claim_ref.as_slice()),
+            Some(claim_entry.as_slice()),
         ),
         AdmittedEconomicPosition::ResolvedSofi {
             selected_root,
             fulfillment_id,
             claim_ref,
+            claim_entry,
             ..
         } => (
             1,
@@ -519,6 +542,7 @@ fn admitted_row(admitted: &AdmittedEconomicPosition) -> Result<AdmittedColumns<'
             None,
             None,
             Some(claim_ref.as_slice()),
+            Some(claim_entry.as_slice()),
         ),
         AdmittedEconomicPosition::UnresolvedSofi {
             fulfillment_id,
@@ -532,9 +556,10 @@ fn admitted_row(admitted: &AdmittedEconomicPosition) -> Result<AdmittedColumns<'
             Some(realize_root.as_slice()),
             Some(void_root.as_slice()),
             None,
+            None,
         ),
     };
-    Ok((position, kind, root, fulfillment, realize, void, claim_ref))
+    Ok((position, kind, root, fulfillment, realize, void, claim_ref, claim_entry))
 }
 
 /// Load the cached leaves: `(leaf_key, leaf_value, state CCB bytes)`.
@@ -763,6 +788,7 @@ mod admitted_row_tests {
     const REALIZE: [u8; 32] = [0xA1; 32];
     const VOID: [u8; 32] = [0xB1; 32];
     const CLAIM: [u8; 32] = [0xD1; 32];
+    const ENTRY: [u8; 32] = [0xE1; 32];
 
     /// The columns of one admitted row, by name.
     #[derive(Clone, Copy, Default)]
@@ -772,6 +798,7 @@ mod admitted_row_tests {
         realize: Option<[u8; 32]>,
         void: Option<[u8; 32]>,
         claim: Option<[u8; 32]>,
+        entry: Option<[u8; 32]>,
     }
 
     fn row(kind: i64, c: Columns) -> AdmittedRow {
@@ -783,6 +810,7 @@ mod admitted_row_tests {
             c.realize.map(|r| r.to_vec()),
             c.void.map(|r| r.to_vec()),
             c.claim.map(|r| r.to_vec()),
+            c.entry.map(|r| r.to_vec()),
         )
     }
 
@@ -792,6 +820,7 @@ mod admitted_row_tests {
         realize: None,
         void: None,
         claim: Some(CLAIM),
+        entry: Some(ENTRY),
     };
     const RESOLVED: Columns = Columns {
         root: Some(ROOT),
@@ -799,6 +828,7 @@ mod admitted_row_tests {
         realize: None,
         void: None,
         claim: Some(CLAIM),
+        entry: Some(ENTRY),
     };
     const UNRESOLVED: Columns = Columns {
         root: None,
@@ -806,6 +836,7 @@ mod admitted_row_tests {
         realize: Some(REALIZE),
         void: Some(VOID),
         claim: None,
+        entry: None,
     };
 
     /// Each kind has ONE exact shape, and a row is refused both for a missing
@@ -826,6 +857,7 @@ mod admitted_row_tests {
                 economic_position: 7,
                 economic_root: ROOT,
                 claim_ref: CLAIM,
+                claim_entry: ENTRY,
             }
         );
         assert_eq!(
@@ -835,6 +867,7 @@ mod admitted_row_tests {
                 selected_root: ROOT,
                 fulfillment_id: FID,
                 claim_ref: CLAIM,
+                claim_entry: ENTRY,
             }
         );
         assert_eq!(

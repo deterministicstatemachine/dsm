@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Token steps (creations, debits, credits and burns of device-created tokens and of ERA), built with DSM Core's
-//! public producers and given Core's verdict from a receiver's kept state.
+//! public producers and given Core's verdict from the parent each step's claim names.
 //!
 //! Core reads a token's committed `TokenPolicyV3` bytes in two places. A `Transfer` or a `Burn` carries them in the
 //! signed operation, and the write set re-hashes them to the operation's `policy_commit` and parses them before
@@ -12,15 +12,12 @@
 //! every policy (`token_policy.rs` `parse_token_policy`). What the research proofs must cover is every shape of those
 //! bytes Core accepts and every one it refuses.
 //!
-//! Each row is checked as a receiver checks a payer, from the state it kept (`KeptPeerState`, the owner's lock of
-//! 2026-11-15: "A receiver keeps each payer's last proven state and checks the payer's steps from that state
-//! forward"). One receiver's store keeps the state Core's check of each accepted step returned
-//! (`Checked::kept_states`), for every register, and every row is checked from what it holds strictly below the
-//! row's position: an accepted row adds its state, a refused row adds none. A credit's check reads the payer's step
-//! from the payer's kept state in the same store.
+//! Each row is checked by Core from the parent its claim names (DSM Amendment A14, `peer_root_at`): the root its
+//! witness was built on and the claim before it (`parent_claim_ref`, the entry digest of that claim's exact envelope),
+//! its claim final at the cell routed from that root. Nothing of a peer is kept. A credit's check reads the payer's
+//! debit the same way, from the parent the debit's claim names.
 //!
-//! The harness is `position_range_vectors.rs`'s (an in-memory store Core's check of a peer reads, a receiver's
-//! kept-state store), with Core's own token and credit harness ported from `dsm/tests/economic_acceptance_shapes.rs`:
+//! The harness is `position_range_vectors.rs`'s (an in-memory store Core's check of a peer reads), with Core's own token and credit harness ported from `dsm/tests/economic_acceptance_shapes.rs`:
 //! anchored policies, signed operations, the payer's device chain advanced by `DeviceState::advance`, the receipt of
 //! its step and the acceptance bundle both sides sign.
 //!
@@ -29,8 +26,7 @@
 //! Each field is its name's length (one byte), its name, its length (four bytes, big-endian), its bytes. `network`,
 //! `storage_set_id` and `rows` (the row names, comma separated) once, then for each row, every field prefixed
 //! `{row}_`: `kind` (`faucet`, `debit`, `credit`, `burn` or `create`), `verdict` (`accepted`, or `refused: ` and
-//! Core's words: Core's check of a peer, `validate_peer_step`, on the step from the receiver's kept state at
-//! `position_prev`), the step's fields as the shape vectors write them (`genesis`, `device`, `position_prev`,
+//! Core's words: Core's check of the step from the parent its claim names at `position_prev`, `peer_root_at`), the step's fields as the shape vectors write them (`genesis`, `device`, `position_prev`,
 //! `root_prev`, `authority`, `authority_position`, `ak`, `claim`, `manifest`, `witness`, `successor`, `root`), and
 //! `release` for a faucet claim. A debit, burn, credit or creation also has `policy` (the exact `TokenPolicyV3`
 //! bytes: the bytes the operation carries for a debit, a burn and a credit, the anchored bytes for a creation) and
@@ -89,7 +85,7 @@
 //!
 //! ### Refused rows
 //!
-//! On register E, each from E's state kept at 3:
+//! On register E, each on E's state at 3:
 //!
 //! - `r_nontransferable`: a transfer of 10 NT, whose policy lacks transferable.
 //! - `r_noburn`: a burn of 10 NB, whose policy lacks burn.
@@ -105,7 +101,7 @@
 //!   the producer's for that burn. Core refuses it before any burn rule: decoding the operation its successor
 //!   evidence carries fails (`successor evidence malformed: operation: ... invalid utf-8`).
 //!
-//! On register F (seed 0xF6), each from one kept state at 1: F's faucet claim at 1, as Core's check kept it, its root
+//! On register F (seed 0xF6), each on one state at 1: F's faucet claim at 1, as Core's check accepted it, its root
 //! with a balance of 100 added by hand under the commit of each malformed policy below (no step can create a token
 //! whose policy does not parse, and a transfer needs a balance to debit). Each is a signed transfer of 10 whose
 //! carried policy hashes to the operation's commit and fails to parse:
@@ -117,7 +113,7 @@
 //! - `r_wrapper`: the `TokenPolicyV3` wrapper writes the blob's length as a non-minimal varint.
 //! - `r_ticker`: the ticker is nine characters.
 //!
-//! After the rows on F, on register E again, creations, each from E's state kept at 3 (the first two with Core's
+//! After the rows on F, on register E again, creations, each on E's state at 3 (the first two with Core's
 //! producer's write set, the last two by the producer's rule):
 //!
 //! - `r_faucet_rule`: the anchored policy is valid but its release rule is Faucet (rule byte 1, so no creator,
@@ -175,8 +171,7 @@ use dsm::economic::native_reserve::{
 };
 use dsm::economic::peer_acceptance::acceptance_evidence_addr;
 use dsm::economic::peer_lineage::{
-    validate_peer_step, ConditionalPositionResolver, KeptPeerState, KeptPeerStates, OfflineRecords,
-    PeerEvidenceFetcher, PeerOfflineAccount,
+    peer_root_at, ConditionalPositionResolver, OfflineRecords, PeerEvidenceFetcher, PeerOfflineAccount,
 };
 use dsm::economic::provenance::{PeerLineageFailure, ReserveReleaseWin};
 use dsm::economic::register::{pinned_root_register_members, resolve_root_register_profile, RootCell};
@@ -492,15 +487,33 @@ fn incomplete(why: impl Into<String>) -> PeerLineageFailure {
 }
 
 impl PeerEvidenceFetcher for World {
+    /// What every member holds under `K_root(position)`: the leader's copy of each claim written to a root cell of
+    /// that key, where Core's check looks for the claim it then reads final at the cell routed from the parent the
+    /// claim names (DSM Amendment A14).
     fn register_key_values(
+        &self,
+        genesis: &[u8; 32],
+        device_id: &[u8; 32],
+        position: u64,
+    ) -> Result<Vec<Vec<u8>>, PeerLineageFailure> {
+        let key = dsm::economic::register::economic_root_register_key(genesis, device_id, position);
+        Ok(self
+            .cells
+            .iter()
+            .filter(|(cell, _)| cell.routed().key() == &key)
+            .map(|(cell, claim)| leader_copy(cell.routed(), claim).encode())
+            .collect())
+    }
+
+    /// No carry is published in this store: Core's check of one position from its own parent (`peer_root_at`) reads
+    /// none.
+    fn payer_carries(
         &self,
         _genesis: &[u8; 32],
         _device_id: &[u8; 32],
-        position: u64,
+        _position: u64,
     ) -> Result<Vec<Vec<u8>>, PeerLineageFailure> {
-        Err(incomplete(format!(
-            "this store answers routed cell reads only, not a key read at {position}"
-        )))
+        Ok(Vec::new())
     }
 
     fn register_cell(&self, cell: &RootCell) -> Result<CellEvidence, PeerLineageFailure> {
@@ -596,11 +609,10 @@ impl PeerEvidenceFetcher for World {
     }
 }
 
-/// The receiver's store: the states it kept of each peer, the highest strictly below a position answered.
-#[derive(Default)]
-struct Kept(Vec<KeptPeerState>);
+/// The receiver's records: no offline account of any peer, and nothing kept of a peer's state.
+struct NothingKept;
 
-impl OfflineRecords for Kept {
+impl OfflineRecords for NothingKept {
     fn offline_account_below(
         &self,
         _genesis: &[u8; 32],
@@ -609,22 +621,6 @@ impl OfflineRecords for Kept {
         _position: u64,
     ) -> Result<Option<PeerOfflineAccount>, PeerLineageFailure> {
         Ok(None)
-    }
-}
-
-impl KeptPeerStates for Kept {
-    fn kept_below(
-        &self,
-        genesis: &[u8; 32],
-        device_id: &[u8; 32],
-        position: u64,
-    ) -> Result<Option<KeptPeerState>, PeerLineageFailure> {
-        Ok(self
-            .0
-            .iter()
-            .filter(|k| k.genesis() == genesis && k.device_id() == device_id && k.economic_position() < position)
-            .max_by_key(|k| k.economic_position())
-            .copied())
     }
 }
 
@@ -650,19 +646,18 @@ impl ConditionalPositionResolver for NoConditional {
     }
 }
 
-/// Core's verdict on `(id, position)` from what `kept` holds: `accepted` and the state Core's check kept, or
-/// `refused: ` and Core's own words.
-fn core_verdict(world: &World, id: &Ident, position: u64, root: &[u8; 32], kept: &Kept) -> (String, Option<KeptPeerState>) {
+/// Core's verdict on `(id, position)`: Core's check of the step there from the parent its claim names (DSM Amendment
+/// A14, `peer_root_at`), nothing of the peer kept: `accepted`, or `refused: ` and Core's own words.
+fn core_verdict(world: &World, id: &Ident, position: u64, root: &[u8; 32]) -> String {
     world.served.borrow_mut().clear();
-    match validate_peer_step(world, NETWORK, &id.genesis, &id.devid, position, kept, &NoConditional) {
+    match peer_root_at(world, NETWORK, &id.genesis, &id.devid, position, &NothingKept, &NoConditional) {
         Ok(checked) => {
-            let validated = checked.answer().validated_root();
+            let (validated, _) = checked.answer();
             assert_eq!(validated.economic_position(), position);
             assert_eq!(&validated.economic_root(), root);
-            let state = checked.kept_states().iter().find(|k| k.economic_position() == position).copied();
-            ("accepted".to_string(), state)
+            "accepted".to_string()
         }
-        Err(failure) => (format!("refused: {failure}"), None),
+        Err(failure) => format!("refused: {failure}"),
     }
 }
 
@@ -1089,6 +1084,7 @@ struct Saved {
     balances: BTreeMap<[u8; 32], u64>,
     position: u64,
     root: [u8; 32],
+    claim_entry: [u8; 32],
 }
 
 struct Trader {
@@ -1097,6 +1093,9 @@ struct Trader {
     balances: BTreeMap<[u8; 32], u64>,
     position: u64,
     root: [u8; 32],
+    /// The entry digest of the exact claim at `position` (`activation_parent()` at the activation root): what the
+    /// claim at the next position names as its `parent_claim_ref`.
+    claim_entry: [u8; 32],
 }
 
 impl Trader {
@@ -1107,6 +1106,7 @@ impl Trader {
             balances: BTreeMap::new(),
             position: 0,
             root: empty_economic_root(),
+            claim_entry: dsm::economic::lineage::activation_parent(),
         }
     }
 
@@ -1116,6 +1116,7 @@ impl Trader {
             balances: self.balances.clone(),
             position: self.position,
             root: self.root,
+            claim_entry: self.claim_entry,
         }
     }
 
@@ -1124,6 +1125,7 @@ impl Trader {
         self.balances = saved.balances;
         self.position = saved.position;
         self.root = saved.root;
+        self.claim_entry = saved.claim_entry;
     }
 
     /// The leaf of a debit of `amount` under `policy_commit` from this trader's balance.
@@ -1246,6 +1248,7 @@ impl Trader {
             sigalg::SPHINCS_PLUS_SPX256F,
             &self.id.pk,
             self.id.att_a,
+            self.claim_entry,
         )
         .map_err(why("the claim body"))?;
         let claim = sign_economic_root_claim(&body, &self.id.sk).map_err(why("the claim"))?;
@@ -1270,6 +1273,7 @@ impl Trader {
         };
         self.position = position;
         self.root = post_root;
+        self.claim_entry = dsm::storage_cell::entry_digest(&admitted.claim);
         Ok(admitted)
     }
 
@@ -1440,11 +1444,10 @@ fn kept_vector(name: &str, bytes: &[u8]) -> Result<(), String> {
     ))
 }
 
-/// The rows written so far, the receiver's store, and the published world.
+/// The rows written so far and the published world.
 #[derive(Default)]
 struct Book {
     world: World,
-    kept: Kept,
     out: Vec<u8>,
     names: Vec<String>,
     /// One line per row: its name, kind, verdict and sizes, for the run's output (no key material).
@@ -1454,13 +1457,9 @@ struct Book {
 }
 
 impl Book {
-    /// Core's verdict on `step` of `id` from the kept state below it; an accepted step's state kept.
+    /// Core's verdict on `step` of `id`, from the parent its claim names.
     fn check(&mut self, id: &Ident, step: &Admitted) -> String {
-        let (verdict, state) = core_verdict(&self.world, id, step.position, &step.root, &self.kept);
-        if let Some(state) = state {
-            self.kept.0.push(state);
-        }
-        verdict
+        core_verdict(&self.world, id, step.position, &step.root)
     }
 
     /// Row `row` of `kind`: the step's fields, Core's verdict, and `policy` with its commit where the row names one.
@@ -1523,9 +1522,9 @@ impl Book {
         self.row(row, kind, id, step, &verdict, policy)
     }
 
-    /// A refused step: checked from the state kept before it, which stays the trader's, its claim taken off the
-    /// root cell so the next refused step at that position is the one the cell holds; refused with words holding
-    /// `expect`.
+    /// A refused step: checked from the parent its claim names, which stays the trader's state, its claim taken off
+    /// the root cell so the next refused step at that position is the one the cell holds; refused with words
+    /// holding `expect`.
     #[allow(clippy::too_many_arguments)]
     fn refused(
         &mut self,
@@ -1591,7 +1590,7 @@ impl Book {
     }
 }
 
-/// Every token step and refusal named in the module doc, each with Core's verdict from the receiver's kept state.
+/// Every token step and refusal named in the module doc, each with Core's verdict from the parent its claim names.
 #[test]
 fn core_gives_its_verdicts_on_token_steps() -> Result<(), String> {
     const T_SUPPLY: u64 = 1_000_000;
@@ -1877,15 +1876,14 @@ fn core_gives_its_verdicts_on_token_steps() -> Result<(), String> {
     let step = e.admit(&mut book.world, &bytes, Plan::Producer(&op, CreditSourceFacts::None), &Substrate::plain())?;
     book.refused("r_burn_msg", "burn", &mut e, saved, &step, (&nt.policy, &nt.commit), "operation.decode - details: invalid utf-8")?;
 
-    // ── F: transfers whose carried policy does not parse, from a kept state holding each one's balance ──
+    // ── F: transfers whose carried policy does not parse, on a state holding each one's balance ──
     let mut f = Trader::new(ident(0xF6)?);
     let claim = next_faucet_claim(&book.world)?;
     let f1_step = f.claims_the_faucet(&mut book.world, &claim, &Substrate::plain())?;
-    let (verdict, at_one) = core_verdict(&book.world, &f.id, 1, &f1_step.root, &Kept::default());
+    let verdict = core_verdict(&book.world, &f.id, 1, &f1_step.root);
     if verdict != "accepted" {
         return Err(format!("F's faucet claim: Core gives {verdict}"));
     }
-    let at_one = at_one.ok_or("Core kept no state of F at 1")?;
     // F's faucet claim is the reserve's generation 6, the release G's claim (generation 7) extends. It is written
     // after every row, as fields `f1_*` not named in `rows`, so the rows before stay byte-identical.
     let f1_start = book.out.len();
@@ -1920,8 +1918,8 @@ fn core_gives_its_verdicts_on_token_steps() -> Result<(), String> {
         f.tree.insert(leaf.leaf_key(&f.id.genesis, &f.id.devid), leaf.leaf_value().map_err(why("a leaf value"))?);
         f.balances.insert(domain_hash_bytes(TAG_DSM_POLICY, policy), 100);
     }
+    // Each transfer is built on that root and names F's faucet claim at 1 as its parent.
     f.root = f.tree.root();
-    book.kept.0.push(KeptPeerState::rehydrate_kept(f.id.genesis, f.id.devid, 1, f.root, *at_one.accepted()));
     for (nonce, (row, policy, expect)) in (30u8..).zip(malformed) {
         let saved = f.save();
         let token = Token::of(policy, "BAD");
@@ -1931,7 +1929,7 @@ fn core_gives_its_verdicts_on_token_steps() -> Result<(), String> {
         book.refused(row, "debit", &mut f, saved, &step, (&token.policy, &token.commit), expect)?;
     }
 
-    // ── E again: creations refused by the anchored policy and by the creation record, from E's state kept at 3 ──
+    // ── E again: creations refused by the anchored policy and by the creation record, on E's state at 3 ──
     // r_faucet_rule: a valid policy whose release rule is Faucet (no creator, no signers); Core's producer builds it.
     let saved = e.save();
     let faucet_rule = Token::of(Spec { rule: 1, ..Spec::plain(&e.id, POLICY_FLAG_TRANSFERABLE, "FCT", 1_000) }.policy()?, "FCT");

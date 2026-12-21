@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! SoFi's single-root register steps (a trader's setup, a market vault's creation, an escrow vault's creation),
-//! built with DSM Core's public API and given Core's verdict from a receiver's kept state.
+//! built with DSM Core's public API and given Core's verdict from the parent each step's claim names.
 //!
 //! Core validates each of the three in a payer's lineage as it validates any single-root step: the successor
 //! evidence's operation decides the write set (`write_set.rs` `semantic_write_set`, the `SofiSetup`,
@@ -10,18 +10,18 @@
 //! yields (`lineage.rs` `advance_validated`). None of the three names a credit source (`CreditSourceFacts::None`), so
 //! no object beyond the step's own is read.
 //!
-//! Each row is checked as a receiver checks a payer, from the state it kept (`KeptPeerState`, the owner's lock of
-//! 2026-11-15: "A receiver keeps each payer's last proven state and checks the payer's steps from that state
-//! forward"), with `token_range_vectors.rs`'s harness (an in-memory store Core's check of a peer reads, a receiver's
-//! kept-state store, signed operations, Core's producer of the write set).
+//! Each row is checked by Core from the parent its claim names (DSM Amendment A14, `peer_root_at`): the root its
+//! witness was built on and the claim before it (`parent_claim_ref`, the entry digest of that claim's exact envelope),
+//! its claim final at the cell routed from that root. Nothing of a peer is kept. The harness is
+//! `token_range_vectors.rs`'s (an in-memory store Core's check of a peer reads, signed operations, Core's producer of
+//! the write set).
 //!
 //! ## The vector (`vectors/sofi_range.bin`)
 //!
 //! Each field is its name's length (one byte), its name, its length (four bytes, big-endian), its bytes. `network`,
 //! `storage_set_id` and `rows` (the row names, comma separated) once, then for each row, every field prefixed
 //! `{row}_`: `kind` (`faucet`, `create`, `vault`, `escrow` or `setup`), `verdict` (`accepted`, or `refused: ` and
-//! Core's words: Core's check of a peer, `validate_peer_step`, on the step from the receiver's kept state at
-//! `position_prev`), and the step's fields as the shape vectors write them (`genesis`, `device`, `position_prev`,
+//! Core's words: Core's check of the step from the parent its claim names at `position_prev`, `peer_root_at`), and the step's fields as the shape vectors write them (`genesis`, `device`, `position_prev`,
 //! `root_prev`, `authority`, `authority_position`, `ak`, `claim`, `manifest`, `witness`, `successor`, `root`, and
 //! `release` for a faucet claim). An accepted token creation also has `policy` and `policy_commit`; an accepted
 //! vault or escrow creation `vault_id` and `genesis_root` (Core's derivations from the preimage); an accepted setup
@@ -44,7 +44,7 @@
 //! - `b1`: register B (seed 0xB2) claims the faucet. `b2`, `b3`: B's setups with A's market vault and with A's ERA
 //!   escrow vault.
 //!
-//! ### Refused rows (each from A's state kept at 7)
+//! ### Refused rows (each on A's state at 7)
 //!
 //! - `r_setup_twice`: a second setup of the market vault, its new `h⁰` written over the leaf `a6` inserted.
 //! - `r_setup_foreign`: a body naming B's genesis and device in A's register.
@@ -110,8 +110,7 @@ use dsm::economic::native_reserve::{
     ERA_FAUCET_PAYOUT,
 };
 use dsm::economic::peer_lineage::{
-    validate_peer_step, ConditionalPositionResolver, KeptPeerState, KeptPeerStates, OfflineRecords,
-    PeerEvidenceFetcher, PeerOfflineAccount,
+    peer_root_at, ConditionalPositionResolver, OfflineRecords, PeerEvidenceFetcher, PeerOfflineAccount,
 };
 use dsm::economic::provenance::{PeerLineageFailure, ReserveReleaseWin};
 use dsm::economic::register::{pinned_root_register_members, resolve_root_register_profile, RootCell};
@@ -399,15 +398,33 @@ fn incomplete(why: impl Into<String>) -> PeerLineageFailure {
 }
 
 impl PeerEvidenceFetcher for World {
+    /// What every member holds under `K_root(position)`: the leader's copy of each claim written to a root cell of
+    /// that key, where Core's check looks for the claim it then reads final at the cell routed from the parent the
+    /// claim names (DSM Amendment A14).
     fn register_key_values(
+        &self,
+        genesis: &[u8; 32],
+        device_id: &[u8; 32],
+        position: u64,
+    ) -> Result<Vec<Vec<u8>>, PeerLineageFailure> {
+        let key = dsm::economic::register::economic_root_register_key(genesis, device_id, position);
+        Ok(self
+            .cells
+            .iter()
+            .filter(|(cell, _)| cell.routed().key() == &key)
+            .map(|(cell, claim)| leader_copy(cell.routed(), claim).encode())
+            .collect())
+    }
+
+    /// No carry is published in this store: Core's check of one position from its own parent (`peer_root_at`) reads
+    /// none.
+    fn payer_carries(
         &self,
         _genesis: &[u8; 32],
         _device_id: &[u8; 32],
-        position: u64,
+        _position: u64,
     ) -> Result<Vec<Vec<u8>>, PeerLineageFailure> {
-        Err(incomplete(format!(
-            "this store answers routed cell reads only, not a key read at {position}"
-        )))
+        Ok(Vec::new())
     }
 
     fn register_cell(&self, cell: &RootCell) -> Result<CellEvidence, PeerLineageFailure> {
@@ -483,11 +500,10 @@ impl PeerEvidenceFetcher for World {
     }
 }
 
-/// The receiver's store: the states it kept of each peer, the highest strictly below a position answered.
-#[derive(Default)]
-struct Kept(Vec<KeptPeerState>);
+/// The receiver's records: no offline account of any peer, and nothing kept of a peer's state.
+struct NothingKept;
 
-impl OfflineRecords for Kept {
+impl OfflineRecords for NothingKept {
     fn offline_account_below(
         &self,
         _genesis: &[u8; 32],
@@ -496,22 +512,6 @@ impl OfflineRecords for Kept {
         _position: u64,
     ) -> Result<Option<PeerOfflineAccount>, PeerLineageFailure> {
         Ok(None)
-    }
-}
-
-impl KeptPeerStates for Kept {
-    fn kept_below(
-        &self,
-        genesis: &[u8; 32],
-        device_id: &[u8; 32],
-        position: u64,
-    ) -> Result<Option<KeptPeerState>, PeerLineageFailure> {
-        Ok(self
-            .0
-            .iter()
-            .filter(|k| k.genesis() == genesis && k.device_id() == device_id && k.economic_position() < position)
-            .max_by_key(|k| k.economic_position())
-            .copied())
     }
 }
 
@@ -537,29 +537,18 @@ impl ConditionalPositionResolver for NoConditional {
     }
 }
 
-/// Core's verdict on `(id, position)` from what `kept` holds: `accepted` and the state Core's check kept, or
-/// `refused: ` and Core's own words.
-fn core_verdict(
-    world: &World,
-    id: &Ident,
-    position: u64,
-    root: &[u8; 32],
-    kept: &Kept,
-) -> (String, Option<KeptPeerState>) {
+/// Core's verdict on `(id, position)`: Core's check of the step there from the parent its claim names (DSM Amendment
+/// A14, `peer_root_at`), nothing of the peer kept: `accepted`, or `refused: ` and Core's own words.
+fn core_verdict(world: &World, id: &Ident, position: u64, root: &[u8; 32]) -> String {
     world.served.borrow_mut().clear();
-    match validate_peer_step(world, NETWORK, &id.genesis, &id.devid, position, kept, &NoConditional) {
+    match peer_root_at(world, NETWORK, &id.genesis, &id.devid, position, &NothingKept, &NoConditional) {
         Ok(checked) => {
-            let validated = checked.answer().validated_root();
+            let (validated, _) = checked.answer();
             assert_eq!(validated.economic_position(), position);
             assert_eq!(&validated.economic_root(), root);
-            let state = checked
-                .kept_states()
-                .iter()
-                .find(|k| k.economic_position() == position)
-                .copied();
-            ("accepted".to_string(), state)
+            "accepted".to_string()
         }
-        Err(failure) => (format!("refused: {failure}"), None),
+        Err(failure) => format!("refused: {failure}"),
     }
 }
 
@@ -784,6 +773,7 @@ struct Saved {
     balances: BTreeMap<[u8; 32], u64>,
     position: u64,
     root: [u8; 32],
+    claim_entry: [u8; 32],
 }
 
 struct Trader {
@@ -792,6 +782,9 @@ struct Trader {
     balances: BTreeMap<[u8; 32], u64>,
     position: u64,
     root: [u8; 32],
+    /// The entry digest of the exact claim at `position` (`activation_parent()` at the activation root): what the
+    /// claim at the next position names as its `parent_claim_ref`.
+    claim_entry: [u8; 32],
 }
 
 impl Trader {
@@ -802,6 +795,7 @@ impl Trader {
             balances: BTreeMap::new(),
             position: 0,
             root: empty_economic_root(),
+            claim_entry: dsm::economic::lineage::activation_parent(),
         }
     }
 
@@ -811,6 +805,7 @@ impl Trader {
             balances: self.balances.clone(),
             position: self.position,
             root: self.root,
+            claim_entry: self.claim_entry,
         }
     }
 
@@ -819,6 +814,7 @@ impl Trader {
         self.balances = saved.balances;
         self.position = saved.position;
         self.root = saved.root;
+        self.claim_entry = saved.claim_entry;
     }
 
     /// The leaf of a debit of `amount` under `policy_commit` from this trader's balance.
@@ -927,6 +923,7 @@ impl Trader {
             sigalg::SPHINCS_PLUS_SPX256F,
             &self.id.pk,
             self.id.att_a,
+            self.claim_entry,
         )
         .map_err(why("the claim body"))?;
         let claim = sign_economic_root_claim(&body, &self.id.sk).map_err(why("the claim"))?;
@@ -958,6 +955,7 @@ impl Trader {
         };
         self.position = position;
         self.root = post_root;
+        self.claim_entry = dsm::storage_cell::entry_digest(&admitted.claim);
         Ok(admitted)
     }
 
@@ -1062,11 +1060,10 @@ fn kept_vector(name: &str, bytes: &[u8]) -> Result<(), String> {
     ))
 }
 
-/// The rows written so far, the receiver's store, and the published world.
+/// The rows written so far and the published world.
 #[derive(Default)]
 struct Book {
     world: World,
-    kept: Kept,
     out: Vec<u8>,
     names: Vec<String>,
     /// One line per row: its name, kind, verdict and sizes, for the run's output (no key material).
@@ -1261,13 +1258,9 @@ impl Trader {
 }
 
 impl Book {
-    /// Core's verdict on `step` of `id` from the kept state below it; an accepted step's state kept.
+    /// Core's verdict on `step` of `id`, from the parent its claim names.
     fn check(&mut self, id: &Ident, step: &Admitted) -> String {
-        let (verdict, state) = core_verdict(&self.world, id, step.position, &step.root, &self.kept);
-        if let Some(state) = state {
-            self.kept.0.push(state);
-        }
-        verdict
+        core_verdict(&self.world, id, step.position, &step.root)
     }
 
     /// Row `row` of `kind`: the step's fields, Core's verdict, and `extra` fields.
@@ -1328,9 +1321,9 @@ impl Book {
         self.row(row, kind, id, step, &verdict, extra)
     }
 
-    /// A refused step: checked from the state kept before it, which stays the trader's, its claim taken off the
-    /// root cell so the next refused step at that position is the one the cell holds; refused with words holding
-    /// `expect`.
+    /// A refused step: checked from the parent its claim names, which stays the trader's state, its claim taken off
+    /// the root cell so the next refused step at that position is the one the cell holds; refused with words
+    /// holding `expect`.
     fn refused(
         &mut self,
         row: &str,
@@ -1350,8 +1343,8 @@ impl Book {
         self.row(row, kind, &trader.id, step, &verdict, &[])
     }
 
-    /// A step whose verdict is recorded whatever it is: checked from the state kept before it, which stays the
-    /// trader's whatever the verdict, its claim taken off the root cell and any state Core kept for it dropped.
+    /// A step whose verdict is recorded whatever it is: checked from the parent its claim names, which stays the
+    /// trader's state whatever the verdict, its claim taken off the root cell.
     fn recorded(
         &mut self,
         row: &str,
@@ -1360,7 +1353,7 @@ impl Book {
         saved: Saved,
         step: &Admitted,
     ) -> Result<(), String> {
-        let (verdict, _) = core_verdict(&self.world, &trader.id, step.position, &step.root, &self.kept);
+        let verdict = core_verdict(&self.world, &trader.id, step.position, &step.root);
         self.world.cells.pop();
         trader.restore(saved);
         self.row(row, kind, &trader.id, step, &verdict, &[])
@@ -1417,7 +1410,7 @@ fn ordered(x: ([u8; 32], u64), y: ([u8; 32], u64)) -> (([u8; 32], u64), ([u8; 32
     }
 }
 
-/// Every SoFi step and refusal named in the module doc, each with Core's verdict from the receiver's kept state.
+/// Every SoFi step and refusal named in the module doc, each with Core's verdict from the parent its claim names.
 #[test]
 fn core_gives_its_verdicts_on_sofi_steps() -> Result<(), String> {
     const T_SUPPLY: u64 = 1_000_000;
@@ -1513,7 +1506,7 @@ fn core_gives_its_verdicts_on_sofi_steps() -> Result<(), String> {
     let b3 = b.admit_op(&mut book.world, &op, CreditSourceFacts::None, &Substrate::plain())?;
     book.accepted("b3", "setup", &b.id, &b3, &[("vault_id", &ev.vault_id)])?;
 
-    // ── Refused setups, each from A's state kept at 7 ──
+    // ── Refused setups, each on A's state at 7 ──
     let substrate = Substrate::plain();
 
     // r_setup_twice: a second setup of the market vault, its h⁰ written over the leaf a6 inserted.
@@ -1646,7 +1639,7 @@ fn core_gives_its_verdicts_on_sofi_steps() -> Result<(), String> {
     let step = a.admit_op(&mut book.world, &op, CreditSourceFacts::None, &substrate)?;
     book.recorded("x_setup_sig", "setup", &mut a, saved, &step)?;
 
-    // ── Refused market vault creations, each from A's state kept at 7 ──
+    // ── Refused market vault creations, each on A's state at 7 ──
     let p = a.position + 1;
     let ((ta, amount_a), (tb, amount_b)) = ordered((era(), 1_000), (t.commit, 10_000));
     let debits = |a: &Trader, x: ([u8; 32], u64), y: ([u8; 32], u64)| -> Result<Vec<Leaf>, String> {
@@ -1770,7 +1763,7 @@ fn core_gives_its_verdicts_on_sofi_steps() -> Result<(), String> {
     let step = a.admit_op(&mut book.world, &op, CreditSourceFacts::None, &substrate)?;
     book.recorded("x_vault_sig", "vault", &mut a, saved, &step)?;
 
-    // ── Refused escrow vault creations, each from A's state kept at 7 ──
+    // ── Refused escrow vault creations, each on A's state at 7 ──
     let escrow_rows: Vec<(&str, &str)> = vec![
         (
             "r_escrow_reserve_b",
@@ -1896,7 +1889,7 @@ fn verdict_signer(seed: u8) -> Result<EscrowSigner, String> {
 /// `parse_token_policy` per policy), so a signer key is distinct within its own policy's signer set
 /// (`token_policy.rs` `creator_and_signers`) and two policies may name one key.
 ///
-/// Refused, from S's state kept at 3: `r_shared_dup`, a market vault of `SHA` and a third token whose policy names S's
+/// Refused, on S's state at 3: `r_shared_dup`, a market vault of `SHA` and a third token whose policy names S's
 /// key twice, both policies carried (S holds a balance of it by hand: no creation of it can be accepted). Core
 /// refuses the second policy ("names a signer twice"). The vector names the tokens' policies (`token_policy{k}`, in
 /// creation order) once.
@@ -1930,7 +1923,7 @@ fn sofi_shared_signer_with_cores_verdicts() -> Result<(), String> {
         Ok((g, unsigned, market))
     };
 
-    // r_shared_dup first, from S's state kept at 3 (refused rows restore it).
+    // r_shared_dup first, on S's state at 3 (refused rows restore it).
     let saved = s.save();
     let dup = Token::of(policy_of(&s.id, "SHD", vec![key.clone(), key.clone()])?);
     s.balances.insert(dup.commit, 3_000);
