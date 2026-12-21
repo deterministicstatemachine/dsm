@@ -465,20 +465,27 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                                         own_econ[GEN ** i] = 0
 "#;
 
-/// Research build: a debit's or a burn's one proof (`EconomicWork::Payment`), in place of its step, merge, successor
-/// leaf and discharge. In one trace, the checks of each, as their own arms make them:
+/// Research build: a debit's or a burn's one proof (`EconomicWork::Payment`), the only proof of one: every debit or
+/// burn Core accepts. In one trace, the checks of the step, the merge and the facts the merge owes, as their own arms
+/// make them:
 ///
 /// - the step (`es_debit`, as `es_step` runs it for a transfer the device pays or a burn) and its statement, cell for
 ///   cell as the step arm writes it; its parent the carry among the children (mark 3, the same network, genesis and
 ///   device, at the step's position and root before, owing nothing), whose fields it takes as the step arm does. A
 ///   debit is never the first step (its balance is never under the activation root), so there is no activation arm;
 /// - the merge (`ef_carry_of`, pay 1): Core's Final reading of the claim's cell, the claim decoded naming the step, its
-///   field 10 the step's claim before, the authority fact inherited from the parent, the debit statement opened, the
-///   carry with its history leaf written. The step's statement digest (BLAKE3 of its 38 cells) is what the carry names
-///   as its proof, there being no step proof;
-/// - the successor evidence read whole as Core reads it (`ss_segment_of`, ns 1, the first segment and the last), its
-///   address, C, operation digest, recipient, token, amount and kind in the fact it computes, which must be the very
-///   fact the merge owes (the list of it alone): what the discharge checks of a facts node's list.
+///   field 10 the step's claim before, the authority fact (inherited from the parent, or owed), the debit statement
+///   opened, the carry with its history leaf written. The step's statement digest (BLAKE3 of its 38 cells) is what
+///   the carry names as its proof, there being no step proof;
+/// - the successor evidence, of any length Core admits, read as Core reads it: every segment of the planner's read
+///   (`ss_segment_of`, ns 1) in this trace, each after the first starting from the state the one before it ends at
+///   (the digest it hands on), the first from the evidence's start, the last ending in the fact; its address, C,
+///   operation digest, recipient, token, amount, kind and any authority policy in the fact;
+/// - unless the step inherits its authority, the authority evidence read as the authority leaf reads it: every
+///   segment (`as_segment`) chained the same way, each walked object's signature verified in the segment holding its
+///   bytes, the last ending in the fact;
+/// - the list of those facts (the authority's first when owed, then the successor's) the very list the merge owes:
+///   what the discharge checks of a facts node's list.
 ///
 /// The device's own two signatures (the claim's S1 and the successor evidence's) are the only checks left out: each
 /// is hinted to the cells its check writes, so the hashes read the exact bytes, and the receiver verifies both natively
@@ -535,15 +542,80 @@ def ec_payment(cv, ncg, cpi, own, stride: Const, off: Const):
     ps[GEN ** 35] = pv[GEN ** 35]
     # The step's statement digest: BLAKE3 of its 38 cells, the proof the carry names.
     sd = ef_chunk(ps, 0, GEN ** 10, 32, 10)
-    o0, o1 = ef_carry_of(ps, sd[0], sd[1], own, 1)
-    # The successor evidence, read whole, and the fact the merge owes, discharged here.
-    zf, zl, zi0, zi1, zo0, zo1 = ss_segment_of(1)
-    assert zf == 1
-    assert zl == 1
-    l0, l1 = fx_append(FX_L0_0, FX_L0_1, zo0, zo1)
-    assert l0 == o0
-    assert l1 == o1
+    o0, o1, inh = ef_carry_of(ps, sd[0], sd[1], own, 1)
+    # The successor evidence's fact, read whole; the authority evidence's before it unless inherited. Their list is
+    # the one the merge owes.
+    z0, z1 = ec_successor_read()
+    lr = StackBuf(2)
+    if inh == 1:
+        l0, l1 = fx_append(FX_L0_0, FX_L0_1, z0, z1)
+        lr[0] = l0
+        lr[1] = l1
+    else:
+        a0, a1 = ec_authority_read()
+        m0, m1 = fx_append(FX_L0_0, FX_L0_1, a0, a1)
+        n0, n1 = fx_append(m0, m1, z0, z1)
+        lr[0] = n0
+        lr[1] = n1
+    assert lr[0] == o0
+    assert lr[1] == o1
     return
+
+
+def ec_successor_read():
+    # Every segment of the successor evidence's read, in order, in this trace: the first from the evidence's start
+    # (first), each after it from the digest the one before it ends at (not first, the one before not the last), the
+    # last ending in the fact. The device's signature, read by the last, is hinted (ns 1). ec_succ_more is 2^(segments - 1).
+    nr = hint_witness("ec_succ_more")
+    assert log(nr) < 4096
+    cs = HeapBuf(nr * nr * GEN ** 2)
+    lf = HeapBuf(nr * GEN)
+    fi, la, i0, i1, o0, o1 = ss_segment_of(1)
+    assert fi == 1
+    cs[1] = o0
+    cs[GEN] = o1
+    lf[1] = la
+    for xj in mul_range(1, nr):
+        x2 = xj * xj
+        assert lf[xj] == 0
+        f2, l2, j0, j1, p0, p1 = ss_segment_of(1)
+        assert f2 == 0
+        assert j0 == cs[x2]
+        assert j1 == cs[x2 * GEN]
+        cs[x2 * GEN ** 2] = p0
+        cs[x2 * GEN ** 3] = p1
+        lf[xj * GEN] = l2
+    assert lf[nr] == 1
+    n2 = nr * nr
+    return cs[n2], cs[n2 * GEN]
+
+
+def ec_authority_read():
+    # Every segment of the authority evidence's read (guests/auth_seg.py), chained as ec_successor_read chains the
+    # successor's: each walked object's signature verified in the segment holding its bytes, the last ending in the
+    # fact. ec_auth_more is 2^(segments - 1).
+    nr = hint_witness("ec_auth_more")
+    assert log(nr) < 4096
+    cs = HeapBuf(nr * nr * GEN ** 2)
+    lf = HeapBuf(nr * GEN)
+    fi, la, i0, i1, o0, o1 = as_segment()
+    assert fi == 1
+    cs[1] = o0
+    cs[GEN] = o1
+    lf[1] = la
+    for xj in mul_range(1, nr):
+        x2 = xj * xj
+        assert lf[xj] == 0
+        f2, l2, j0, j1, p0, p1 = as_segment()
+        assert f2 == 0
+        assert j0 == cs[x2]
+        assert j1 == cs[x2 * GEN]
+        cs[x2 * GEN ** 2] = p0
+        cs[x2 * GEN ** 3] = p1
+        lf[xj * GEN] = l2
+    assert lf[nr] == 1
+    n2 = nr * nr
+    return cs[n2], cs[n2 * GEN]
 "#;
 
 fn first_source() -> String {

@@ -5,8 +5,9 @@
 //! device's signature verified in the proof holding its bytes.
 //!
 //! - The debit: Core's register of `economic_debit_step.bin` (its carry K_1 proven here as `core_shapes` proves it)
-//!   paying at position 2 with evidence whose own signature field fills it to the cap: the step, the merge, the
-//!   evidence's fact in segments, the discharge to K_2 owing nothing at the root Core's witness names.
+//!   paying at position 2 with evidence whose own signature field fills it to the cap, in one proof
+//!   (`EconomicWork::Payment`): the step, the merge, every segment of the evidence's read in the one trace, K_2 owing
+//!   nothing at the root Core's witness names, held to no gate.
 //! - The faucet claim: the same register's faucet claim at position 1 with entropy filling its evidence to the cap:
 //!   the step, the merge, the authority leaf, the evidence's fact in segments, F_res from RC_1, the discharge to K_1.
 //! - The credit's own evidence (`csucc`): the payee's own transfer to itself at the cap, Core's verifier accepting it:
@@ -19,8 +20,8 @@
 
 use aggregation::successor::{self as succ, Of};
 use aggregation::{
-    AggregateError, AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts, EconomicKind, EconomicMerge,
-    EconomicStep, EconomicStepKind, EconomicWork, OutputClaims, aggregate_economic, aggregate_economic_work,
+    AggregateProof, EconomicClaims, EconomicDischarge, EconomicFacts, EconomicKind, EconomicMerge,
+    EconomicPayment, EconomicStep, EconomicStepKind, EconomicWork, OutputClaims, aggregate_economic, aggregate_economic_work,
 };
 use isa::{Prover, Stats};
 use lean_vm_core::StableProver;
@@ -232,9 +233,10 @@ fn faucet_carry(name: &str, first: &StepInputs<'_>, release: &[u8], long: Option
 }
 
 /// The debit at the store's cap: Core accepts the step at position 2 whose evidence's own signature field fills it to
-/// 1,048,576 bytes. The guest proves the step over K_1, the merge, the evidence's fact in the planner's segments, and
-/// the discharge to K_2 owing nothing at the root Core's witness names. A whole read of the evidence is refused
-/// before proving: one proof holds no more than its budget.
+/// 1,048,576 bytes (the field the evidence hashes most). The guest proves it in one proof over K_1
+/// (`EconomicWork::Payment`): the step, the merge, every segment of the evidence's read in the one trace, the fact
+/// closing the merge's list, K_2 owing nothing at the root Core's witness names. Its committed words, memory cells,
+/// trace sizes and time are printed (`PAYMENT` line); it is held to no gate.
 #[test]
 fn core_accepts_and_the_guest_proves_a_debit_at_the_store_cap() {
     let (k1, history, root_1) = register_at_1();
@@ -242,24 +244,38 @@ fn core_accepts_and_the_guest_proves_a_debit_at_the_store_cap() {
     let s = step(&f, "debit");
     let i = &s.inputs;
     assert_eq!((i.position_prev, i.root_prev), (1, root_1), "a step at 2 of the register");
+    assert_eq!(i.successor.len(), CAP, "evidence at the store's cap");
     let debit = econ::debit_step(i).unwrap_or_else(|e| panic!("the step reference: {}", e.0));
-    let step2 = EconomicStep { step: EconomicStepKind::Debit(debit.clone()), position_prev: 1, root_prev: i.root_prev };
-    let step2 = aggregate_economic::<StableProver>(std::slice::from_ref(&k1), vec![], vec![], None, OutputClaims::All, 1, &[], Some(&step2))
-        .map(|(claims, proof, _)| (claims, proof))
-        .expect("the step");
-    let merge = EconomicMerge { claim: i.claim.to_vec(), owed: efp::Owed::of(&debit), history: history.siblings(2) };
-    let carry = work("debit: the merge", &[step2], EconomicWork::Merge(&merge));
-    let c2 = carry.0.economic.expect("the carry");
-    let (key, signed) = (debit.owed[3].key, debit.owed[3].message);
-    assert_eq!(key, s.key);
-    let fact = stream::successor_fact(i.successor, &i.genesis, &i.device, &key).expect("Core accepts the evidence");
-    assert_eq!(c2.owed, vault_step::facts::list(&[fact]), "the carry owes the evidence's fact alone");
-    let whole = aggregate_economic_work::<StableProver>(&[], 1, EconomicWork::Facts(&EconomicFacts { successor: Some((i.successor.to_vec(), key, signed)), ..leaf_of() }));
-    assert!(matches!(whole, Err(AggregateError::InvalidInput(_))), "a whole read of 1 MiB is refused before proving");
-    let p = proven_fact("debit", i.successor, key, signed, Of::Debit);
-    assert_eq!(p.facts.0.economic.expect("a list").network, c2.owed, "the facts proven are the owed list");
-    let k2 = work("debit: the discharge", &[carry, p.facts], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 }));
-    let s2 = k2.0.economic.expect("K_2");
+    assert_eq!(debit.owed[3].key, s.key);
+    let plan = vault_step::successor_seg_program::Plan::new(i.successor, &[]);
+    let payment = EconomicPayment {
+        step: debit.clone(),
+        position_prev: 1,
+        root_prev: i.root_prev,
+        claim: i.claim,
+        owed: efp::Owed::of(&debit),
+        history: history.siblings(2),
+        successor: i.successor,
+        authority: i.authority,
+    };
+    let t = std::time::Instant::now();
+    let (claims, proof, st) = aggregate_economic_work::<StableProver>(std::slice::from_ref(&k1), 1, EconomicWork::Payment(&payment))
+        .expect("the debit in one proof");
+    let ms = t.elapsed().as_millis();
+    assert!(proof.verify_economic(&claims), "the proof verifies");
+    eprintln!(
+        "PAYMENT debit at the store's cap: evidence {} bytes, {} segments, committed={} (2^{:.2}) memory={} (padded 2^{}) cycles={} rows={:?} prove_ms={ms} proof_bytes={}",
+        i.successor.len(),
+        plan.segments.len(),
+        st.total_committed,
+        (st.total_committed as f64).log2(),
+        st.memory_used,
+        st.memory_used.next_power_of_two().trailing_zeros(),
+        st.cycles,
+        st.table_heights,
+        proof.to_bytes().len()
+    );
+    let s2 = claims.economic.expect("K_2");
     assert_eq!((s2.kind, s2.position, s2.root, s2.owed), (EconomicKind::Carry, 2, debit.witness.root, [0; 32]), "K_2");
 }
 

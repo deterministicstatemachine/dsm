@@ -290,12 +290,17 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// Re-pinned for a payment's one proof (`EconomicWork::Payment`, `ec_payment`): a debit's or a burn's step, merge,
 /// successor read and discharge in one node over its parent carry, the device's own two signatures left to Core.
 /// 470,337 instructions (compiled for 2^20). Was 559f564a60480b34b78511e1a56a465e3d1e28d05d6543fc9264a782b969cd99.
+///
+/// Re-pinned for every debit or burn in that one proof: successor evidence of any length Core admits read in the
+/// trace (every segment, chained), and the authority evidence read in the trace (every segment, each walked object's
+/// signature verified) when the step does not inherit it. 470,535 instructions (compiled for 2^20). Was
+/// 4c45500a464dace48eee5f0521691cdf9f39c35ad3fe04855755d987aca37cf9.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "4c45500a464dace48eee5f0521691cdf9f39c35ad3fe04855755d987aca37cf9";
+const SECOND_PROGRAM_IV: &str = "602d6e39f963361f577f3fb1f070129f98159a89e3187fb9af523e2e8b966930";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
@@ -3765,7 +3770,7 @@ fn payment_bench() {
 /// The one proof's input for Core's debit `i` (as `debit_step` accepts it) with the history siblings of its position.
 fn e_payment<'a>(i: &vault_step::econ::StepInputs<'a>, d: vault_step::econ::DebitStep<'a>, history: &[[u8; 32]]) -> EconomicPayment<'a> {
     let owed = vault_step::econ_final_program::Owed::of(&d);
-    EconomicPayment { step: d, position_prev: i.position_prev, root_prev: i.root_prev, claim: i.claim, owed, history: history.to_vec(), successor: i.successor }
+    EconomicPayment { step: d, position_prev: i.position_prev, root_prev: i.root_prev, claim: i.claim, owed, history: history.to_vec(), successor: i.successor, authority: i.authority }
 }
 
 fn e_pay(kids: &[ENode], p: &EconomicPayment<'_>) -> EMade {
@@ -3830,6 +3835,127 @@ fn a_payment_is_one_proof_of_the_carry_the_four_proofs_state() {
     let fold = e_made("B fold", e_work(&[p.b_leaf.clone(), facts], EconomicWork::Facts(&e_facts(vec![(0, vec![p.fa_b]), (1, vec![fc, src])]))));
     let bk1 = e_made("B discharge", e_work(&[p.b_merge.clone(), fold], EconomicWork::Discharge(&EconomicDischarge { carry: 0, facts: 1 })));
     assert_eq!(bk1.0.economic.expect("B's K_1").owed, [0; 32], "B's credit of A's one-proof payment owes nothing");
+}
+
+/// Research build: Core's OnlineChecked transfer (`economic_online_checked.bin`: its successor evidence carrying the
+/// authority tail) in one proof over its K_1; the carry the four proofs state but its proof cell.
+#[test]
+fn an_online_checked_transfer_is_one_proof() {
+    StableProver::init();
+    let (at2, k1, hist) = e_online_register();
+    let d = vault_step::econ::debit_step(&at2).expect("Core's OnlineChecked transfer");
+    assert_eq!(d.successor.kind, vault_step::facts::KIND_ONLINE_CHECKED);
+    let plan = vault_step::successor_seg_program::Plan::new(at2.successor, &[]);
+    let t = std::time::Instant::now();
+    let (c, proof, s) = e_pay(std::slice::from_ref(&k1), &e_payment(&at2, d, &hist.siblings(2))).expect("the OnlineChecked transfer in one proof");
+    let ms = t.elapsed().as_millis();
+    assert!(proof.verify_economic(&c), "the proof verifies");
+    eprintln!(
+        "PAY OnlineChecked: evidence {} bytes, {} segments, committed={} memory={} cycles={} prove_ms={ms}",
+        at2.successor.len(),
+        plan.segments.len(),
+        s.total_committed,
+        s.memory_used,
+        s.cycles
+    );
+    let four = e_debit(&at2, &k1, &hist.siblings(2));
+    e_same_carry("the OnlineChecked transfer", &(c, proof), &four);
+}
+
+const LONG_VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/long_successor.bin");
+
+/// The long vector's debit at the store's cap (`long_successor.bin`, row `debit`): the register of
+/// `economic_debit_step.bin` paying at 2 with evidence of 1,048,576 bytes.
+fn e_long_debit() -> vault_step::econ::StepInputs<'static> {
+    let f = vault_step::econ::vector_fields(LONG_VECTOR).expect("the vector");
+    let d = |name: &str| -> [u8; 32] { f[name].try_into().expect("32 bytes") };
+    assert_eq!(f["debit_verdict"], b"accepted", "Core's verdict");
+    vault_step::econ::StepInputs {
+        network: f["network"],
+        storage_set_id: d("storage_set_id"),
+        genesis: d("debit_genesis"),
+        device: d("debit_device"),
+        position_prev: u64::from_be_bytes(f["debit_position_prev"].try_into().expect("8 bytes")),
+        root_prev: d("debit_root_prev"),
+        claim: f["debit_claim"],
+        manifest: f["debit_manifest"],
+        witness: f["debit_witness"],
+        successor: f["debit_successor"],
+        authority: f["debit_authority"],
+    }
+}
+
+/// Replaces the honest host's read of `evidence` (one segment) with the read cut at `cuts`, every segment in order:
+/// the streams the one-segment read gave taken away (none of them anyone else's), the segment count and the
+/// signature's cells (the last `ss_sig` entry) given anew.
+fn e_resegment(h: &mut Hints, evidence: &[u8], key: &[u8; vault_step::spx::PK_BYTES], signed: &[u8; 32], cuts: &[u64]) {
+    use vault_step::successor_seg_program as sp;
+    let signer = sp::Signer { key, signed, credit: false };
+    let mut one = sp::Streams::default();
+    sp::Plan::new(evidence, &[]).hints(evidence, 0, &signer, &mut one);
+    let mine: Vec<(String, usize)> = one.into_entries().into_iter().filter(|(n, _)| !n.starts_with("sx_")).map(|(n, e)| (n, e.len())).collect();
+    for (name, n) in &mine {
+        let held = h.0.iter().find(|(m, _)| m == name).map(|(_, e)| e.len());
+        assert_eq!(held, Some(*n), "{name}: the read's alone");
+    }
+    h.0.retain(|(m, _)| !mine.iter().any(|(n, _)| n == m));
+    h.0.iter_mut().find(|(m, _)| m == "ss_sig").expect("the signature cells").1.pop();
+    let plan = sp::Plan::new(evidence, cuts);
+    assert!(plan.segments.len() > 1, "a read in segments");
+    *h.entry_mut("ec_succ_more", 0) = vec![count(plan.segments.len() - 1)];
+    let mut w = sp::Streams::default();
+    for k in 0..plan.segments.len() {
+        plan.hints(evidence, k, &signer, &mut w);
+    }
+    for (name, entries) in w.into_entries() {
+        if name.starts_with("sx_") {
+            continue;
+        }
+        for entry in entries {
+            h.push(&name, entry);
+        }
+    }
+    let sig = &evidence[evidence.len() - 49_856..];
+    h.push("ss_sig", sig.chunks(16).map(vault_step::program::cell).collect());
+}
+
+/// Research build: the debit at the store's cap read in the planner's segments (`planned_cuts`, as the successor
+/// leaf's proofs cut it), every segment in the one trace, each after the first from the state the one before it
+/// hands on (`ec_successor_read`'s chain), which the honest host takes only when one segment cannot hold the read:
+/// the carry is the one-segment read's, cell for cell. Then that chain broken: a segment handed a state digest that
+/// is not the one the segment before it ends at, refused.
+#[test]
+fn a_payment_reads_its_evidence_across_segments_in_one_trace() {
+    use vault_step::successor_seg_program as sp;
+    StableProver::init();
+    let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
+    let (first, release) = vault_step::econ::vector_first(&fields).expect("position 1");
+    let k1 = e_faucet(&first, release);
+    let mut hist = vault_step::history::Fixed::default();
+    hist.append(&e_entry(&k1));
+    let i = e_long_debit();
+    let d = vault_step::econ::debit_step(&i).expect("Core's debit at the cap");
+    let p = e_payment(&i, d.clone(), &hist.siblings(2));
+    let whole = e_made("the debit at the cap, one segment", e_pay(std::slice::from_ref(&k1), &p));
+    let cuts = sp::planned_cuts(i.successor, &sp::BUDGET);
+    let (key, signed) = (d.owed[3].key, d.owed[3].message);
+    let c2 = cuts.clone();
+    FORGE.with(|f| *f.borrow_mut() = Some(Box::new(move |h: &mut Hints| e_resegment(h, i.successor, &key, &signed, &c2))));
+    let t = std::time::Instant::now();
+    let (c, proof, s) = e_pay(std::slice::from_ref(&k1), &p).expect("the debit at the cap, in segments");
+    let ms = t.elapsed().as_millis();
+    assert!(proof.verify_economic(&c), "the proof verifies");
+    assert_eq!(c.economic, whole.0.economic, "the same carry");
+    eprintln!("PAY cap debit in {} segments (cuts {cuts:?}): committed={} memory={} cycles={} prove_ms={ms}", cuts.len() + 1, s.total_committed, s.memory_used, s.cycles);
+    let c3 = cuts.clone();
+    e_forged(
+        "a segment handed a state digest the segment before it does not end at",
+        move |h: &mut Hints| {
+            e_resegment(h, i.successor, &key, &signed, &c3);
+            h.entry_mut("ss_s1", 0)[0] += F128::from(1u128);
+        },
+        || e_pay(std::slice::from_ref(&k1), &p),
+    );
 }
 
 /// Research build: each attack on a payment's one proof, refused. The check named is the one the run fails at (the
@@ -3917,30 +4043,85 @@ fn a_payment_refuses_each_attack() {
         || e_pay(std::slice::from_ref(&k1), &honest),
     );
     // An OnlineChecked transfer (its evidence carrying the authority tail) told it carries no policy, of kind 0: the
-    // fact the merge owes is not the evidence's. And the honest OnlineChecked transfer, for the record: proven in one
-    // proof if its evidence is within the payment's budget, else refused before proving (`PAYMENT_HASHED`).
+    // fact the merge owes is not the evidence's.
     let (at2, ok1, ohist) = e_online_register();
     let oc = vault_step::econ::debit_step(&at2).expect("Core's OnlineChecked transfer");
     let mut no_policy = oc.clone();
     no_policy.successor.authority_policy = None;
     no_policy.successor.kind = vault_step::facts::KIND_TRANSFER;
-    let pay = |d: vault_step::econ::DebitStep<'static>| e_pay(std::slice::from_ref(&ok1), &e_payment(&at2, d, &ohist.siblings(2)));
-    match pay(no_policy) {
-        Err(AggregateError::InvalidInput(why)) => eprintln!("PAY refused before proving: an OnlineChecked transfer told it carries no policy: {why}"),
-        out => refused("an OnlineChecked transfer told it carries no policy", out),
-    }
-    // The reverse, within the budget: an ordinary transfer's evidence, its step told it is OnlineChecked, carrying
-    // the OnlineChecked transfer's policy.
+    refused("an OnlineChecked transfer told it carries no policy", e_pay(std::slice::from_ref(&ok1), &e_payment(&at2, no_policy, &ohist.siblings(2))));
+    // The reverse: an ordinary transfer's evidence, its step told it is OnlineChecked, carrying that policy.
     let mut with_policy = d.clone();
     with_policy.successor.authority_policy = oc.successor.authority_policy.clone();
     with_policy.successor.kind = vault_step::facts::KIND_ONLINE_CHECKED;
     refused("an ordinary transfer told it is OnlineChecked, carrying a policy", e_pay(std::slice::from_ref(&k1), &e_payment(&a, with_policy, &h2)));
-    match pay(oc) {
-        Ok((c, _, s)) => eprintln!("PAY the OnlineChecked transfer in one proof: committed={} position={}", s.total_committed, c.economic.expect("a carry").position),
-        Err(e) => eprintln!("PAY the OnlineChecked transfer not in one proof: {e:?}"),
+
+    // ---- the authority read (a step not inheriting its authority) ----
+    // Told its authority is not inherited, with no authority evidence read: no witness of the read.
+    e_forged("a payment told its authority is not inherited, its authority evidence not read", |h| *h.entry_mut("ef_inherit", 0) = vec![F128::from(0u128)], || e_pay(std::slice::from_ref(&k1), &honest));
+    // Its authority evidence read, one of its walked objects' signature cells changed: that signature's check fails.
+    let streams = crate::node::payment_authority_hints(a.authority, &d.claim.genesis, &d.claim.device, &d.manifest.authority_position).expect("Core's authority evidence");
+    e_forged(
+        "an authority evidence read whose walked signature does not verify",
+        move |h| {
+            *h.entry_mut("ef_inherit", 0) = vec![F128::from(0u128)];
+            e_push_streams(h, streams, Some("sx_"));
+        },
+        || e_pay(std::slice::from_ref(&k1), &honest),
+    );
+}
+
+/// Pushes `streams` onto `h` in order; with `spoil`, the first entry of the first stream whose name starts with it has
+/// its first cell changed.
+fn e_push_streams(h: &mut Hints, streams: Vec<(String, Vec<Vec<F128>>)>, spoil: Option<&str>) {
+    let mut spoiled = spoil.is_none();
+    for (name, entries) in streams {
+        for mut entry in entries {
+            if !spoiled && spoil.is_some_and(|p| name.starts_with(p)) && !entry.is_empty() {
+                entry[0] += F128::from(1u128);
+                spoiled = spoil.is_some();
+            }
+            h.push(&name, entry);
+        }
     }
-    // The authority inherited, and the step a debit: a payment told its authority is not inherited.
-    e_forged("a payment whose authority is not inherited", |h| *h.entry_mut("ef_inherit", 0) = vec![F128::from(0u128)], || e_pay(std::slice::from_ref(&k1), &honest));
+    assert!(spoiled, "a stream to spoil");
+}
+
+/// Research build: a payment whose authority is not inherited from its parent carry, its authority evidence read in
+/// the same trace as the authority leaf reads it (every segment, each walked object's signature verified). No vector
+/// of Core's has a debit whose authority evidence differs from its parent carry's; the program admits the read for
+/// any step (`ef_inherit` 0 owes the authority fact, which the read then closes), so the read is run here on Core's
+/// debit at 2 of `economic_debit_step.bin`, its own authority evidence (Core's), the host told the step does not
+/// inherit: the carry stated is the honest one, cell for cell, and the read's words, cells and time are printed.
+#[test]
+fn a_payment_reads_its_authority_evidence_when_it_does_not_inherit_it() {
+    StableProver::init();
+    let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
+    let (first, release) = vault_step::econ::vector_first(&fields).expect("position 1");
+    let [a, _] = vault_step::econ::vector_steps(&fields).expect("two steps");
+    let k1 = e_faucet(&first, release);
+    let mut hist = vault_step::history::Fixed::default();
+    hist.append(&e_entry(&k1));
+    let d = vault_step::econ::debit_step(&a).expect("Core's debit at 2");
+    let p = e_payment(&a, d.clone(), &hist.siblings(2));
+    let inherited = e_made("the payment, its authority inherited", e_pay(std::slice::from_ref(&k1), &p));
+    let streams = crate::node::payment_authority_hints(a.authority, &d.claim.genesis, &d.claim.device, &d.manifest.authority_position).expect("Core's authority evidence");
+    let segments = streams.iter().find(|(n, _)| n == "as_first").map(|(_, e)| e.len()).expect("the segments");
+    FORGE.with(|f| {
+        *f.borrow_mut() = Some(Box::new(move |h: &mut Hints| {
+            *h.entry_mut("ef_inherit", 0) = vec![F128::from(0u128)];
+            e_push_streams(h, streams, None);
+        }))
+    });
+    let t = std::time::Instant::now();
+    let (c, proof, s) = e_pay(std::slice::from_ref(&k1), &p).expect("the payment, its authority evidence read");
+    let ms = t.elapsed().as_millis();
+    assert!(proof.verify_economic(&c), "the proof verifies");
+    assert_eq!(c.economic, inherited.0.economic, "the same carry");
+    eprintln!(
+        "PAY authority read: {segments} segments, committed={} memory={} cycles={} rows={:?} prove_ms={ms}",
+        s.total_committed, s.memory_used, s.cycles, s.table_heights
+    );
 }
 
 /// A signature's WOTS chain steps and its digits equal to 15 (`tests/long_successor.rs`).
@@ -3970,33 +4151,6 @@ fn e_at_bound(s: &isa::Stats, signed: &vault_step::econ::Signed<'_>) -> usize {
     let jump = committed_of(s.memory_used, r);
     r[1] += 2 * 1088;
     jump.max(committed_of(s.memory_used, r))
-}
-
-/// The one proof's headroom under 2^24 committed words: its rows per table, and for each table alone the rows it can
-/// grow by before the proof reaches 2^24 (the others held), through the prover's own layout; its memory against the
-/// next power of two; and the evidence's bytes hashed as the planner weighs them (`successor_seg_program::hashed`).
-fn e_headroom(label: &str, s: &isa::Stats, evidence: &[u8]) {
-    use vault_step::successor_seg_program as sp;
-    let committed_of = |memory: usize, rows: [usize; 7]| -> usize {
-        let l = lean_vm_core::cpu::layout_of(19, memory.next_power_of_two().trailing_zeros() as usize, rows);
-        l.placements.iter().filter(|p| p.n_vars != usize::MAX).map(|p| 1usize << p.n_vars).sum()
-    };
-    let at = committed_of(s.memory_used, s.table_heights);
-    println!("PAY {label:24} headroom: committed by layout={at} rows={:?} memory={} (next 2^{})", s.table_heights, s.memory_used, s.memory_used.next_power_of_two().trailing_zeros());
-    for t in 0..7 {
-        let (mut lo, mut hi) = (0usize, 1usize << 24);
-        while lo < hi {
-            let mid = (lo + hi + 1) / 2;
-            let mut r = s.table_heights;
-            r[t] += mid;
-            if committed_of(s.memory_used, r) < 1 << 24 { lo = mid } else { hi = mid - 1 }
-        }
-        println!("PAY {label:24} headroom: {} may grow by {lo} rows", isa::Stats::TABLES[t]);
-    }
-    let big = s.table_heights;
-    println!("PAY {label:24} headroom: at memory 2^{} committed={}", s.memory_used.next_power_of_two().trailing_zeros() + 1, committed_of(s.memory_used.next_power_of_two() + 1, big));
-    let plan = sp::Plan::new(evidence, &[]);
-    println!("PAY {label:24} evidence: {} bytes, {:?} hashed (single budget {})", evidence.len(), sp::hashed(evidence, &plan), sp::BUDGET.single);
 }
 
 /// Research build: a payment's one proof against today's four (step, merge, successor leaf, discharge), on the same
@@ -4032,15 +4186,10 @@ fn payment_one_proof_bench() {
             let (c, p, s) = f().expect("the proof");
             (( c, p), t.elapsed().as_secs_f64() * 1e3, s)
         };
-        let mut first = true;
         for _ in 0..reps {
             let p = e_payment(&i, d.clone(), &h);
             let (one, ms, s) = timed(&mut || e_pay(std::slice::from_ref(&k1), &p));
             assert!(one.1.verify_economic(&one.0));
-            if first {
-                e_headroom(label, &s, i.successor);
-                first = false;
-            }
             record("one proof (payment)", ms, s, None);
             let es = EconomicStep { step: EconomicStepKind::Debit(d.clone()), position_prev: i.position_prev, root_prev: i.root_prev };
             let (step, ms, s) = timed(&mut || e_step(std::slice::from_ref(&k1), &es));

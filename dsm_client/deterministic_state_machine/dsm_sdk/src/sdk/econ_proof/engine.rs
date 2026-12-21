@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! The narrowed economic proof, made and checked with the economic engine (leanvm-e1): a debit's carry, a transfer of
-//! any token or a burn (step, merge, successor leaf, the authority leaf and facts when the step does not inherit its
-//! authority, discharge); a token creation's carry (creation step, merge, the creation's successor leaf, its anchored
+//! any token or a burn, in one proof ([`prove_payment`]); a token creation's carry (creation step, merge, the creation's successor leaf, its anchored
 //! policy read in segments, the authority leaf unless inherited, facts, discharge); a credit's carry (step, merge, its
 //! own successor leaf, facts with the payer's carry as the source, discharge; a credit that does not inherit its
 //! authority also proves its authority leaf and folds the two lists); the faucet reserve's lineage carry RC_n (release
@@ -13,9 +12,8 @@
 //! holding its bytes. The stages are the research build's (`measure_payments`, `token_create`, `reserve_carry`), from
 //! the exact objects Core produced and accepted, which the caller supplies.
 //!
-//! A debit or a burn whose authority its parent carry already holds is also proven in one proof ([`prove_payment`]):
-//! its step, merge, successor read and discharge in one trace, the device's own two signatures left to the receiver's
-//! native check in Core.
+//! A debit or a burn is one proof ([`prove_payment`]): its step, merge, successor read and the facts it owes closed in
+//! one trace, the device's own two signatures left to the receiver's native check in Core.
 //!
 //! Both engines are pinned here: the economic engine's version and program, and beta's vault engine's (the crates
 //! Core links), so a build that carries anything else refuses to prove.
@@ -44,8 +42,9 @@ pub type Node = (EconomicClaims, AggregateProof);
 pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// The economic program (the second program, the narrowed carry's) under the economic engine. Re-pinned from
 /// a244922e... for the schema-3 claim (field 10, `parent_claim_ref`), which the merge checks is the step's claim before;
-/// then from 559f564a... for a payment's one proof ([`prove_payment`]).
-pub const ECON_PROGRAM_IV: &str = "4c45500a464dace48eee5f0521691cdf9f39c35ad3fe04855755d987aca37cf9";
+/// then from 559f564a... for a payment's one proof ([`prove_payment`]), and from 4c45500a... for every debit or burn in
+/// it (evidence of any length, the authority read when not inherited).
+pub const ECON_PROGRAM_IV: &str = "602d6e39f963361f577f3fb1f070129f98159a89e3187fb9af523e2e8b966930";
 /// Beta's vault engine: the crates Core links (research/leanvm), unchanged.
 pub const VAULT_ENGINE_TAG: &[u8] = b"leanvm-b3";
 /// Beta's vault program (the first program) under the vault engine.
@@ -418,38 +417,14 @@ fn discharge(rec: &mut Recorder, carry: Node, all: Node) -> Result<Node, String>
     rec.stage("discharge", || work(&[carry, all], EconomicWork::Discharge(&discharge)))
 }
 
-// ── A debit or a burn ───────────────────────────────────────────────────────
-
-/// The payer's carry of its debit at `raw.position_prev + 1` (a transfer of any token, or a burn), from its parent
-/// carry and its history witness: step, merge, the successor's fact (and the authority's unless inherited),
-/// discharge.
-pub fn prove_debit(raw: &RawStep, parent: &Node, history: &[D32], rec: &mut Recorder) -> Result<Node, String> {
-    let i = raw.inputs()?;
-    let d = vs::econ::debit_step(&i).map_err(refused("Core's debit"))?;
-    let what = if d.successor.kind == vs::facts::KIND_BURN { "burn" } else { "debit" };
-    let step = EconomicStep { step: EconomicStepKind::Debit(d.clone()), position_prev: i.position_prev, root_prev: i.root_prev };
-    let stepped = rec.stage(&format!("{what} step"), || step_node(std::slice::from_ref(parent), &step))?;
-    let owed = vs::econ_final_program::Owed::of(&d);
-    let rest = rest_owed(&stepped, &owed, i.claim)?;
-    let merge = EconomicMerge { claim: i.claim.to_vec(), owed, history: history.to_vec() };
-    let carry = rec.stage(&format!("{what} merge"), || work(std::slice::from_ref(&stepped), EconomicWork::Merge(&merge)))?;
-    let s = &d.owed[3];
-    let fs = vs::successor_stream::successor_fact(i.successor, &i.genesis, &i.device, &s.key).ok_or("Core's successor evidence")?;
-    let succ = successor_leaf(rec, "successor leaf", i.successor, s.key, s.message, Of::Debit)?;
-    let all = owed_proven(rec, &i, &rest, vec![(fs, succ, Part::Proof)])?;
-    discharge(rec, carry, all)
-}
-
 // ── A debit or a burn, one proof ────────────────────────────────────────────
 
-/// The payer's carry of its debit at `raw.position_prev + 1` (a transfer of any token, or a burn) in one proof over its
-/// parent carry (`EconomicWork::Payment`): the step, the merge, the successor evidence read whole and the one fact the
-/// merge owes discharged, in one trace, stating the carry [`prove_debit`]'s four proofs state, owing nothing (its
-/// proof cell names the step's statement digest, there being no step proof). The device's own two signatures (the
-/// claim's and the successor evidence's) are not verified in it: the receiver verifies both natively in Core. A debit
-/// whose authority is not inherited from its parent carry owes its authority's fact too, and successor evidence past
-/// the one proof's measured budget (a token's carried policy, entropy) does not fit it: the engine refuses both before
-/// proving anything, and their carries are proven by [`prove_debit`] here, the same carry in four proofs.
+/// The payer's carry of its debit at `raw.position_prev + 1` (a transfer of any token, or a burn), from its parent
+/// carry and its history witness, in one proof (`EconomicWork::Payment`): the step, the merge, the successor evidence
+/// read and the facts the merge owes closed, in one trace, owing nothing (its proof cell names the step's statement
+/// digest, there being no step proof). Every debit or burn Core accepts is this one proof; there is no other path.
+/// The device's own two signatures (the claim's and the successor evidence's) are not verified in it: the receiver
+/// verifies both natively in Core.
 pub fn prove_payment(raw: &RawStep, parent: &Node, history: &[D32], rec: &mut Recorder) -> Result<Node, String> {
     let i = raw.inputs()?;
     let d = vs::econ::debit_step(&i).map_err(refused("Core's debit"))?;
@@ -463,25 +438,9 @@ pub fn prove_payment(raw: &RawStep, parent: &Node, history: &[D32], rec: &mut Re
         owed,
         history: history.to_vec(),
         successor: i.successor,
+        authority: i.authority,
     };
-    // The engine's reason, when it sends this debit to the four-proof path before proving anything.
-    let mut four_proof: Option<&'static str> = None;
-    let made = rec.stage(&format!("{what} payment"), || {
-        match work(std::slice::from_ref(parent), EconomicWork::Payment(&payment)) {
-            Err(econ_aggregation::AggregateError::InvalidInput(why))
-                if why == econ_aggregation::PAYMENT_NOT_INHERITED || why == econ_aggregation::PAYMENT_PAST_BUDGET =>
-            {
-                four_proof = Some(why);
-                Err(econ_aggregation::AggregateError::InvalidInput(why))
-            }
-            other => other,
-        }
-    });
-    if let Some(why) = four_proof {
-        log::info!("[econ-proof] {what} at {}: {why}", i.position_prev + 1);
-        return prove_debit(raw, parent, history, rec);
-    }
-    made
+    rec.stage(&format!("{what} payment"), || work(std::slice::from_ref(parent), EconomicWork::Payment(&payment)))
 }
 
 // ── A token creation ────────────────────────────────────────────────────────

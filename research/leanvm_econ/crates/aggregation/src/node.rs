@@ -292,11 +292,12 @@ pub struct EconomicReserveStep {
     pub history: Vec<[u8; 32]>,
 }
 
-/// Research build: a debit's or a burn's one proof (`guest.rs`, `ec_payment`): its step, its merge, its successor
-/// evidence's read and the discharge of the one fact the merge owes, in one node over its parent carry, which must be
+/// Research build: a debit's or a burn's one proof (`guest.rs`, `ec_payment`), the only proof of one: its step, its
+/// merge, its successor evidence's read (any length Core admits, every segment in the one trace) and, unless the
+/// step inherits its authority from its parent carry, its authority evidence's read (every segment, each walked
+/// object's signature verified), the facts the merge owes closed, in one node over its parent carry, which must be
 /// among the children. The node states the carry owing nothing. The device's own two signatures (the claim's and the
-/// successor evidence's) are not verified in it: the receiver verifies both natively in Core. A debit whose authority
-/// is not inherited from its parent carry owes the authority fact too, and is proven the four-proof way.
+/// successor evidence's) are not verified in it: the receiver verifies both natively in Core.
 pub struct EconomicPayment<'a> {
     /// The debit Core accepted (`vault_step::econ::debit_step`).
     pub step: vault_step::econ::DebitStep<'a>,
@@ -310,6 +311,8 @@ pub struct EconomicPayment<'a> {
     pub history: Vec<[u8; 32]>,
     /// The successor evidence's exact bytes, read whole in the node.
     pub successor: &'a [u8],
+    /// The authority evidence's exact bytes, read whole in the node when the step does not inherit its authority.
+    pub authority: &'a [u8],
 }
 
 /// Research build: the second program's economic work other than a step.
@@ -1323,25 +1326,35 @@ fn aggregate_node<P: Prover>(
         let step_digest = ef::slot_digest(&slot);
         let (decoded, _) = vault_step::econ::claim(p.claim)
             .map_err(|_| AggregateError::InvalidInput("the claim does not decode"))?;
-        // A debit whose authority its parent carry does not hold owes its authority's fact too: the four-proof path.
-        if parent.is_some() && !ef::inherits(&slot, &p.owed, &decoded) {
-            return Err(AggregateError::InvalidInput(PAYMENT_NOT_INHERITED));
-        }
         push_all(&mut hints, ef::witness(p.claim, &slot, &step_digest, &p.owed, &p.history), &|n| {
             n == "ef_step" || n == "ef_step_digest" || n.starts_with("sx_")
         });
         hints.push("ss_sig", sig_cells(p.claim)?);
+        // The successor evidence: read as one segment when its steps fit one (`ss_segment_of` takes fewer than 64),
+        // else in the planner's segments, in order, chained in the one trace; the signature's cells for the last.
         let s = &d.owed[3];
         let signer = sp::Signer { key: &s.key, signed: &s.message, credit: false };
-        let plan = sp::Plan::new(p.successor, &[]);
-        whole_read_fits(p.successor, &plan)?;
-        if sp::hashed(p.successor, &plan)[0] > PAYMENT_HASHED {
-            return Err(AggregateError::InvalidInput(PAYMENT_PAST_BUDGET));
-        }
+        let whole = sp::Plan::new(p.successor, &[]);
+        let plan = if whole.segments.iter().all(|g| g.steps.len() < SEGMENT_STEPS) {
+            whole
+        } else {
+            sp::Plan::new(p.successor, &sp::planned_cuts(p.successor, &sp::BUDGET))
+        };
+        hints.push("ec_succ_more", vec![count(plan.segments.len() - 1)]);
         let mut w = sp::Streams::default();
-        plan.hints(p.successor, 0, &signer, &mut w);
+        for k in 0..plan.segments.len() {
+            plan.hints(p.successor, k, &signer, &mut w);
+        }
         push_all(&mut hints, w.into_entries().into_iter().collect(), &|n| n.starts_with("sx_"));
         hints.push("ss_sig", sig_cells(p.successor)?);
+        // The authority evidence, unless the step inherits its authority from its parent carry.
+        if !ef::inherits(&slot, &p.owed, &decoded) {
+            for (name, entries) in payment_authority_hints(p.authority, &d.claim.genesis, &d.claim.device, &d.manifest.authority_position)? {
+                for entry in entries {
+                    hints.push(&name, entry);
+                }
+            }
+        }
         economic = Some(EconomicStatement {
             kind: EconomicKind::Carry,
             anchors: step.owed,
@@ -1537,22 +1550,30 @@ pub(super) fn b3_cells(words: &[u32; 8]) -> [F128; 2] {
     [F128::new(limb(0), limb(1)), F128::new(limb(2), limb(3))]
 }
 
-/// Research build: the most bytes hashed (`successor_seg_program::hashed`) of the successor evidence a payment's one
-/// proof (`EconomicWork::Payment`) reads, measured under 2^24 committed words: Core's ordinary transfer of
-/// `economic_debit_step.bin` and of `economic_credit_repeated.bin` (100,103 bytes, 200,706 hashed) is 16,326,656
-/// committed words, a margin of 450,560, its BLAKE3 table able to grow by 621 rows before it crosses
-/// (`tests::payment_one_proof_bench`). The proof verifies no signature, so the bound on signatures does not move it.
-/// Longer evidence (a token's carried policy, entropy) is not refused by DSM: its carry is proven the four-proof way.
-const PAYMENT_HASHED: u64 = 200_706;
+/// The steps one segment of successor evidence's read takes at most, less one (`ss_segment_of`: `log(n) < 64`).
+const SEGMENT_STEPS: usize = 64;
 
-/// The payment proof's refusal, before proving, of a debit whose authority its parent carry does not hold: it owes its
-/// authority's fact too, and is proven by the four-proof path (its authority leaf discharged).
-pub const PAYMENT_NOT_INHERITED: &str =
-    "a debit not inheriting its parent carry's authority is proven by the four-proof path (its authority leaf discharged)";
-/// The payment proof's refusal, before proving, of successor evidence past its measured budget: proven by the
-/// four-proof path (step, merge, successor read, discharge).
-pub const PAYMENT_PAST_BUDGET: &str =
-    "successor evidence past the payment proof's measured budget is proven by the four-proof path (step, merge, successor read, discharge)";
+/// Research build: the hints of a payment's read of its authority evidence (`ec_authority_read`): the segment count,
+/// then every segment of the planner's read in order, each walked object's signature's streams with it. The walk is
+/// Core's resolver's (`authority_seg_program::resolve`): evidence Core refuses has none.
+pub(crate) fn payment_authority_hints(
+    evidence: &[u8],
+    genesis: &[u8; 32],
+    device: &[u8; 32],
+    position: &[u8; 32],
+) -> Result<Vec<(String, Vec<Vec<F128>>)>, AggregateError> {
+    use vault_step::authority_seg_program as ap;
+    let r = ap::resolve(evidence, genesis, device, position).map_err(AggregateError::InvalidInput)?;
+    let cuts = ap::planned_cuts(evidence, &r.walk, &ap::BUDGET);
+    let plan = ap::Plan::new(evidence, &r.walk, &cuts);
+    let mut w = ap::Streams::default();
+    for k in 0..plan.segments.len() {
+        plan.hints(evidence, k, &mut w);
+    }
+    let mut out = vec![("ec_auth_more".to_string(), vec![vec![count(plan.segments.len() - 1)]])];
+    out.extend(w.into_entries());
+    Ok(out)
+}
 
 /// Research build: successor evidence read whole in one proof hashes no more than one proof's budget
 /// (`successor_seg_program::BUDGET.single`, measured under 2^24 committed words at Core's signature bound). Longer

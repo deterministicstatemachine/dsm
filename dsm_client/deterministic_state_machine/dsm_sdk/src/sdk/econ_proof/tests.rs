@@ -297,9 +297,10 @@ fn a_payment_carried_end_to_end_and_every_unbound_carry_refused() {
     bind::check_own_carry(&a1, &a1_own).expect("A's faucet carry is its native post-state");
     let a2_raw = raw(&f, "a", 2);
     let mut rec = Recorder::new("payer position=2".into());
-    let a2 = engine::prove_debit(&a2_raw, &a1, &history::next(&history::first(), &history::entry_of(&a1.0.economic.expect("A1 states"))).expect("A's witness for 2"), &mut rec)
+    let a2 = engine::prove_payment(&a2_raw, &a1, &history::next(&history::first(), &history::entry_of(&a1.0.economic.expect("A1 states"))).expect("A's witness for 2"), &mut rec)
         .expect("A's debit carry");
-    assert!(rec.stages.iter().any(|s| s.stage == "discharge"), "the debit was discharged");
+    let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
+    assert_eq!(names, ["debit payment"], "the debit is one proof");
     let a2_own = NativeOwn {
         set_id: set_id(&a2_raw),
         genesis: a2_raw.genesis,
@@ -378,10 +379,10 @@ fn a_payment_carried_end_to_end_and_every_unbound_carry_refused() {
     assert!(bind::decode_objects(&[]).err().is_some(), "nothing is no objects record");
 }
 
-/// A's debit of payment 1 in one proof (`engine::prove_payment`) over A's faucet carry: one stage; the carry it states
-/// is the four-proof carry's (`engine::prove_debit`) but its proof cell; Core verifies and binds it to the debit it
-/// accepts exactly as the four-proof carry (`verified_carry`, `bind_to_debit`); and B's credit carry, proven with it as
-/// the source, is verified and bound by Core to B's credit funded by that debit (`bind_to_credit`).
+/// A's debit of payment 1 in one proof (`engine::prove_payment`) over A's faucet carry: one stage, its time, words and
+/// peak memory printed; Core verifies and binds it to the debit it accepts (`verified_carry`, `bind_to_debit`); and B's
+/// credit carry, proven with it as the source, is verified and bound by Core to B's credit funded by that debit
+/// (`bind_to_credit`).
 #[test]
 fn a_payment_in_one_proof_is_the_carry_core_accepts_and_the_payees_source() {
     use dsm::economic::payer_carry::{bind_to_credit, bind_to_debit, verified_carry};
@@ -391,13 +392,16 @@ fn a_payment_in_one_proof_is_the_carry_core_accepts_and_the_payees_source() {
     let a2_raw = raw(&f, "a", 2);
     let witness2 = history::next(&history::first(), &history::entry_of(&a1.0.economic.expect("A1 states"))).expect("A's witness for 2");
     let mut rec = Recorder::new("payer position=2".into());
+    let t_one = std::time::Instant::now();
     let a2 = engine::prove_payment(&a2_raw, &a1, &witness2, &mut rec).expect("A's debit carry in one proof");
+    let one_ms = t_one.elapsed().as_millis();
     let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
     assert_eq!(names, ["debit payment"], "one proof");
     assert!(engine::verify(&a2), "the one proof verifies");
-    let four = engine::prove_debit(&a2_raw, &a1, &witness2, &mut Recorder::new("payer position=2".into())).expect("A's debit carry in four proofs");
-    let (one_s, four_s) = (a2.0.economic.expect("A2 states"), four.0.economic.expect("A2 states"));
-    assert_eq!(econ_aggregation::EconomicStatement { proof: four_s.proof, ..one_s }, four_s, "the same carry but its proof cell");
+    let shown = |r: &Recorder| {
+        r.stages.iter().map(|s| format!("{}: words {} peak {:?} KiB", s.stage, s.committed_words, s.peak_rss_kb)).collect::<Vec<_>>().join("; ")
+    };
+    eprintln!("PAYMENT one proof: {one_ms} ms proving, {} bytes [{}]", bind::encode_carry(&a2).expect("the carry encodes").len(), shown(&rec));
 
     let record = |n: &Node| bind::encode_carry(n).expect("the carry encodes");
     let (ga, da) = (a2_raw.genesis, a2_raw.device);
@@ -441,7 +445,7 @@ fn core_accepts_a_step_only_through_its_own_bound_carry() {
     let a1 = vector_faucet_carry(&f);
     let a2_raw = raw(&f, "a", 2);
     let witness2 = history::next(&history::first(), &history::entry_of(&a1.0.economic.expect("A1 states"))).expect("A's witness for 2");
-    let a2 = engine::prove_debit(&a2_raw, &a1, &witness2, &mut Recorder::new("payer position=2".into())).expect("A's debit carry");
+    let a2 = engine::prove_payment(&a2_raw, &a1, &witness2, &mut Recorder::new("payer position=2".into())).expect("A's debit carry");
     let b1_raw = raw(&f, "b", 1);
     let b1 = engine::prove_credit(&credit_of(b1_raw), &a2_raw, || Ok(a2.clone()), None, &history::first(), &mut Recorder::new("payee position=1".into()))
         .expect("B's credit carry");
@@ -545,14 +549,14 @@ fn core_accepts_a_credit_only_through_its_own_bound_carry() {
     let a1 = vector_faucet_carry(&f);
     let a2_raw = raw(&f, "a", 2);
     let witness2 = history::next(&history::first(), &history::entry_of(&a1.0.economic.expect("A1 states"))).expect("A's witness for 2");
-    let a2 = engine::prove_debit(&a2_raw, &a1, &witness2, &mut Recorder::new("payer position=2".into())).expect("A's debit carry");
+    let a2 = engine::prove_payment(&a2_raw, &a1, &witness2, &mut Recorder::new("payer position=2".into())).expect("A's debit carry");
     let b1_raw = raw(&f, "b", 1);
     let b1 = engine::prove_credit(&credit_of(b1_raw.clone()), &a2_raw, || Ok(a2.clone()), None, &history::first(), &mut Recorder::new("payee position=1".into()))
         .expect("B's credit carry");
     // B pays A back (payment 2, B's debit at 2): B's debit carry, from its credit carry.
     let b2_raw = raw(&f, "b", 2);
     let witness_b2 = history::next(&history::first(), &history::entry_of(&b1.0.economic.expect("B1 states"))).expect("B's witness for 2");
-    let b2 = engine::prove_debit(&b2_raw, &b1, &witness_b2, &mut Recorder::new("payer position=2".into())).expect("B's debit carry");
+    let b2 = engine::prove_payment(&b2_raw, &b1, &witness_b2, &mut Recorder::new("payer position=2".into())).expect("B's debit carry");
     let record = |n: &Node| bind::encode_carry(n).expect("the carry encodes");
     let (ga, da) = (a2_raw.genesis, a2_raw.device);
     let (gb, db) = (b1_raw.genesis, b1_raw.device);
@@ -936,11 +940,12 @@ fn core_accepts_a_creation_and_a_burn_only_through_their_own_bound_carries() {
     let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
     assert!(names.contains(&"anchored policy") && names.ends_with(&["discharge"]), "{names:?}");
     let w3 = next(&w2, &k2);
-    let k3 = engine::prove_debit(&a3, &k2, &w3, &mut Recorder::new("payer position=3".into())).expect("the transfer's carry");
+    let k3 = engine::prove_payment(&a3, &k2, &w3, &mut Recorder::new("payer position=3".into())).expect("the transfer's carry");
     let w4 = next(&w3, &k3);
     let mut rec = Recorder::new("payer position=4".into());
-    let k4 = engine::prove_debit(&a4, &k3, &w4, &mut rec).expect("the burn's carry");
-    assert_eq!(rec.stages.first().map(|s| s.stage.as_str()), Some("burn step"));
+    let k4 = engine::prove_payment(&a4, &k3, &w4, &mut rec).expect("the burn's carry");
+    let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
+    assert_eq!(names, ["burn payment"], "the burn is one proof");
 
     let (ga, da) = (a2.genesis, a2.device);
     let created = verified_carry(&record_of(&k2), &ga, &da, 2).expect("the creation's carry verifies");
