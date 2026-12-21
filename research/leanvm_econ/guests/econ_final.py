@@ -255,22 +255,6 @@ def ef_parent(l0, l1, r0, r1, root: Const):
     return o
 
 
-def ef_subtree(ch, base: Const, k: Const):
-    # The BLAKE3 parent over the 2^k chunk values from chunk `base`, not the root.
-    lv = StackBuf(128)
-    for i in unroll(0, 2 ** (k + 1)):
-        lv[i] = ch[GEN ** (2 * base + i)]
-    for l in unroll(0, k):
-        for i in unroll(0, 2 ** (k - l - 1)):
-            o = ef_parent(lv[2 * (2 ** (k + 1) - 2 ** (k - l + 1)) + 4 * i], lv[2 * (2 ** (k + 1) - 2 ** (k - l + 1)) + 4 * i + 1], lv[2 * (2 ** (k + 1) - 2 ** (k - l + 1)) + 4 * i + 2], lv[2 * (2 ** (k + 1) - 2 ** (k - l + 1)) + 4 * i + 3], 0)
-            lv[2 * (2 ** (k + 1) - 2 ** (k - l)) + 2 * i] = o[0]
-            lv[2 * (2 ** (k + 1) - 2 ** (k - l)) + 2 * i + 1] = o[1]
-    t = StackBuf(2)
-    t[0] = lv[2 * (2 ** (k + 1) - 2)]
-    t[1] = lv[2 * (2 ** (k + 1) - 2) + 1]
-    return t
-
-
 # ======================================================================== finality: main
 
 def ef_carry_of(step, sd0, sd1, carry, act):
@@ -290,7 +274,6 @@ def ef_carry_of(step, sd0, sd1, carry, act):
     ep = HeapBuf(432)
     im = HeapBuf(128)
     ip = HeapBuf(32)
-    ct = HeapBuf(50)
     ich = HeapBuf(100)
     om = HeapBuf(544)
     fab = HeapBuf(28)
@@ -362,12 +345,16 @@ def ef_carry_of(step, sd0, sd1, carry, act):
 
     # ---- the claim's id: I = the entry tag || the claim, 50 chunks. Its own cells are the tag and the claim's
     # bytes before the signature (the head's from its byte 112: I's byte 32 on), zero under the signature, which
-    # runs from I's byte EF_S1_AT - 80 to its end and is read in place (fx_hash1): im holds chunk 0 and chunk 49.
+    # runs from I's byte EF_S1_AT - 80 to its end and is read in place (fx_edge): im holds chunk 0 and chunk 49.
+    #
+    # Chunks 1 to 48 lie wholly in S1, which nothing here reads: they enter as hinted chaining values (ef_s1cv), the
+    # aligned subtrees BLAKE3's tree has over them (chunk 1; chunks 2-3, 4-7, 8-15, 16-31, 32-47; chunk 48), and only
+    # chunks 0 and 49 are compressed. Binding rests on BLAKE3's collision resistance alone: an id equal to the claim
+    # id the carry names means every node from the root to chunk 0 is the real one, so the claim's body (every byte
+    # this merge reads) is the claim's.
     for k in unroll(0, len(EF_TAG_ENTRY)):
         ip[GEN ** (0 + k)] = EF_TAG_ENTRY[k]
     ef_copy(ip, 26, cm, 0, 6)
-    for c in unroll(0, 50):
-        ct[GEN ** c] = c
     im[1] = ef_cell(ip, 0)
     im[GEN] = ef_cell(ip, 16)
     for c in unroll(2, (EF_S1_AT - 80) // 16):
@@ -377,12 +364,18 @@ def ef_carry_of(step, sd0, sd1, carry, act):
         im[GEN ** c] = 0
     for c in unroll(64, 128):
         im[GEN ** c] = 0
-    fx_hash1(im, ich, ct, EF_S1_AT - 80 + 49856, sb, EF_S1_AT - 80, 3116)
-    # BLAKE3's tree over 50 chunks: 32 | (16 | (1 | 1)).
-    ia = ef_subtree(ich, 0, 5)
-    ibt = ef_subtree(ich, 32, 4)
-    ic = ef_parent(ich[GEN ** 96], ich[GEN ** 97], ich[GEN ** 98], ich[GEN ** 99], 0)
-    ir = ef_parent(ibt[0], ibt[1], ic[0], ic[1], 0)
+    fx_edge(im, 0, ich, 0, EF_S1_AT - 80 + 49856, sb, EF_S1_AT - 80, 3116, sb, 549755813888, 0)
+    fx_edge(im, 64 * 48, ich, 49, EF_S1_AT - 80 + 49856, sb, EF_S1_AT - 80, 3116, sb, 549755813888, 0)
+    sv = StackBuf(14)
+    hint_witness(sv[0:14], "ef_s1cv")
+    # BLAKE3's tree over 50 chunks: 32 | (16 | (1 | 1)), its first 32 chunks 1 | 1 | 2 | 4 | 8 | 16 from chunk 0.
+    ja = ef_parent(ich[1], ich[GEN], sv[0], sv[1], 0)
+    jb = ef_parent(ja[0], ja[1], sv[2], sv[3], 0)
+    jc = ef_parent(jb[0], jb[1], sv[4], sv[5], 0)
+    jd = ef_parent(jc[0], jc[1], sv[6], sv[7], 0)
+    ia = ef_parent(jd[0], jd[1], sv[8], sv[9], 0)
+    ic = ef_parent(sv[12], sv[13], ich[GEN ** 98], ich[GEN ** 99], 0)
+    ir = ef_parent(sv[10], sv[11], ic[0], ic[1], 0)
     cid = ef_parent(ia[0], ia[1], ir[0], ir[1], 1)
 
     # ---- what stays owed, as a list of facts.

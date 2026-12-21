@@ -1636,6 +1636,23 @@ pub fn hints(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblings
     )
 }
 
+/// The chaining values of the claim id's chunks that lie wholly in the claim's signature S1 (`guests/econ_final.py`,
+/// ef_carry_of, `ef_s1cv`), as the aligned subtrees of BLAKE3's tree over them: chunk 1, chunks 2-3, 4-7, 8-15, 16-31
+/// and 32-47, chunk 48. The id I is the entry tag and the claim, 50,195 bytes; S1 runs from its byte 339 to its end.
+fn s1_subtrees(claim: &[u8]) -> Vec<F128> {
+    let mut id = tagged(crate::econ::TAG_CELL_ENTRY);
+    id.extend_from_slice(claim);
+    assert_eq!(id.len(), 50_195, "the claim id's length the program is written for");
+    assert!(id.len() - claim.len() + CLAIM_SIG_AT <= 1024, "S1 begins in chunk 0");
+    [(1usize, 1usize), (2, 2), (4, 4), (8, 8), (16, 16), (32, 16), (48, 1)]
+        .into_iter()
+        .flat_map(|(c, n)| {
+            let cv = crate::successor_stream::subtree_cv(&id[1024 * c..1024 * (c + n)], c as u64);
+            cells(&crate::bundle_stream::cv_bytes(&cv))
+        })
+        .collect()
+}
+
 /// The hint streams an honest prover gives for a claim, whether or not it names the step.
 pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblings: &[D32]) -> Witness {
     assert_eq!(claim.len(), CLAIM_BYTES, "the claim length the program is written for");
@@ -1705,6 +1722,7 @@ pub fn witness(claim: &[u8], step: &Slot, step_digest: &D32, owed: &Owed, siblin
     // S1 is not verified (Core checks the current claim's signature natively): its cells are hinted where the
     // claim's id reads them in place. The standalone program's first-step flag.
     s.push("ss_sig", at_sig(claim, CLAIM_SIG_AT).chunks(16).map(part).collect());
+    s.push("ef_s1cv", s1_subtrees(claim));
     s.one("ef_act", F128::from(u128::from(slot_position(step) == 1)));
     for c in claim[..PREFIX].chunks(16) {
         s.one("ef_bytes", part(c));
