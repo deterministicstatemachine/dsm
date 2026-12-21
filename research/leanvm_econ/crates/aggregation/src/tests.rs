@@ -294,12 +294,20 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// Re-pinned for the step node taking no debit: a debit or a burn is that one proof alone, its successor evidence
 /// read in one segment, its authority inherited from its parent carry. 470,317 instructions (compiled for 2^20). Was
 /// 4c45500a464dace48eee5f0521691cdf9f39c35ad3fe04855755d987aca37cf9, then 602d6e39f963361f577f3fb1f070129f98159a89e3187fb9af523e2e8b966930.
+///
+/// Re-pinned for `es_step` with no debit arm (a credit or a faucet claim; the `es_kind` flag gone), which the step
+/// node runs: es_debit runs only in a payment's one proof. 470,325 instructions (compiled for 2^20). Was
+/// 307af8f1867cd77d6b8aa88703e6daae3bca1abb66a6cd7ba5f48e0bd4b7e599.
+///
+/// Re-pinned for the merge refusing a debit outside a payment (`ef_carry_of` with pay 0 asserts a faucet claim, a
+/// credit, a creation or a SoFi step) and the debit arm's non-inherited branch gone (pay 1 asserts inheritance).
+/// 470,300 instructions (compiled for 2^20). Was 522769522667b4830e63200c19009b3e310425ffa2c3969b782e67631c208f15.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "307af8f1867cd77d6b8aa88703e6daae3bca1abb66a6cd7ba5f48e0bd4b7e599";
+const SECOND_PROGRAM_IV: &str = "09cb6a52a05ae91a199991d2fac652325e1879622c809004fb508d65c4dd915f";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
@@ -3790,6 +3798,59 @@ fn a_payment_refuses_each_attack() {
         |h| *h.entry_mut("es_gone", 0) = vec![F128::from(1u128)],
         || e_pay(std::slice::from_ref(&k1), &honest),
     );
+    // The balance after told zero (its third es_digits entry, sixteen digits 0, each the g-power g^0), the leaf kept:
+    // es_debit's `left + 1 + gone != 0`.
+    e_forged(
+        "a balance after of zero whose leaf is kept",
+        |h| *h.entry_mut("es_digits", 2) = vec![vault_step::program::gp(0); 16],
+        || e_pay(std::slice::from_ref(&k1), &honest),
+    );
+    refused("an amount one less, the balance after the same", e_pay(std::slice::from_ref(&k1), &with(&|e| e.successor.amount -= 1)));
+    refused("the balance after raised by the amount", e_pay(std::slice::from_ref(&k1), &with(&|e| e.witness.after += e.successor.amount)));
+    refused("a balance sibling changed", e_pay(std::slice::from_ref(&k1), &with(&|e| e.witness.siblings[200][5] ^= 1)));
+    refused("another device's balance", e_pay(std::slice::from_ref(&k1), &with(&|e| e.claim.device[3] ^= 1)));
+    refused("a payment to the device itself", e_pay(std::slice::from_ref(&k1), &with(&|e| e.successor.to_device = e.claim.device)));
+    let mut other_root = a.root_prev;
+    other_root[0] ^= 1;
+    refused("another root before", e_pay(std::slice::from_ref(&k1), &EconomicPayment { root_prev: other_root, ..e_payment(&a, d.clone(), &h2) }));
+
+    // ---- the witness and the operation digest the step names ----
+    // The witness named by its bytes' address, the manifest by its own.
+    fn renamed(e: &mut vault_step::econ::DebitStep<'_>) {
+        use vault_step::econ::{TAG_ADMISSION_MANIFEST, TAG_TRANSITION_WITNESS, manifest_bytes, witness_bytes};
+        e.witness.addr = vault_step::reference::h(TAG_TRANSITION_WITNESS, &[&witness_bytes(&e.witness)]);
+        let m = &mut e.manifest;
+        m.witness_addr = e.witness.addr;
+        m.addr = vault_step::reference::h(TAG_ADMISSION_MANIFEST, &[&manifest_bytes(&m.authority_position, &m.witness_addr, &m.authority_addr, &m.successor_addr)]);
+    }
+    refused("the manifest naming another witness", e_pay(std::slice::from_ref(&k1), &with(&|e| {
+        use vault_step::econ::{TAG_ADMISSION_MANIFEST, manifest_bytes};
+        e.manifest.witness_addr[0] ^= 1;
+        let m = &mut e.manifest;
+        m.addr = vault_step::reference::h(TAG_ADMISSION_MANIFEST, &[&manifest_bytes(&m.authority_position, &m.witness_addr, &m.authority_addr, &m.successor_addr)]);
+    })));
+    refused("a witness whose operation id is another", e_pay(std::slice::from_ref(&k1), &with(&|e| {
+        e.witness.operation_id[0] ^= 1;
+        renamed(e);
+    })));
+    refused("a witness whose operation digest is another", e_pay(std::slice::from_ref(&k1), &with(&|e| {
+        e.witness.operation_digest[0] ^= 1;
+        renamed(e);
+    })));
+    e_forged(
+        "another operation digest than the witness's (es_value 12)",
+        |h| h.entry_mut("es_value", 12)[0] += F128::from(1u128),
+        || e_pay(std::slice::from_ref(&k1), &honest),
+    );
+
+    // ---- the position ----
+    refused("the position after u64::MAX", e_pay(std::slice::from_ref(&k1), &EconomicPayment { position_prev: u64::MAX, ..e_payment(&a, d.clone(), &h2) }));
+    refused("the first step from a root that is not the activation root", e_pay(std::slice::from_ref(&k1), &EconomicPayment { position_prev: 0, ..e_payment(&a, d.clone(), &h2) }));
+    e_forged(
+        "a step from position 1 stated as the first",
+        |h| *h.entry_mut("es_act", 0) = vec![F128::from(1u128)],
+        || e_pay(std::slice::from_ref(&k1), &honest),
+    );
     // An OnlineChecked transfer (its evidence carrying the authority tail) told it carries no policy, of kind 0: the
     // fact the merge owes is not the evidence's.
     let (at2, ok1, ohist) = e_online_register();
@@ -3803,6 +3864,13 @@ fn a_payment_refuses_each_attack() {
     with_policy.successor.authority_policy = oc.successor.authority_policy.clone();
     with_policy.successor.kind = vault_step::facts::KIND_ONLINE_CHECKED;
     refused("an ordinary transfer told it is OnlineChecked, carrying a policy", e_pay(std::slice::from_ref(&k1), &e_payment(&a, with_policy, &h2)));
+    // The OnlineChecked transfer's step told another kind than its statement's (es_opkind): a plain transfer, a burn,
+    // or no debit's kind at all.
+    let op = e_payment(&at2, oc.clone(), &ohist.siblings(2));
+    for (k, what) in [(0u128, "the OnlineChecked step told a plain transfer"), (2, "the OnlineChecked step told a burn"), (3, "the OnlineChecked step told no debit's kind")] {
+        let (ok, op) = (ok1.clone(), &op);
+        e_forged(what, move |h| *h.entry_mut("es_opkind", 0) = vec![F128::from(k)], move || e_pay(std::slice::from_ref(&ok), op));
+    }
 
     // ---- the authority, inherited ----
     // Told its authority is not inherited: the program takes a payment's authority as inherited alone.

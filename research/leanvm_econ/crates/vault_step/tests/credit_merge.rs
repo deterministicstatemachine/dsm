@@ -26,8 +26,9 @@ fn with(witness: &Witness, stream: &str, entry: usize, change: impl Fn(&mut Vec<
     w
 }
 
-/// The step slot a node states for B's credit at 1, the parent's cells stand-ins the merge copies.
-fn credit_slot(c: &CreditInputs<'_>) -> Slot {
+/// The step slot a node states for B's credit at 1 (Core's claim `claim` registered for it), the parent's cells
+/// stand-ins the merge copies.
+fn credit_slot(c: &CreditInputs<'_>, claim: &[u8]) -> Slot {
     let parent = |what: &str| h(b"test/parent-carry", &[what.as_bytes()]);
     let digests: [D32; 18] = [
         c.storage_set_id,
@@ -35,7 +36,7 @@ fn credit_slot(c: &CreditInputs<'_>) -> Slot {
         c.device,
         c.root_prev,
         c.witness.root,
-        vault_step::econ::claim(c.claim).expect("the claim").0.parent_claim_ref,
+        vault_step::econ::claim(claim).expect("the claim").0.parent_claim_ref,
         parent("proof"),
         c.witness.operation_digest,
         c.manifest.witness_addr,
@@ -74,7 +75,7 @@ fn merged() -> Merge {
     let payer = vault_step::econ::debit_step_unsigned(&a).expect("A's debit checks");
     let c = credit_vector_inputs(&f, &payer).expect("B's credit");
     let claim = f["b_claim_1"].to_vec();
-    let step = credit_slot(&c);
+    let step = credit_slot(&c, &claim);
     let owed = Owed::of_credit(&c).expect("the credit's owed values");
     let (witness, public) = hints(&claim, &step, &step_digest(), &owed, &siblings());
     Merge { claim, step, owed, witness, public }

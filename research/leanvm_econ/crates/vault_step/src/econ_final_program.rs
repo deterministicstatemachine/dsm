@@ -219,6 +219,8 @@ impl Owed {
         })
     }
 
+    /// A debit's or a burn's: merged only in its payment's one proof (`ec_payment`, pay mode); the standalone merge
+    /// refuses a debit slot.
     pub fn of(step: &crate::econ::DebitStep<'_>) -> Self {
         let s = &step.successor;
         let a = &step.authority;
@@ -1626,7 +1628,8 @@ impl Streams {
 }
 
 /// The hints for merging `step` (statement digest `step_digest`) with the claim registered for it, and the carry's
-/// statement.
+/// statement. The standalone merge takes a faucet claim's, a credit's, a creation's or a SoFi step's slot; a debit's
+/// owed values are the payment node's (its hints are these streams, merged in pay mode).
 ///
 /// `siblings` are the siblings of leaf q in the register's history before (`crate::history::Fixed::siblings`: 32
 /// below 2^32, 64 from 2^32 on).

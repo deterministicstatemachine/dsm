@@ -1,20 +1,20 @@
 //! Research build: a payment's one proof (`EconomicWork::Payment`): its committed words at economic positions across
 //! Core's position type.
 //!
-//! A carry at position 2^32 stands on 2^32 carries before it (the recursion is the history), so no node at such a
-//! position is proven here. What changes with the position is the merge's history append alone: the step program's run
-//! is the same at every position (`vault_step/tests/position_range.rs` prints it: 163,836 cycles for each of Core's
-//! debits at 2^32 - 1 to 2^64 - 1), and every other part of the payment node (the parent's verification, the
-//! successor evidence's read, the owed fact) reads nothing of the position. So the node's words at a far position are
-//! its words at position 2 with the merge program's own difference between the two added, row by row:
+//! A payment at position q is proven over its parent carry at q - 1, and a carry at position 2^32 stands on 2^32 carries
+//! before it (the recursion is the history), so no payment at such a position can be proven from Core's vectors: none
+//! holds a carry there. What changes with the position is the history append alone (`hx_fixed`, which the payment's
+//! merge runs): `es_debit` reads the position as sixteen digits at every position, the claim's signature is not
+//! verified in the payment, and every other part of the node (the parent's verification, the successor evidence's
+//! read, the owed fact) reads nothing of the position. So the node's words at a far position are its words at
+//! position 2 with the history append's own difference between the two added, row by row:
 //!
 //! - the payment node at position 2 of Core's register (`economic_debit_step.bin`: K_1 proven from its faucet claim,
 //!   the payment at 2) is proven, and its rows and memory read;
-//! - the merge program (`econ_final_program`, the merge alone) is run on the same step at 2 and on each of Core's
-//!   debits of `position_range.bin` (2^32 - 1 in the tree of 32 levels, 2^32 widening it, 2^32 + 1, 2^63 and
-//!   2^64 - 1 in the tree of 64 levels), and the difference of rows and memory added to the node's. The merge
-//!   program verifies the claim's signature, which the payment node does not: the difference is taken with the far
-//!   claim's signature brought to the chain steps of the claim at 2;
+//! - the history append program (`vault_step::history::program`, the same `hx_fixed`) is run on that step's entry at 2
+//!   and on each of Core's debits of `position_range.bin` (2^32 - 1 in the tree of 32 levels, 2^32 widening it,
+//!   2^32 + 1, 2^63 and 2^64 - 1 in the tree of 64 levels), and the difference of rows and memory added to the
+//!   node's;
 //! - the words are taken through the prover's own layout, and held under 2^24.
 
 use aggregation::{
@@ -26,7 +26,6 @@ use lean_vm_core::StableProver;
 use lean_vm_core::cpu::execute;
 use vault_step::econ::{self, StepInputs};
 use vault_step::econ_final_program as efp;
-use vault_step::spx::PK_BYTES;
 use vault_step::successor_stream as stream;
 
 type D32 = [u8; 32];
@@ -80,37 +79,6 @@ fn committed_of(memory: usize, rows: [usize; 7]) -> usize {
     l.placements.iter().filter(|p| p.n_vars != usize::MAX).map(|p| 1usize << p.n_vars).sum()
 }
 
-/// A signature's WOTS chain steps and its digits equal to 15.
-fn steps_and_d15(key: &[u8; PK_BYTES], signed: &D32, signature: &[u8]) -> (u32, u32) {
-    let walk = vault_step::spx::walk(key, signed, signature);
-    let (mut message, mut steps, mut d15) = (walk.fors_pk, 0, 0);
-    for root in &walk.roots {
-        let digits = vault_step::spx::wots_digits(&message);
-        steps += digits.iter().map(|d| 15 - d).sum::<u32>();
-        d15 += digits.iter().filter(|&&d| d == 15).count() as u32;
-        message = *root;
-    }
-    (steps, d15)
-}
-
-/// The rows of a merge program's run with its claim's signature (S1) of `steps` chain steps and `d15` digits equal to
-/// 15 brought to one of `to_steps` and `to_d15` (as `long_successor::at_bound` brings one to Core's bound).
-fn signature_as(rows: [usize; 7], (steps, d15): (u32, u32), (to_steps, to_d15): (u32, u32)) -> [usize; 7] {
-    let mut r = rows;
-    r[6] = (r[6] + to_steps as usize).checked_sub(steps as usize).expect("chain rows");
-    r[4] = (r[4] + d15 as usize).checked_sub(to_d15 as usize).expect("digit rows");
-    r[1] = (r[1] + 2 * to_d15 as usize).checked_sub(2 * d15 as usize).expect("rows");
-    r
-}
-
-/// The claim's signature (S1, verified in the merge): its chain steps and digits equal to 15.
-fn claim_signature(claim: &[u8]) -> (u32, u32) {
-    let key: [u8; PK_BYTES] = claim[181..245].try_into().expect("the claim's key");
-    let signed = vault_step::reference::h(econ::TAG_ROOT_CLAIM_SIGN, &[&claim[3..309]]);
-    let at = efp::CLAIM_SIG_AT;
-    steps_and_d15(&key, &signed, &claim[at..at + vault_step::spx::SIG_BYTES])
-}
-
 /// Core's register of `economic_debit_step.bin` at position 1: K_1 (as `long_successor::register_at_1`), its history
 /// after position 1 and the root position 1 leaves.
 fn register_at_1() -> (Proven, vault_step::history::Fixed, D32) {
@@ -150,38 +118,21 @@ fn register_at_1() -> (Proven, vault_step::history::Fixed, D32) {
     (k1, history, faucet.witness.root)
 }
 
-/// The merge program alone on a debit at `q`: its slot (the parent's fields stand-ins it copies and checks none of),
-/// its history root and siblings given. Its cycles, rows and memory used.
-fn merge_program_run(i: &StepInputs<'_>, history_root: &D32, siblings: &[D32]) -> (usize, [usize; 7], usize) {
-    let step = econ::debit_step(i).unwrap_or_else(|e| panic!("the step reference: {}", e.0));
-    let (prev, root_prev) = (i.position_prev, i.root_prev);
-    let parent = |what: &str| vault_step::reference::h(b"test/parent-carry", &[what.as_bytes(), &prev.to_le_bytes()]);
-    let digests: [D32; 18] = [
-        step.claim.storage_set_id,
-        step.claim.genesis,
-        step.claim.device,
-        root_prev,
-        step.witness.root,
-        step.claim.parent_claim_ref,
-        parent("proof"),
-        step.successor.operation_digest,
-        step.manifest.witness_addr,
-        parent("anchors"),
-        step.manifest.addr,
-        step.manifest.authority_position,
-        parent("digest"),
-        [0; 32],
-        [0; 32],
-        vault_step::econ_program::debit_statement(&step, prev, &root_prev),
-        *history_root,
-        parent("keys"),
-    ];
-    let slot = efp::slot(2, prev + 1, &digests);
-    let digest = vault_step::reference::h(b"test/step-digest", &[&prev.to_le_bytes()]);
-    let (w, public) = efp::hints(i.claim, &slot, &digest, &efp::Owed::of(&step), siblings);
-    let run = execute(&efp::program(), &w, public).unwrap_or_else(|e| panic!("the merge program at {}: {e:?}", prev + 1));
+/// The history append program alone writing `entry` (Core's claim at its position) under the history before, given as
+/// its roots before and after and the siblings of the entry's leaf: its cycles, rows and memory used.
+fn history_run(entry: &vault_step::history::Entry, before: &D32, after: &D32, siblings: &[D32]) -> (usize, [usize; 7], usize) {
+    use vault_step::history::{AppendWitness, Kind, hints, program};
+    let q = entry.position;
+    let (w, public) = hints(entry, before, after, &AppendWitness::Fixed(siblings.to_vec()));
+    let run = execute(&program(Kind::Fixed), &w, public).unwrap_or_else(|e| panic!("the history append at {q}: {e:?}"));
     assert!(run.unconstrained_reads.is_empty(), "cells read before anything wrote them");
     (run.cycles, run.rows(), run.mem_used)
+}
+
+/// The history entry Core's claim `claim` writes for its register.
+fn claim_entry(i: &StepInputs<'_>) -> vault_step::history::Entry {
+    let (c, _) = econ::claim(i.claim).expect("Core's claim");
+    vault_step::history::Entry { network: i.storage_set_id, genesis: i.genesis, device: i.device, position: c.position, claim: c.entry_digest, root: c.root }
 }
 
 fn stand_in(l: usize) -> D32 {
@@ -215,8 +166,10 @@ fn the_payment_node_holds_every_position_under_the_gate() {
         node.table_heights,
         node.memory_used
     );
-    let (c2, r2, m2) = merge_program_run(i2, &history.root(), &history.siblings(2));
-    let sig2 = claim_signature(i2.claim);
+    let e2 = claim_entry(i2);
+    let mut h2 = history.clone();
+    h2.append(&e2);
+    let (c2, r2, m2) = history_run(&e2, &history.root(), &h2.root(), &history.siblings(2));
 
     let p = fields(POSITIONS);
     let mut worst = node_at_2;
@@ -250,15 +203,17 @@ fn the_payment_node_holds_every_position_under_the_gate() {
             claim: kept,
             root: kept,
         });
-        let (c, r, m) = merge_program_run(&i, &t.root(), &t.siblings());
-        let r = signature_as(r, claim_signature(i.claim), sig2);
+        let e = claim_entry(&i);
+        let mut after = t.clone();
+        after.append(&e);
+        let (c, r, m) = history_run(&e, &t.root(), &after.root(), &t.siblings());
         let rows: [usize; 7] = std::array::from_fn(|k| (node.table_heights[k] + r[k]).checked_sub(r2[k]).expect("rows"));
         let memory = node.memory_used + m - m2;
         let words = committed_of(memory, rows);
         assert!(words < GATE, "{name} at {q}: {words} committed words");
         worst = worst.max(words);
         eprintln!(
-            "POS-NODE payment {name} at {q}: merge program cycles {c} (at 2: {c2}), rows {r:?} (at 2: {r2:?}), memory {m} \
+            "POS-NODE payment {name} at {q}: history append cycles {c} (at 2: {c2}), rows {r:?} (at 2: {r2:?}), memory {m} \
              (at 2: {m2}); node rows {rows:?}, memory {memory}; words={words} margin={}",
             GATE - words
         );

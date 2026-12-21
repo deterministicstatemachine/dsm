@@ -451,6 +451,10 @@ def ef_carry_of(step, sd0, sd1, carry, pay):
         assert cre == 0
         assert sofi == 0
         assert inh == 1
+    else:
+        # A merge of a step's statement: a faucet claim, a credit, a token creation or a SoFi step. A debit or a burn
+        # is no step: it is merged only in its payment's one proof (pay 1).
+        assert kind + credit + cre + sofi == 1
     if kind == 1:
         # A faucet claim's statement (es_faucet).
         for k in unroll(0, 33):
@@ -800,18 +804,13 @@ def ef_carry_of(step, sd0, sd1, carry, pay):
                     for k in unroll(22, 24):
                         fub[GEN ** k] = 0
                     f5 = ef_chunk(fub, 0, GEN ** 6, 32, 10)
-                    # A transfer's own fact: F_succ (its leaf verified the device's signature).
-                    if inh == 1:
-                        assert fa[0] == step[GEN ** 20]
-                        assert fa[1] == step[GEN ** 21]
-                        b0, b1 = fx_append(FX_L0_0, FX_L0_1, f5[0], f5[1])
-                        oh[1] = b0
-                        oh[GEN] = b1
-                    else:
-                        a0, a1 = fx_append(FX_L0_0, FX_L0_1, fa[0], fa[1])
-                        a0, a1 = fx_append(a0, a1, f5[0], f5[1])
-                        oh[1] = a0
-                        oh[GEN] = a1
+                    # A transfer's own fact: F_succ (its leaf verified the device's signature). Its authority is
+                    # inherited (pay 1 asserted it): the parent carry's fact is this one.
+                    assert fa[0] == step[GEN ** 20]
+                    assert fa[1] == step[GEN ** 21]
+                    b0, b1 = fx_append(FX_L0_0, FX_L0_1, f5[0], f5[1])
+                    oh[1] = b0
+                    oh[GEN] = b1
     ow0 = oh[1]
     ow1 = oh[GEN]
 

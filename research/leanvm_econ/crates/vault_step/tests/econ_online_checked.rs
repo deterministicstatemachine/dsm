@@ -1,12 +1,9 @@
 //! A transfer declaring the `OnlineChecked` authority policy (`dsm/tests/vectors/economic_debit_online_checked.bin`,
 //! Core's register with such a transfer at position 2): Core takes it as an online transfer with a debit write set,
 //! its cleared operation 287 bytes (the 74-byte tail after the emptied signature). The reference takes it as Core
-//! does and the step program proves it; an `OfflineBearerRequired` tail is refused, as Core refuses it.
-mod common;
-use lean_vm_core::cpu::{prove, verify};
-use primitives::field::F128;
+//! does (its one proof is a payment's, `aggregation`'s `an_online_checked_transfer_is_one_proof`); an
+//! `OfflineBearerRequired` tail is refused, as Core refuses it.
 use vault_step::econ::*;
-use vault_step::econ_program::*;
 use vault_step::reference::{D32, h};
 
 const ONLINE: &[u8] = include_bytes!(
@@ -47,35 +44,6 @@ fn the_reference_takes_the_tail_as_core_does() {
     assert_eq!(s.kind, vault_step::facts::KIND_ONLINE_CHECKED, "a transfer declaring OnlineChecked");
     assert_eq!(&s.operation_digest[..], f["operation_digest"], "Core's operation digest");
     assert_eq!(&s.sign_digest[..], f["substrate_sign_digest"], "what the device signs");
-}
-
-#[test]
-fn an_online_checked_transfer_step_proves() {
-    let p = econ_program();
-    let (step, q, r) = online_step();
-    let (witness, public) = econ_hints(&step, q, &r);
-    let t = std::time::Instant::now();
-    let (proof, stats) = match prove(&p, &witness, public, 1) {
-        Ok(x) => x,
-        Err(e) => panic!("proving failed: {e:?}"),
-    };
-    eprintln!("ECON-STEP online-checked cycles={} prove_ms={:.0}", stats.cycles, t.elapsed().as_secs_f64() * 1e3);
-    verify(&p, &public, &proof).expect("verifies");
-}
-
-/// The step states the debit's kind in its statement's last byte (1: the transfer declares OnlineChecked, which
-/// Core's credit refuses). The tail's bytes, the authority policy's ids among them, are in the operation digest the
-/// statement and the successor fact name.
-#[test]
-fn the_stated_kind_is_online_checked() {
-    let p = econ_program();
-    let (step, q, r) = online_step();
-    let (honest, public) = econ_hints(&step, q, &r);
-    for (k, what) in [(0u128, "told a plain transfer"), (2, "told a burn"), (3, "told no debit's kind")] {
-        let mut w = honest.clone();
-        common::stream(&mut w, "es_opkind")[0] = vec![F128::from(k)];
-        common::refused(&p, what, &w, public);
-    }
 }
 
 #[test]

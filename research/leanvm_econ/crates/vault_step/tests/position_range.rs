@@ -2,14 +2,15 @@
 //! 2^64 - 1 and a faucet claim at 2^32 (`research/reserve_vectors/vectors/position_range.bin`, which
 //! `reserve_vectors/tests/position_range_vectors.rs` writes with Core's verdict from a receiver's kept state).
 //!
-//! - The step reference accepts every row Core accepts, and the step program proves each (a debit's and a faucet
-//!   claim's), its statement at the position after the state it advances.
-//! - The merge proves each debit's carry, writing the position's leaf into the register's history: in the tree of 32
-//!   levels at 2^32 - 1, widened at 2^32, in the tree of 64 levels after. The three steps from 2^32 - 1 run as one
-//!   register's history, each carry's root the next step's root before; a receiver's kept witness for 2^32 - 1 holds
-//!   under every later carry's root.
-//! - The history before each run is a stand-in whole subtree at each level left of the run's first position (the
-//!   merge reads none of them), then the receiver's kept position with a stand-in claim and root.
+//! - The step reference accepts every row Core accepts, and the step program proves the faucet claim's, its
+//!   statement at the position after the state it advances (a debit's one proof is a payment's: `aggregation`'s
+//!   `position_range`).
+//! - The merge proves the faucet claim's carry at 2^32, writing the position's leaf into the register's history, the
+//!   tree widened from 32 levels to 64 there. A debit is merged only in its payment's one proof (`aggregation`'s
+//!   `position_range`); the history append at every far position, and a kept witness advancing under later roots, is
+//!   `history.rs`'s.
+//! - The history before is a stand-in whole subtree at each level left of the claim's position (the merge reads none
+//!   of them), then the receiver's kept position with a stand-in claim and root.
 //!
 //! `POS_ROWS` (comma separated) restricts the rows run.
 mod common;
@@ -18,8 +19,8 @@ use common::{refused, run};
 use lean_vm_core::cpu::execute;
 use vault_step::econ::{StepInputs, debit_step, faucet_step, vector_fields};
 use vault_step::econ_final_program::{Owed, Slot, carry, hints, history_entry, program, slot, statement, witness as witness_of};
-use vault_step::econ_program::{debit_statement, econ_hints, econ_program, faucet_hints};
-use vault_step::history::{DEPTH, Entry, Frontier, TOP, advance_witness, fixed_holds, leaf};
+use vault_step::econ_program::{econ_program, faucet_hints, faucet_statement};
+use vault_step::history::{DEPTH, Entry, Frontier, TOP, fixed_holds, leaf};
 use vault_step::reference::{D32, h};
 
 const VECTOR: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/position_range.bin");
@@ -93,10 +94,11 @@ fn history_to(r: &Row, kept: u64) -> Frontier {
     t
 }
 
-/// The step slot a node states for Core's debit (as `econ_final_prove::step_at`), its history root `history`; the
-/// parent carry's four fields are stand-ins the merge copies and checks none of.
-fn debit_slot(r: &Row, history: &D32) -> (Slot, Owed) {
-    let step = debit_step(&r.inputs).unwrap_or_else(|e| panic!("{}: the step reference: {}", r.name, e.0));
+/// The step slot a node states for Core's faucet claim (as the node does for a faucet step), its history root
+/// `history`; the parent carry's four fields are stand-ins the merge copies and checks none of.
+fn faucet_slot(r: &Row, history: &D32) -> (Slot, Owed) {
+    let release = r.release.expect("the claim's release");
+    let step = faucet_step(&r.inputs, release).unwrap_or_else(|e| panic!("{}: the step reference: {}", r.name, e.0));
     let (prev, root_prev) = (r.inputs.position_prev, r.inputs.root_prev);
     let parent = |what: &str| h(b"test/parent-carry", &[what.as_bytes(), r.name.as_bytes()]);
     let digests: [D32; 18] = [
@@ -115,18 +117,19 @@ fn debit_slot(r: &Row, history: &D32) -> (Slot, Owed) {
         parent("digest"),
         [0; 32],
         [0; 32],
-        debit_statement(&step, prev, &root_prev),
+        faucet_statement(&step),
         *history,
         parent("keys"),
     ];
-    (slot(2, prev + 1, &digests), Owed::of(&step))
+    (slot(2, prev + 1, &digests), Owed::of_faucet(&step))
 }
 
 fn step_digest(r: &Row) -> D32 {
     h(b"test/step-digest", &[r.name.as_bytes()])
 }
 
-/// Every row Core accepts, the step reference accepts, and the step program proves at its position.
+/// Every row Core accepts, the step reference accepts at its position, and the step program proves the faucet claim
+/// there.
 #[test]
 fn the_step_program_proves_cores_steps_at_every_position() {
     let p = econ_program();
@@ -136,7 +139,7 @@ fn the_step_program_proves_cores_steps_at_every_position() {
             b"debit" => {
                 let step = debit_step(&r.inputs).unwrap_or_else(|e| panic!("{}: the step reference: {}", r.name, e.0));
                 assert_eq!(step.claim.position, q);
-                econ_hints(&step, r.inputs.position_prev, &r.inputs.root_prev)
+                continue;
             }
             b"faucet" => {
                 let release = r.release.expect("the claim's release");
@@ -161,68 +164,48 @@ fn the_step_program_proves_cores_steps_at_every_position() {
     }
 }
 
-/// The merge proves each debit's carry at its position; a run's steps are one history, each carry's root the next
-/// step's root before; a kept witness for the run's first position advances and holds under each later root.
+/// The merge proves the faucet claim's carry at 2^32, its leaf written into the widened tree; a changed sibling at the
+/// top of the tree, the carry it would make stated, does not prove.
 #[test]
-fn the_merge_proves_cores_carries_at_every_position() {
+fn the_merge_proves_cores_carry_at_two_to_the_32() {
     let p = program();
-    let all = rows();
-    let mut by_run: Vec<Vec<&Row>> = Vec::new();
-    for r in all.iter().filter(|r| r.kind == b"debit") {
-        match by_run.last_mut() {
-            Some(run) if run.last().is_some_and(|l| l.inputs.position_prev + 1 == r.inputs.position_prev) => run.push(r),
-            _ => by_run.push(vec![r]),
-        }
-    }
-    for steps in by_run {
-        let first = steps[0];
-        let mut t = history_to(first, first.inputs.position_prev);
-        let mut kept: Option<(u64, Entry, Vec<D32>)> = None;
-        for r in steps {
-            let q = r.inputs.position_prev + 1;
-            let (claim, _) = vault_step::econ::claim(r.inputs.claim).expect("a single-root claim");
-            let (step, owed) = debit_slot(r, &t.root());
-            let sib = t.siblings();
-            assert_eq!(sib.len(), if q >> DEPTH == 0 { DEPTH } else { TOP }, "{}: the tree's height at {q}", r.name);
-            let digest = step_digest(r);
-            let (witness, public) = hints(r.inputs.claim, &step, &digest, &owed, &sib);
-            let ran = execute(&p, &witness, public).unwrap_or_else(|e| panic!("{}: {e:?}", r.name));
-            let clock = std::time::Instant::now();
-            run(&p, &witness, public).unwrap_or_else(|e| panic!("{} at {q}: {e}", r.name));
-            eprintln!(
-                "POS-MERGE {} at {q}: cycles={} rows={:?} memory={} prove+verify_ms={}",
-                r.name,
-                ran.cycles,
-                ran.rows(),
-                ran.mem.len(),
-                clock.elapsed().as_millis()
-            );
-            let entry = history_entry(&step, &claim);
-            let c = carry(&step, &digest, &owed, &claim, &sib);
-            t.append(&entry);
-            let root = t.root();
-            assert_eq!(c[34..36], vault_step::program::cells(&root), "{}: the carry's history root", r.name);
-            assert!(fixed_holds(&root, &entry, &sib), "{}: its own leaf under its carry", r.name);
-            kept = match kept {
-                None => Some((q, entry, sib.clone())),
-                Some((k, e, w)) => {
-                    let w = advance_witness(&w, k, q, &leaf(&entry), &sib);
-                    assert!(fixed_holds(&root, &e, &w), "{}: the kept position {k} under the carry at {q}", r.name);
-                    Some((k, e, w))
-                }
-            };
-            // A changed sibling at the top of the tree, the carry it would make stated: no proof.
-            let mut other = sib.clone();
-            let top = other.len() - 1;
-            other[top][0] ^= 1;
-            refused(
-                &p,
-                &format!("{} at {q}: a changed history sibling at level {top}", r.name),
-                &witness_of(r.inputs.claim, &step, &digest, &owed, &other),
-                statement(&carry(&step, &digest, &owed, &claim, &other)),
-            );
-        }
-    }
+    let r = rows().into_iter().find(|r| r.name == "f32").expect("the faucet claim at 2^32");
+    let q = r.inputs.position_prev + 1;
+    assert_eq!(q, 1 << 32);
+    let t = history_to(&r, r.inputs.position_prev);
+    let (claim, _) = vault_step::econ::claim(r.inputs.claim).expect("a single-root claim");
+    let (step, owed) = faucet_slot(&r, &t.root());
+    let sib = t.siblings();
+    assert_eq!(sib.len(), TOP, "the tree's height at 2^32");
+    let digest = step_digest(&r);
+    let (witness, public) = hints(r.inputs.claim, &step, &digest, &owed, &sib);
+    let ran = execute(&p, &witness, public).unwrap_or_else(|e| panic!("{}: {e:?}", r.name));
+    let clock = std::time::Instant::now();
+    run(&p, &witness, public).unwrap_or_else(|e| panic!("{} at {q}: {e}", r.name));
+    eprintln!(
+        "POS-MERGE {} at {q}: cycles={} rows={:?} memory={} prove+verify_ms={}",
+        r.name,
+        ran.cycles,
+        ran.rows(),
+        ran.mem.len(),
+        clock.elapsed().as_millis()
+    );
+    let entry = history_entry(&step, &claim);
+    let c = carry(&step, &digest, &owed, &claim, &sib);
+    let mut after = t.clone();
+    after.append(&entry);
+    let root = after.root();
+    assert_eq!(c[34..36], vault_step::program::cells(&root), "the carry's history root");
+    assert!(fixed_holds(&root, &entry, &sib), "its own leaf under its carry");
+    let mut other = sib.clone();
+    let top = other.len() - 1;
+    other[top][0] ^= 1;
+    refused(
+        &p,
+        &format!("{} at {q}: a changed history sibling at level {top}", r.name),
+        &witness_of(r.inputs.claim, &step, &digest, &owed, &other),
+        statement(&carry(&step, &digest, &owed, &claim, &other)),
+    );
 }
 
 /// The merge's statement at 2^32 is the widened tree's: the carry stating the 32-level fold of its leaf (what the
@@ -230,10 +213,10 @@ fn the_merge_proves_cores_carries_at_every_position() {
 #[test]
 fn the_merge_at_two_to_the_32_widens_the_tree() {
     let p = program();
-    let r = rows().into_iter().find(|r| r.name == "q32").expect("the row at 2^32");
+    let r = rows().into_iter().find(|r| r.name == "f32").expect("the faucet claim at 2^32");
     let t = history_to(&r, r.inputs.position_prev);
     let (claim, _) = vault_step::econ::claim(r.inputs.claim).expect("a single-root claim");
-    let (step, owed) = debit_slot(&r, &t.root());
+    let (step, owed) = faucet_slot(&r, &t.root());
     let sib = t.siblings();
     assert_eq!(sib[DEPTH], t.root(), "the whole tree before, left of leaf 2^32");
     let digest = step_digest(&r);

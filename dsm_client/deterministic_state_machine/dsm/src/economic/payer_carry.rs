@@ -64,8 +64,11 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// (step, merge, successor read and discharge in one trace); then from
 /// 4c45500a... (through 602d6e39...) for the step node taking no debit: a
 /// debit or a burn is that one proof alone, its successor evidence read in
-/// one segment, its authority inherited from its parent carry.
-pub const ECON_PROGRAM_IV: &str = "307af8f1867cd77d6b8aa88703e6daae3bca1abb66a6cd7ba5f48e0bd4b7e599";
+/// one segment, its authority inherited from its parent carry; then from
+/// 307af8f1... for the step routine with no debit arm (a credit or a faucet
+/// claim); then from 522769... for the merge refusing a debit outside a
+/// payment.
+pub const ECON_PROGRAM_IV: &str = "09cb6a52a05ae91a199991d2fac652325e1879622c809004fb508d65c4dd915f";
 /// Why a payer's carry is refused. Each is a refusal: the step is not
 /// accepted through that carry, and nothing accepts it without one.
 #[derive(Debug, Clone, PartialEq, Eq)]

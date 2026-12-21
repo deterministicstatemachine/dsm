@@ -267,16 +267,9 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
                 if ec_sf == 1:
                     es_sofi(ec_out)
                 else:
-                    # A credit of a peer's debit (es_credit 1), else a faucet claim. A debit or a burn is no step node:
-                    # its one proof is ec_payment's.
-                    ec_cd = hint_witness("es_credit")
-                    assert ec_cd * ec_cd == ec_cd
-                    if ec_cd == 1:
-                        es_credit(ec_out)
-                    else:
-                        ec_kd = hint_witness("es_kind")
-                        assert ec_kd == 1
-                        es_faucet(ec_out)
+                    # A credit of a peer's debit or a faucet claim (es_step). A debit or a burn is no step node: its
+                    # one proof is ec_payment's.
+                    es_step(ec_out)
             own_econ[GEN ** 0] = 2
             own_econ[GEN ** 1] = ec_out[GEN ** 9]
             own_econ[GEN ** 2] = ec_out[GEN ** 20]

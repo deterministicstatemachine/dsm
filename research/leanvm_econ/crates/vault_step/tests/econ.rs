@@ -230,3 +230,29 @@ fn each_claim_names_the_claim_before() {
     assert_eq!(c2.parent_claim_ref, c1.entry_digest, "position 2 names position 1's claim");
     assert_eq!(c3.parent_claim_ref, c2.entry_digest, "position 3 names position 2's claim");
 }
+
+#[test]
+fn cores_witness_and_manifest_bytes_are_rebuilt() {
+    let f = fields();
+    let step = debit_step(&inputs(&f)).expect("Core validated this step");
+    assert_eq!(witness_bytes(&step.witness), f["witness"]);
+    let m = &step.manifest;
+    assert_eq!(manifest_bytes(&m.authority_position, &m.witness_addr, &m.authority_addr, &m.successor_addr), f["manifest"]);
+}
+
+/// A46's `c_0` as the reference computes it: over the network, the device and the empty tree's root, which is Core's.
+#[test]
+fn the_activation_root_is_the_empty_trees() {
+    let mut node = [0u8; 32];
+    for _ in 0..256 {
+        node = vault_step::reference::h(b"DSM/economic-smt-node/v1", &[&node, &node]);
+    }
+    assert_eq!(empty_root(), node);
+    let f = fields();
+    let step = debit_step(&inputs(&f)).expect("Core validated this step");
+    let c = &step.claim;
+    assert_eq!(
+        activation_commitment(&c.storage_set_id, &c.genesis, &c.device),
+        vault_step::reference::h(TAG_ACTIVATION, &[&c.storage_set_id, &c.genesis, &c.device, &node])
+    );
+}

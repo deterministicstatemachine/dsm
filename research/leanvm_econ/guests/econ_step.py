@@ -1,8 +1,10 @@
-# One step of a device's economic register, a transfer the device pays (DSM Amendment A46), as a leanVM program over
-# the BLAKE3 instruction. Research build; the Rust reference it must agree with is crates/vault_step/src/econ.rs, a
-# port of DSM Core's checks held to Core's own bytes (dsm/tests/vectors/economic_debit_step.bin).
+# The steps of a device's economic register (DSM Amendment A46) as leanVM routines over the BLAKE3 instruction.
+# Research build; the Rust reference they must agree with is crates/vault_step/src/econ.rs, a port of DSM Core's
+# checks held to Core's own bytes. The standalone program (main) proves a credit or a faucet claim. A transfer the
+# device pays, or a burn (es_debit), is proven only inside a payment's one proof (the node's ec_payment), never as a
+# step of its own.
 #
-# This program states the part of a step that needs none of its long byte strings: the operation's write set, the
+# es_debit states the part of a debit that needs none of its long byte strings: the operation's write set, the
 # balance leaf under both roots, and the commitments that tie them to the step's manifest. From the device, the
 # state before, the transfer's fields and the digests of the step's other objects, it proves:
 # - the amount is not zero, the recipient is another device;
@@ -1538,20 +1540,15 @@ def es_credit(out):
 
 
 def es_step(out):
-    # A step of a kind the program covers: a credit of a peer's debit (es_credit 1), else by es_kind 0 a transfer the
-    # device pays, 1 a faucet claim. The kind is in the statement's tag, so a step's statement names
-    # which it proved.
+    # A step of a kind the program covers: a credit of a peer's debit (es_credit 1), else a faucet claim. The kind is
+    # in the statement's tag, so a step's statement names which it proved. A debit or a burn is no step: es_debit runs
+    # only inside a payment's one proof (the node's ec_payment).
     credit = hint_witness("es_credit")
     assert credit * credit == credit
     if credit == 1:
         es_credit(out)
     else:
-        kind = hint_witness("es_kind")
-        assert kind * kind == kind
-        if kind == 1:
-            es_faucet(out)
-        else:
-            es_debit(out)
+        es_faucet(out)
     return
 
 

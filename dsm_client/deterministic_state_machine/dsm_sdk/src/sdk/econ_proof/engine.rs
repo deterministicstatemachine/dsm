@@ -45,8 +45,9 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// a244922e... for the schema-3 claim (field 10, `parent_claim_ref`), which the merge checks is the step's claim before;
 /// then from 559f564a... for a payment's one proof ([`prove_payment`]); then from 4c45500a... (through 602d6e39...) for
 /// the step node taking no debit: a debit or a burn is that one proof alone, its evidence read in one segment, its
-/// authority inherited.
-pub const ECON_PROGRAM_IV: &str = "307af8f1867cd77d6b8aa88703e6daae3bca1abb66a6cd7ba5f48e0bd4b7e599";
+/// authority inherited; then from 307af8f1... for the step routine with no debit arm (a credit or a faucet claim);
+/// then from 522769... for the merge refusing a debit outside a payment.
+pub const ECON_PROGRAM_IV: &str = "09cb6a52a05ae91a199991d2fac652325e1879622c809004fb508d65c4dd915f";
 /// Beta's vault engine: the crates Core links (research/leanvm), unchanged.
 pub const VAULT_ENGINE_TAG: &[u8] = b"leanvm-b3";
 /// Beta's vault program (the first program) under the vault engine.

@@ -1,7 +1,9 @@
 //! The economic step program (`guests/econ_step.py`), compiled with the vault program's value, integer and hashing
-//! routines: its source, its constants, a step's hint streams and the statement that is its public input.
+//! routines: its source, its constants, a step's hint streams and the statement that is its public input. The
+//! standalone program proves a credit or a faucet claim; a debit or a burn (`es_debit`) is proven only in a payment's
+//! one proof (the node's `ec_payment`), which takes [`debit_hints`] and states [`debit_statement`].
 //!
-//! The statement is what the program proves of a payer's transfer step, from the step's facts as the reference
+//! The debit statement is what a payment proves of a payer's transfer step, from the step's facts as the reference
 //! (`econ::debit_step_unsigned`) derives them:
 //! `H("DSM/economic-debit-statement/v2", genesis ‖ device ‖ u64_be(position) ‖ root_prev ‖ root ‖ manifest_addr ‖
 //! operation_digest ‖ policy_commit ‖ C_dsm+ ‖ substrate_sign_digest ‖ successor_addr ‖ authority_position ‖
@@ -156,7 +158,7 @@ pub fn econ_program() -> Program {
     Program::from(zkdsl_compiler::compile(&ast))
 }
 
-/// What the program states of a step, from the state before it.
+/// What a payment's one proof states of its debit or burn step (`es_debit`), from the state before it.
 pub fn debit_statement(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> D32 {
     terms(step, position_prev, root_prev, step.successor.kind)
 }
@@ -201,16 +203,15 @@ fn terms(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32, kind: u8) ->
 
 pub type Witness = Vec<(String, Vec<Vec<F128>>)>;
 
-/// A step's hint streams, in the order the program pops them, and its public input. The network A46 names is the
-/// register's storage set, the one the claim names; a step from position 0 is the first, from the activation root.
-pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> (Witness, [F128; 2]) {
+/// A debit's or a burn's hint streams, in the order `es_debit` pops them inside a payment's one proof. The network A46
+/// names is the register's storage set, the one the claim names; a step from position 0 is the first, from the
+/// activation root.
+pub fn debit_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> Witness {
     let s = &step.successor;
     let m = &step.manifest;
     let w = &step.witness;
     let mut streams: BTreeMap<&str, Vec<Vec<F128>>> = BTreeMap::new();
     let mut put = |name: &'static str, v: Vec<F128>| streams.entry(name).or_default().push(v);
-    put("es_credit", vec![F128::from(0u128)]);
-    put("es_kind", vec![F128::from(0u128)]);
     for value in [
         &step.claim.genesis,
         &step.claim.device,
@@ -237,8 +238,7 @@ pub fn econ_hints(step: &DebitStep<'_>, position_prev: u64, root_prev: &D32) -> 
     put("es_act", vec![bit(position_prev == 0)]);
     put("es_opkind", vec![F128::from(u128::from(s.kind))]);
     put("es_path", w.siblings.iter().flat_map(cells).collect());
-    let witness = streams.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
-    (witness, cells(&debit_statement(step, position_prev, root_prev)))
+    streams.into_iter().map(|(k, v)| (k.to_string(), v)).collect()
 }
 
 /// Research build: what the program states of a faucet claim, at the position after the state it advances.
@@ -272,7 +272,6 @@ pub fn faucet_hints(step: &FaucetStep<'_>) -> (Witness, [F128; 2]) {
     let mut streams: BTreeMap<&str, Vec<Vec<F128>>> = BTreeMap::new();
     let mut put = |name: &'static str, v: Vec<F128>| streams.entry(name).or_default().push(v);
     put("es_credit", vec![F128::from(0u128)]);
-    put("es_kind", vec![F128::from(1u128)]);
     for value in [
         &step.claim.genesis,
         &step.claim.device,

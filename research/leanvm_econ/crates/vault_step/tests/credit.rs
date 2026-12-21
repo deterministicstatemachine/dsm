@@ -19,17 +19,22 @@ fn d32(fields: &std::collections::BTreeMap<&str, &[u8]>, name: &str) -> D32 {
     fields[name].try_into().expect("32 bytes")
 }
 
-/// B's witness, the one recorded witness that is a credit's, with its recorded address.
+/// B's witness, the one recorded witness that is a credit's, with its recorded address. The vector records an object
+/// once for each admission that read it (four since the A48 claim schema), so the same witness can appear more than
+/// once: every record of a credit's witness must be the same bytes at the same address.
 fn b_witness() -> (Vec<u8>, D32, CreditWitness) {
     let f = vector_fields(CREDIT).expect("the vector's fields");
     let n = u64::from_be_bytes(f["objects"].try_into().expect("a count"));
-    let found: Vec<_> = (0..n)
+    let mut found: Vec<_> = (0..n)
         .filter(|i| f[format!("obj{i}_ns").as_str()] == b"DSM/economic-transition-witness/v1")
         .filter_map(|i| {
             let bytes = f[format!("obj{i}_bytes").as_str()];
             credit_witness(bytes).ok().map(|w| (bytes.to_vec(), d32(&f, &format!("obj{i}_addr")), w))
         })
         .collect();
+    assert!(!found.is_empty(), "a credit witness: B's");
+    found.sort_by(|a, b| (a.1, &a.0).cmp(&(b.1, &b.0)));
+    found.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
     assert_eq!(found.len(), 1, "one credit witness: B's");
     found.into_iter().next().expect("B's witness")
 }

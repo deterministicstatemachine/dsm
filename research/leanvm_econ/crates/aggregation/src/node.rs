@@ -1240,9 +1240,8 @@ fn aggregate_node<P: Prover>(
         let stated = rv::reserve_step_unchecked(parent.as_ref().map(|(c, d)| (c, d)), &rs.release, &rs.authority, &rs.history);
         economic = Some(crate::reserve::statement(&stated));
     }
-    // Research build: a debit's or a burn's one proof. The step's streams (`es_debit`'s, without the two kind flags
-    // `econ_hints` writes for the standalone step program, which `ec_payment` does not pop), the parent carry the step
-    // extends (as for a step), the merge's streams over the step's statement (without the claim's signature check: its
+    // Research build: a debit's or a burn's one proof. The step's streams (`es_debit`'s, `debit_hints`), the parent
+    // carry the step extends (as for a step), the merge's streams over the step's statement (without the claim's signature check: its
     // cells), then the successor evidence's read in one segment (without its signature check: its cells). What the
     // node states: the carry the merge makes, owing nothing, its proof the step's statement digest.
     if let Some(EconomicWork::Payment(p)) = economic_work {
@@ -1268,8 +1267,7 @@ fn aggregate_node<P: Prover>(
                 .ok_or(AggregateError::InvalidInput("an object shorter than its signature"))?;
             Ok(sig.chunks(16).map(vault_step::program::cell).collect())
         };
-        let (streams, _) = vault_step::econ_program::econ_hints(d, p.position_prev, &p.root_prev);
-        push_all(&mut hints, streams, &|n| n == "es_credit" || n == "es_kind");
+        push_all(&mut hints, vault_step::econ_program::debit_hints(d, p.position_prev, &p.root_prev), &|_| false);
         let network = d.claim.storage_set_id;
         let parent = children.iter().enumerate().find_map(|(child, (claims, proof))| {
             let carry = child_economic[child].as_ref()?;

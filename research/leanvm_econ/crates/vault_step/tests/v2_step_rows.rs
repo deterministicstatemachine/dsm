@@ -4,13 +4,14 @@
 //! Every hash a step program takes is of a fixed length (`es_hash(m, n: Const)`), every fold is over Core's 256
 //! siblings (`ECONOMIC_SMT_HEIGHT`, dsm/src/economic/tree.rs:45, checked at mutation.rs:61), and the witness stream
 //! covers exactly the mutations Core's write set has for the kind (write_set.rs: a setup 1, 1533; a market vault 3,
-//! 1559; an escrow vault 2, 1602; a creation 3, 1649; a debit 1, 1410; a credit 2, 1490). Policies, signer sets and
+//! 1559; an escrow vault 2, 1602; a creation 3, 1649; a credit 2, 1490). Policies, signer sets and
 //! terms are read in the successor and policy proofs, never here. So a step's BLAKE3 rows are a function of its kind
 //! and shape bits alone (a funded or fee balance kept or spent whole, a credited balance present or new), and the
 //! economic node adds none (its recursion hashes with KECCAK): the node's BLAKE3 rows are these. The vectors here are
 //! the largest shape of each kind: both legs kept (market vault), the stake kept (escrow), the fee balance kept
 //! (creation; its credited balance is always new, provenance.rs:812-829 and the record inserted from zero,
-//! write_set.rs:1162-1167), the balance kept (debit), present before (credit).
+//! write_set.rs:1162-1167), present before (credit). A debit or a burn is no step program of its own: its one proof
+//! is a payment's (`aggregation`'s `ec_payment`).
 
 use vault_step::econ::{self, StepInputs};
 
@@ -19,8 +20,6 @@ const BLAKE3: usize = 6;
 
 const SOFI: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/sofi_range.bin");
 const TOKENS: &[u8] = include_bytes!("../../../../reserve_vectors/vectors/token_range.bin");
-const DEBIT: &[u8] =
-    include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_debit_step.bin");
 const CREDIT: &[u8] =
     include_bytes!("../../../../../dsm_client/deterministic_state_machine/dsm/tests/vectors/economic_credit.bin");
 
@@ -112,26 +111,7 @@ fn v2_step_programs_blake3_rows_on_cores_steps() {
             );
         }
     }
-    let f = econ::vector_fields(DEBIT).expect("debit");
-    let i = StepInputs {
-        network: f["network"],
-        storage_set_id: d32(f["storage_set_id"]),
-        genesis: d32(f["genesis"]),
-        device: d32(f["device"]),
-        position_prev: u64::from_be_bytes(f["position_prev"].try_into().expect("a position")),
-        root_prev: d32(f["root_prev"]),
-        claim: f["claim"],
-        manifest: f["manifest"],
-        witness: f["witness"],
-        successor: f["successor"],
-        authority: f["authority"],
-    };
     let p = vault_step::econ_program::econ_program();
-    let s = econ::debit_step(&i).expect("Core's step");
-    let (w, public) = vault_step::econ_program::econ_hints(&s, i.position_prev, &i.root_prev);
-    let (r, m) = rows(&p, &w, public);
-    assert_eq!(r[BLAKE3], 1196);
-    eprintln!("V2ROWS debit: blake3={} mem={m} witness={}", r[BLAKE3], i.witness.len());
     let f = econ::vector_fields(CREDIT).expect("credit");
     let a = vault_step::econ_program::credit_vector_payer(&f).expect("A's debit");
     let payer = econ::debit_step_unsigned(&a).expect("A's debit");
@@ -147,12 +127,6 @@ fn v2_step_programs_blake3_rows_on_cores_steps() {
         .map(|q| econ::debit_step(&vector_debit(&f, q.payer, q.debit_at).expect("inputs")).expect("Core's debit"))
         .collect();
     for (q, d) in REPEATED_PAYMENTS.iter().zip(&debits) {
-        let i = vector_debit(&f, q.payer, q.debit_at).expect("inputs");
-        let (w, public) = vault_step::econ_program::econ_hints(d, i.position_prev, &i.root_prev);
-        let (r, m) = rows(&p, &w, public);
-        assert!(d.witness.after != 0, "the balance kept");
-        assert_eq!(r[BLAKE3], 1196);
-        eprintln!("V2ROWS debit {:?}@{}: blake3={} mem={m} gone={}", q.payer, q.debit_at, r[BLAKE3], d.witness.after == 0);
         let c = vector_credit(&f, q, d).expect("credit");
         let (w, public) = vault_step::econ_program::credit_hints(&c);
         let (r, m) = rows(&p, &w, public);

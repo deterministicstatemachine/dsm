@@ -22,7 +22,7 @@ use primitives::field::F128;
 use std::sync::OnceLock;
 
 use blake3::hazmat::HasherExt;
-use vault_step::econ::{debit_step, vector_fields, vector_steps, Claim, StepInputs};
+use vault_step::econ::{debit_step, vector_fields, vector_steps, StepInputs};
 use vault_step::econ_final_program as efp;
 use vault_step::program::{cell, cells, gp, Witness};
 use vault_step::reference::{h, D32};
@@ -1077,62 +1077,14 @@ fn zz_successor_address_is_of_the_checked_signature() {
 
 // ------------------------------------------------------------------------------------ the merge
 
-fn claim_at(q: &str) -> (Vec<u8>, Claim) {
-    let fields = vector_fields(STEPS).expect("the step vector's fields");
-    let steps = vector_steps(&fields).expect("the vector's two steps");
-    let i = steps.iter().position(|s| format!("q{}", s.position_prev + 1) == q).expect("a step at q");
-    let bytes = steps[i].claim.to_vec();
-    let (claim, _) = vault_step::econ::claim(&bytes).expect("a single-root claim");
-    (bytes, claim)
-}
-
-fn history_at(q: &str) -> vault_step::history::Fixed {
-    let (_, fin) = claim_at(q);
-    let mut t = vault_step::history::Fixed::default();
-    for p in 1..fin.position {
-        let d = |what: &str| h(b"test/history", &[what.as_bytes(), &p.to_le_bytes()]);
-        t.append(&vault_step::history::Entry {
-            network: fin.storage_set_id,
-            genesis: fin.genesis,
-            device: fin.device,
-            position: p,
-            claim: d("claim"),
-            root: d("root"),
-        });
-    }
-    t
-}
-
-fn merged(q: &str) -> (Vec<u8>, efp::Slot, efp::Owed, Vec<D32>, D32) {
-    let fields = vector_fields(STEPS).expect("the step vector's fields");
-    let steps = vector_steps(&fields).expect("the vector's two steps");
-    let i = steps.iter().position(|s| format!("q{}", s.position_prev + 1) == q).expect("a step at q");
-    let step = debit_step(&steps[i]).expect("Core's step");
-    let (prev, root_prev) = (steps[i].position_prev, steps[i].root_prev);
-    let parent = |what: &str| h(b"test/parent-carry", &[what.as_bytes(), q.as_bytes()]);
-    let digests: [D32; 18] = [
-        step.claim.storage_set_id,
-        step.claim.genesis,
-        step.claim.device,
-        root_prev,
-        step.witness.root,
-        claim_at(q).1.parent_claim_ref,
-        parent("proof"),
-        step.successor.operation_digest,
-        step.manifest.witness_addr,
-        parent("anchors"),
-        step.manifest.addr,
-        step.manifest.authority_position,
-        parent("digest"),
-        [0; 32],
-        [0; 32],
-        vault_step::econ_program::debit_statement(&step, prev, &root_prev),
-        history_at(q).root(),
-        parent("keys"),
-    ];
-    let (claim, fin) = claim_at(q);
-    let sib = history_at(q).siblings(fin.position);
-    (claim, efp::slot(2, prev + 1, &digests), efp::Owed::of(&step), sib, h(b"test/step-digest", &[q.as_bytes()]))
+/// The merge's inputs for A's credit at `q` (3 or 5) of the repeated payments (`common::credits`): the claim, the step
+/// slot, its owed values, the history witness and a stand-in step digest. A debit or a burn is no step: it is merged
+/// only in its payment's one proof.
+fn merged(q: u64) -> (Vec<u8>, efp::Slot, efp::Owed, Vec<D32>, D32) {
+    let c = common::credits::credit_at(vault_step::econ_program::Side::A, q);
+    let (step, owed) = common::credits::credit_slot(&c);
+    let sib = common::credits::siblings(&c);
+    (c.claim, step, owed, sib, h(b"test/step-digest", &[&q.to_le_bytes()]))
 }
 
 fn merge_program() -> &'static isa::Program {
@@ -1144,7 +1096,7 @@ fn merge_program() -> &'static isa::Program {
 /// carry's cells 30-31), so the id's bytes are the claim's.
 #[test]
 fn zz_merge_states_the_carry() {
-    for q in ["q2", "q3"] {
+    for q in [3, 5] {
         let (claim, step, owed, sib, digest) = merged(q);
         let (w, public) = efp::hints(&claim, &step, &digest, &owed, &sib);
         assert_eq!(run(merge_program(), &w, public), Ok(0), "{q}");
@@ -1155,7 +1107,7 @@ fn zz_merge_states_the_carry() {
 /// are read by nothing now, and the byte before them is.
 #[test]
 fn zz_merge_prefix_bytes_under_and_beside_the_signature() {
-    let (claim, step, owed, sib, digest) = merged("q2");
+    let (claim, step, owed, sib, digest) = merged(3);
     let (w, public) = efp::hints(&claim, &step, &digest, &owed, &sib);
     let bit = |byte: usize| if byte < 8 { F128::new(1 << (8 * byte), 0) } else { F128::new(0, 1 << (8 * (byte - 8))) };
     for at in 313..326usize {
@@ -1201,7 +1153,7 @@ fn zz_every_pushed_entry_is_popped() {
         let fact = cells(&efp::successor_fact_unchecked(&s.evidence, &s.key, &s.signed));
         short(successor_program(), &succ_witness(&s, false), fact, &format!("successor t={t}"));
     }
-    let (claim, step, owed, sib, digest) = merged("q2");
+    let (claim, step, owed, sib, digest) = merged(3);
     let (w, public) = efp::hints(&claim, &step, &digest, &owed, &sib);
     short(merge_program(), &w, public, "merge");
 }
@@ -1243,7 +1195,7 @@ fn zz_every_region_byte_is_read_unless_a_source_holds_it() {
             .collect();
         assert_eq!(dead, (16 * SRC_C0..39).chain(sig_at(t)..end).collect::<Vec<_>>(), "t = {t}");
     }
-    let (claim, step, owed, sib, digest) = merged("q2");
+    let (claim, step, owed, sib, digest) = merged(3);
     let (w, public) = efp::hints(&claim, &step, &digest, &owed, &sib);
     let bit = |byte: usize| if byte < 8 { F128::new(1 << (8 * byte), 0) } else { F128::new(0, 1 << (8 * (byte - 8))) };
     let dead: Vec<usize> = (0..326usize)
