@@ -253,6 +253,7 @@ pub(crate) fn producer_tree_and_pre_state(
 
 /// The portable P0–P6 authority material for THIS device, built from the
 /// cached wallet seed (owner-side; verification stays seedless).
+#[derive(Clone)]
 pub(crate) struct AuthorityMaterial {
     pub bytes: Vec<u8>,
     pub addr: [u8; 32],
@@ -260,6 +261,26 @@ pub(crate) struct AuthorityMaterial {
     pub position: [u8; 32],
 }
 
+/// The authority evidence this process built, by network and genesis. It is
+/// public, and its inputs are those two and the wallet seed the genesis is
+/// derived from, so it is the same bytes at every position: building it
+/// derives the identity's keys and signs twice, which is done once.
+static AUTHORITY: std::sync::Mutex<
+    std::collections::BTreeMap<(Vec<u8>, [u8; 32]), AuthorityMaterial>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn authority_built() -> std::sync::MutexGuard<
+    'static,
+    std::collections::BTreeMap<(Vec<u8>, [u8; 32]), AuthorityMaterial>,
+> {
+    match AUTHORITY.lock() {
+        Ok(built) => built,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// This device's authority material. A locked wallet, which holds no seed, has
+/// none, built before or not.
 pub(crate) fn authority_material(
     network_id: &[u8],
     genesis: &[u8; 32],
@@ -271,17 +292,23 @@ pub(crate) fn authority_material(
                 None::<std::io::Error>,
             )
         })?;
+    let of = (network_id.to_vec(), *genesis);
+    if let Some(built) = authority_built().get(&of) {
+        return Ok(built.clone());
+    }
     let (bytes, position) = crate::sdk::identity_presentation::build_authority_evidence(
         &wallet_seed,
         crate::sdk::identity_presentation::OwnerIdentityInputs::beta(network_id),
         genesis,
     )?;
     let addr = dsm::economic::authority_evidence::authority_evidence_addr(&bytes);
-    Ok(AuthorityMaterial {
+    let built = AuthorityMaterial {
         bytes,
         addr,
         position,
-    })
+    };
+    authority_built().insert(of, built.clone());
+    Ok(built)
 }
 
 /// Everything a committed admission carries, built from the exact prepared
@@ -1522,78 +1549,49 @@ pub(crate) async fn finish_admission(
     outcome
 }
 
-/// [`finish_admission`]'s work, run while the finish lock is held.
-#[allow(clippy::too_many_arguments)]
-async fn finish_locked(
-    core: &CoreSDK,
-    network_id: &[u8],
-    set: &StorageSet,
-    validated: &ValidatedEconomicRoot,
-    witness: EconomicTransitionWitness,
-    manifest: EconomicAdmissionManifest,
+/// An admission whose claim is not registered yet: what [`checked_claim`]
+/// signs and validates.
+struct Unregistered<'a> {
+    core: &'a CoreSDK,
+    network_id: &'a [u8],
+    set: &'a StorageSet,
+    validated: &'a ValidatedEconomicRoot,
+    witness: &'a EconomicTransitionWitness,
+    manifest: &'a EconomicAdmissionManifest,
     substrate: AdmittedSubstrate,
-    mut pending: PendingEconomicAdmission,
-    post_admit_artifacts: Vec<(String, Vec<u8>, &'static str)>,
-) -> Result<AdmittedOutcome, DsmError> {
-    if let Some(outcome) = admission_already_finished(core, &pending)? {
-        return Ok(outcome);
-    }
+    pending: &'a PendingEconomicAdmission,
+    coords: &'a dsm::economic::admission::AcceptedAdmissionCoords,
+}
+
+/// The claim an admission registers, signed once and frozen, and held to the
+/// predicate any foreign device runs, from the bytes it registers. Its carry's
+/// proving starts here. Nothing of the admission is registered here, and this
+/// reads nothing its evidence's publication writes.
+fn checked_claim(
+    admission: Unregistered<'_>,
+) -> Result<(Vec<u8>, RegisteredEconomicRoot), DsmError> {
+    let Unregistered {
+        core,
+        network_id,
+        set,
+        validated,
+        witness,
+        manifest,
+        substrate,
+        pending,
+        coords,
+    } = admission;
     let operation_digest = pending.operation_digest;
     let head = core
         .device_head()
         .ok_or_else(|| DsmError::storage("no device head".to_string(), None::<std::io::Error>))?;
     let genesis = head.genesis_digest();
     let devid = head.devid();
-    // How far this admission got is the stored row's, never the head's copy:
-    // the head carries the admission as it was when the fence engaged, and
-    // only the row moves forward (`update_pending_admission_state`). A resume
-    // in the same process must see `Validated` as one after a restart does.
-    pending.state = stored_admission_state(&devid, &pending)?;
     let (public_key, secret_key) = crate::sdk::signing_authority::current_keypair()
         .map_err(|e| storage_err("signing authority", e))?;
-
-    let coords = *pending
-        .accepted_coords()
-        .map_err(|e| DsmError::invalid_operation(e.to_string()))?;
     // Carries are proven of successor steps only.
     #[cfg(feature = "econ-proof")]
     let successor_step = matches!(&substrate, AdmittedSubstrate::Dsm);
-    // The evidence the claim names, put to the set and read back `Stored`
-    // (storage spec §5 rule 6) before the claim is registered: a root whose
-    // evidence nobody holds would be registered but unwalkable. The sweep
-    // carries the EXACT frozen bytes. Anything of this admission's own not
-    // yet `Stored` holds the admission for resume; the next pass publishes
-    // it again. Only this admission's evidence — frozen with its manifest,
-    // bound to its root, for its set — holds it: an object the device owes
-    // the set for anything else is the sweep's (`storage.sync`), and holding
-    // every admission on the device's whole table let one object that can
-    // never be published stop them all (SA-134).
-    let manifest_key = crate::sdk::economic_registers::immutable_object_key_for_inner(
-        dsm::common::domain_tags::TAG_DSM_ECONOMIC_ADMISSION_MANIFEST,
-        &coords.admission_manifest_addr,
-    );
-    crate::handlers::artifact_republish::republish_frozen_with(&manifest_key)
-        .await
-        .map_err(|e| storage_err("publish admission evidence", e))?;
-    let unpublished =
-        crate::storage::client_db::frozen_publication_artifact::list_unpublished_frozen_with(
-            &manifest_key,
-        )
-        .map_err(|e| storage_err("check evidence", e))?;
-    if let Some(row) = unpublished.first() {
-        return Err(storage_err(
-            "publish admission evidence",
-            format!(
-                "{} is not Stored yet ({}) — the admission stays held for resume",
-                row.object_key, row.last_error
-            ),
-        ));
-    }
-    if pending.state < EconomicAdmissionState::EvidencePublished {
-        pending.state = EconomicAdmissionState::EvidencePublished;
-        core.update_pending_admission_state(&pending)?;
-    }
-
     // The root claim: frozen-or-sign-once BEFORE the first member write.
     let manifest_addr = coords.admission_manifest_addr;
     let k_root = dsm::economic::register::economic_root_register_key(
@@ -1677,7 +1675,7 @@ async fn finish_locked(
         let accepted = match substrate {
             AdmittedSubstrate::Dsm => {
                 AcceptedSubstrate::from_verified_dsm_successor(verified_frozen_successor(
-                    &coords,
+                    coords,
                     &operation_digest,
                     &genesis,
                     &devid,
@@ -1753,8 +1751,8 @@ async fn finish_locked(
         let advanced = advance_validated(
             validated,
             &registered,
-            &manifest,
-            &witness,
+            manifest,
+            witness,
             &accepted,
             &resolver,
             &genesis,
@@ -1768,8 +1766,6 @@ async fn finish_locked(
             advanced.root.economic_position(),
             advanced.funded.len()
         );
-        pending.state = EconomicAdmissionState::Validated;
-        core.update_pending_admission_state(&pending)?;
     }
     // The carry's inputs exist now (the claim this admission registers, the root it installs and the root before
     // it): its proving starts here, beside the register write and the finality read below. Nothing of it is kept or
@@ -1785,6 +1781,110 @@ async fn finish_locked(
             coords.post_economic_root,
             validated.economic_root(),
         );
+    }
+    Ok((frozen_root, registered))
+}
+
+/// [`finish_admission`]'s work, run while the finish lock is held.
+#[allow(clippy::too_many_arguments)]
+async fn finish_locked(
+    core: &CoreSDK,
+    network_id: &[u8],
+    set: &StorageSet,
+    validated: &ValidatedEconomicRoot,
+    witness: EconomicTransitionWitness,
+    manifest: EconomicAdmissionManifest,
+    substrate: AdmittedSubstrate,
+    mut pending: PendingEconomicAdmission,
+    post_admit_artifacts: Vec<(String, Vec<u8>, &'static str)>,
+) -> Result<AdmittedOutcome, DsmError> {
+    if let Some(outcome) = admission_already_finished(core, &pending)? {
+        return Ok(outcome);
+    }
+    let operation_digest = pending.operation_digest;
+    let head = core
+        .device_head()
+        .ok_or_else(|| DsmError::storage("no device head".to_string(), None::<std::io::Error>))?;
+    let genesis = head.genesis_digest();
+    let devid = head.devid();
+    // How far this admission got is the stored row's, never the head's copy:
+    // the head carries the admission as it was when the fence engaged, and
+    // only the row moves forward (`update_pending_admission_state`). A resume
+    // in the same process must see `Validated` as one after a restart does.
+    pending.state = stored_admission_state(&devid, &pending)?;
+
+    let coords = *pending
+        .accepted_coords()
+        .map_err(|e| DsmError::invalid_operation(e.to_string()))?;
+    // Carries are proven of successor steps only.
+    #[cfg(feature = "econ-proof")]
+    let successor_step = matches!(&substrate, AdmittedSubstrate::Dsm);
+    // The evidence the claim names, put to the set and read back `Stored`
+    // (storage spec §5 rule 6) before the claim is registered: a root whose
+    // evidence nobody holds would be registered but unwalkable. The sweep
+    // carries the EXACT frozen bytes. Anything of this admission's own not
+    // yet `Stored` holds the admission for resume; the next pass publishes
+    // it again. The claim is signed and validated, and its carry starts, while
+    // the evidence goes out: none of those reads what the members hold, and
+    // all of them end before the claim is registered.
+    // Only this admission's evidence — frozen with its manifest,
+    // bound to its root, for its set — holds it: an object the device owes
+    // the set for anything else is the sweep's (`storage.sync`), and holding
+    // every admission on the device's whole table let one object that can
+    // never be published stop them all (SA-134).
+    let manifest_key = crate::sdk::economic_registers::immutable_object_key_for_inner(
+        dsm::common::domain_tags::TAG_DSM_ECONOMIC_ADMISSION_MANIFEST,
+        &coords.admission_manifest_addr,
+    );
+    let evidence = {
+        let manifest_key = manifest_key.clone();
+        tokio::spawn(async move {
+            crate::handlers::artifact_republish::republish_frozen_with(&manifest_key).await
+        })
+    };
+    let checked = checked_claim(Unregistered {
+        core,
+        network_id,
+        set,
+        validated,
+        witness: &witness,
+        manifest: &manifest,
+        substrate,
+        pending: &pending,
+        coords: &coords,
+    });
+    // Waited for whatever the check answered: nothing of this admission's own
+    // is still going out once this returns.
+    evidence
+        .await
+        .map_err(|e| storage_err("publish admission evidence", e))?
+        .map_err(|e| storage_err("publish admission evidence", e))?;
+    let unpublished =
+        crate::storage::client_db::frozen_publication_artifact::list_unpublished_frozen_with(
+            &manifest_key,
+        )
+        .map_err(|e| storage_err("check evidence", e))?;
+    if let Some(row) = unpublished.first() {
+        return Err(storage_err(
+            "publish admission evidence",
+            format!(
+                "{} is not Stored yet ({}) — the admission stays held for resume",
+                row.object_key, row.last_error
+            ),
+        ));
+    }
+    if pending.state < EconomicAdmissionState::EvidencePublished {
+        pending.state = EconomicAdmissionState::EvidencePublished;
+        core.update_pending_admission_state(&pending)?;
+    }
+
+    let (frozen_root, registered) = checked?;
+    if pending.state < EconomicAdmissionState::Validated {
+        pending.state = EconomicAdmissionState::Validated;
+        core.update_pending_admission_state(&pending)?;
+    }
+    #[cfg(feature = "econ-proof")]
+    if successor_step {
         // No claim at `q` is submitted before the carry, the history witness and the head rows at `q - 1` are
         // published and read back (`econ_proof::gate`): a restore of a head lost before its own went out stands on
         // them. A claim registered already was submitted already.

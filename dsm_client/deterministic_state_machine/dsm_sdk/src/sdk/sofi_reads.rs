@@ -1084,6 +1084,14 @@ impl<'a> VerifierContext<'a> {
         }
     }
 
+    /// What this context read and keeps, for the other contexts of the same
+    /// operation to share ([`Self::sharing_kept`]).
+    pub(crate) fn kept(&self) -> KeptReadings {
+        KeptReadings {
+            once: self.reads.once.clone(),
+        }
+    }
+
     pub fn verifier(&self) -> Verifier<'_, LiveSofiReads<'a>> {
         Verifier::new(
             &self.reads,

@@ -4378,6 +4378,7 @@ async fn complete(p: &Pair) -> Completion {
         &p.b.router().core_sdk,
         &set,
         &dsm::sofi::resolve::AcceptedGeneses::default(),
+        &crate::sdk::sofi_reads::KeptReadings::default(),
     )
     .await
     .expect("a stage the network did not take is its status, not an error")
@@ -4642,6 +4643,7 @@ async fn a_leg_key_another_exercise_gets_to_first_is_taken_and_the_stage_complet
         &p.a.router().core_sdk,
         &set,
         &dsm::sofi::resolve::AcceptedGeneses::default(),
+        &crate::sdk::sofi_reads::KeptReadings::default(),
     )
     .await
     .expect("A's completion")
@@ -7117,6 +7119,7 @@ async fn one_resolution_asks_each_node_for_a_final_cell_or_an_object_once() {
         &p.b.router().core_sdk,
         &set,
         &dsm::sofi::resolve::AcceptedGeneses::default(),
+        &crate::sdk::sofi_reads::KeptReadings::default(),
         &crate::sdk::vault_proof_io::PositionTurn::take().await,
     )
     .await
@@ -8334,6 +8337,65 @@ async fn a_fulfillment_write_recorded_without_its_genesis_waits_for_its_flow() {
     );
 }
 
+/// How often each member was asked for the root cell of B's `position`.
+fn root_cell_reads(
+    p: &Pair,
+    set: &crate::sdk::storage_set::StorageSet,
+    position: u64,
+    routed_by: &[u8; 32],
+) -> Vec<usize> {
+    let cells = position_cells(set, &p.b.genesis, &p.b.device_id, position, routed_by)
+        .expect("the position's pair");
+    let key = crate::util::text_id::encode_base32_crockford(cells.root().routed().key());
+    p.nodes
+        .nodes
+        .iter()
+        .map(|node| {
+            node.requests()
+                .iter()
+                .filter(|request| request.starts_with(&format!("GET /api/v2/cell/{key}")))
+                .count()
+        })
+        .collect()
+}
+
+/// A trade verifies the claim its vault's setup names once: the draft, the
+/// fulfillment and the settling of one operation share what they verified. B
+/// trades twice through a vault it set up with, and a third trade asks each
+/// member for the cell of that claim twice: one check of a position reads its
+/// cell to find the claim, and again to decide it final on its route.
+///
+/// MUTATION CONTROL: `sofi_flow::settle` over a new `KeptReadings` turns this
+/// red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_trade_verifies_its_setups_claim_once() {
+    let p = Pair::boot(500, 200).await;
+    let m = open_market(&p).await;
+    let set = canonical_set(NETWORK).expect("the pinned set");
+    let first = realized_trade(&p, &m, 10).await;
+    realized_trade(&p, &m, 10).await;
+    let named = {
+        p.b.enter();
+        economic_lineage::get_admitted_at(first - 2)
+            .expect("admitted history")
+            .expect("the position B's setup names")
+    };
+    let AdmittedEconomicPosition::SingleRoot { economic_root, .. } = named else {
+        panic!("B's setup names an ordinary position: {named:?}");
+    };
+    for node in &p.nodes.nodes {
+        node.forget_requests();
+    }
+    realized_trade(&p, &m, 10).await;
+    let reads = root_cell_reads(&p, &set, first - 2, &economic_root);
+    assert_eq!(
+        reads,
+        vec![2; p.nodes.nodes.len()],
+        "the claim is checked once for the whole trade"
+    );
+}
+
 /// MR-SOFI-0145 and storage spec §9 rule 7: the bytes at `K_root(q)` are a
 /// trader's own closure object only once they are final there. B's second
 /// trade names its first, a conditional position, as its parent, so its
@@ -8397,9 +8459,21 @@ async fn a_conditional_parent_claim_is_an_own_closure_object_only_once_final() {
     );
 
     p.b.enter();
+    for node in &p.nodes.nodes {
+        node.forget_requests();
+    }
     let full = crate::sdk::sofi_advance::own_closure_objects(&set, &precommit, &preimage)
         .await
         .expect("B's own closure objects");
+    // The first position's cells are routed by the root B's own admitted claim
+    // states: the position before it is not verified over again for that.
+    // MUTATION CONTROL: `own_root_before` without
+    // `root_the_head_was_built_on` reads that position's cell here.
+    assert_eq!(
+        root_cell_reads(&p, &set, first - 1, &built_on),
+        vec![0; p.nodes.nodes.len()],
+        "the position before the parent is not read"
+    );
     let bytes = full
         .get(&parent)
         .expect("the claim final at the first K_root");

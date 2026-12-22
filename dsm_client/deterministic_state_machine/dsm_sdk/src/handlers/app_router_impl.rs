@@ -974,7 +974,7 @@ impl AppRouterImpl {
         );
 
         // Create the local transaction record (needed for metadata/bilateral tip updates)
-        let unsigned_tx = match self
+        let transaction = match self
             .wallet
             .create_transaction(
                 &to_device_id_str,
@@ -994,12 +994,6 @@ impl AppRouterImpl {
             Err(e) => {
                 return OnlineSent::NotDebited(err(format!("create_transaction failed: {e}")))
             }
-        };
-
-        // Sign the WalletTransaction (local wallet-level signature for record keeping)
-        let signed_tx = match self.wallet.sign_transaction(&unsigned_tx) {
-            Ok(tx) => tx,
-            Err(e) => return OnlineSent::NotDebited(err(format!("sign_transaction failed: {e}"))),
         };
 
         // Build the final signed Operation from the SAME signing_op that was used for
@@ -1275,7 +1269,7 @@ impl AppRouterImpl {
                     projection_target,
                     nonce: nonce.clone(),
                     transfer_terms: transfer_terms.to_bytes(),
-                    tx_id: signed_tx.id.to_string(),
+                    tx_id: transaction.id.to_string(),
                     token_id: token_id.clone(),
                     debit_mutation_index: econ_debit_index,
                     sender_genesis: local_genesis_for_routing,
@@ -1316,7 +1310,7 @@ impl AppRouterImpl {
         let (new_state, staged) = match self.wallet.send_transfer_op_staged_with_admission(
             signed_op,
             &transfer_terms,
-            &signed_tx,
+            &transaction,
             stage_send,
             |tx,
              _outcome,
@@ -1404,7 +1398,7 @@ impl AppRouterImpl {
             proposal_nonce: crate::storage::codecs::hash_blake3_bytes(&nonce),
             storage_endpoints,
             from_device_id,
-            signed_tx_id: signed_tx.id.clone(),
+            transaction_id: transaction.id.clone(),
             token_id: token_id.clone(),
             state_hash: new_state.hash.to_vec(),
             to_device_id_str: to_device_id_str.clone(),
@@ -1825,7 +1819,7 @@ struct CommittedDelivery {
     proposal_nonce: [u8; 32],
     storage_endpoints: Vec<String>,
     from_device_id: [u8; 32],
-    signed_tx_id: String,
+    transaction_id: String,
     token_id: String,
     state_hash: Vec<u8>,
     to_device_id_str: String,
@@ -1860,7 +1854,7 @@ impl CommittedDelivery {
             proposal_nonce,
             storage_endpoints,
             from_device_id,
-            signed_tx_id,
+            transaction_id,
             token_id,
             state_hash,
             to_device_id_str,
@@ -1893,7 +1887,7 @@ impl CommittedDelivery {
                     // send's history row is where it says it cannot complete.
                     let why = format!("its economic admission cannot land: {e}");
                     let why = match crate::storage::client_db::record_send_cannot_complete(
-                        &signed_tx_id,
+                        &transaction_id,
                         &why,
                     ) {
                         Ok(()) => why,

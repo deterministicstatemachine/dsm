@@ -721,8 +721,12 @@ async fn spool_page(
 /// What a member answered a wait on this device's spools.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum WaitAnswer {
-    /// These spools hold an entry at or after their mark.
-    Ready(Vec<String>),
+    /// These spools, and the indexes at these locators, hold an entry at or
+    /// after their mark.
+    Ready {
+        spools: Vec<String>,
+        indexes: Vec<Vec<u8>>,
+    },
     /// Nothing landed while the member held the wait (`204`).
     Quiet,
     /// The member does not hold waits: a node that does not serve them yet
@@ -730,14 +734,19 @@ pub(crate) enum WaitAnswer {
     NotHeld(reqwest::StatusCode),
 }
 
-/// Hold a wait on `marks` (spool address, position) at the member at
-/// `endpoint` until it answers (storage spec §8, long-poll): at once when an
+/// Indexes one wait names at most: the node's own limit
+/// (`dsm_storage_node`'s `MAX_WAIT_INDEXES`).
+pub(crate) const MAX_WAIT_INDEXES: usize = 64;
+
+/// Hold a wait on `marks` (spool address, position) and `indexes` at the
+/// member at `endpoint` until it answers (storage spec §8, long-poll): at once when an
 /// entry is past its mark, when one lands, or `204` after its bound. Reads
 /// nothing and moves nothing: what landed is read by the next sync.
 pub(crate) async fn wait_on_member(
     client: &reqwest::Client,
     endpoint: &str,
     marks: &[(String, u64)],
+    indexes: &[dsm::types::proto::IndexWaitMark],
 ) -> Result<WaitAnswer, DsmError> {
     let request = dsm::types::proto::B0xWaitRequest {
         marks: marks
@@ -747,10 +756,16 @@ pub(crate) async fn wait_on_member(
                 from_seq: *from_seq,
             })
             .collect(),
+        index_marks: indexes.to_vec(),
     };
-    // The member names spools among those asked about, each once.
+    // The member names spools and indexes among those asked about, each once.
     let ready_limit = dsm::types::proto::B0xWaitResponse {
         ready: request.marks.iter().map(|m| m.address.clone()).collect(),
+        ready_indexes: request
+            .index_marks
+            .iter()
+            .map(|m| m.locator.clone())
+            .collect(),
     }
     .encoded_len();
     let url = format!("{}/api/v2/b0x/wait", endpoint.trim_end_matches('/'));
@@ -800,13 +815,16 @@ pub(crate) async fn wait_on_member(
             None::<std::io::Error>,
         )
     })?;
-    if answer.ready.is_empty() {
+    if answer.ready.is_empty() && answer.ready_indexes.is_empty() {
         return Err(DsmError::network(
-            format!("b0x wait at {endpoint} answered 200 naming no spool"),
+            format!("b0x wait at {endpoint} answered 200 naming nothing"),
             None::<std::io::Error>,
         ));
     }
-    Ok(WaitAnswer::Ready(answer.ready))
+    Ok(WaitAnswer::Ready {
+        spools: answer.ready,
+        indexes: answer.ready_indexes,
+    })
 }
 
 impl B0xSDK {
@@ -4043,23 +4061,37 @@ mod member_answer_bounds {
         let named = |n: usize| {
             proto::B0xWaitResponse {
                 ready: ["A".repeat(52), "B".repeat(52), "C".repeat(52)][..n].to_vec(),
+                ready_indexes: Vec::new(),
             }
             .encode_to_vec()
         };
-        let refused =
-            wait_on_member(&client, &answering_once(200, named(3).into()).await, &marks).await;
+        let refused = wait_on_member(
+            &client,
+            &answering_once(200, named(3).into()).await,
+            &marks,
+            &[],
+        )
+        .await;
         assert!(
             refused
                 .as_ref()
                 .is_err_and(|e| e.to_string().contains("longer than")),
             "{refused:?}"
         );
-        let ready = wait_on_member(&client, &answering_once(200, named(2).into()).await, &marks)
-            .await
-            .expect("an answer naming the spools asked about");
+        let ready = wait_on_member(
+            &client,
+            &answering_once(200, named(2).into()).await,
+            &marks,
+            &[],
+        )
+        .await
+        .expect("an answer naming the spools asked about");
         assert_eq!(
             ready,
-            WaitAnswer::Ready(vec!["A".repeat(52), "B".repeat(52)])
+            WaitAnswer::Ready {
+                spools: vec!["A".repeat(52), "B".repeat(52)],
+                indexes: Vec::new(),
+            }
         );
     }
 }

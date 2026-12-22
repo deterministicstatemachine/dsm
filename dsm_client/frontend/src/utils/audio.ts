@@ -2,6 +2,8 @@
 
 /* eslint-disable security/detect-object-injection */
 /* eslint-disable @typescript-eslint/no-explicit-any */
+import logger from './logger';
+
 // Audio Manager supporting file-based SFX with graceful WebAudio synth path
 
 export type SfxKey =
@@ -56,6 +58,8 @@ class AudioManagerImpl {
   private triedFetch: Set<SfxKey> = new Set();
   private resolvedFile: Map<SfxKey, string> = new Map();
 
+  private restTimer: ReturnType<typeof setTimeout> | null = null;
+
   get enabled() { return this._enabled; }
   set enabled(v: boolean) { this._enabled = v; }
 
@@ -66,14 +70,32 @@ class AudioManagerImpl {
         this.ctx = new (window.AudioContext || (window as any).webkitAudioContext)();
       } catch {}
     }
-    if (this.ctx?.state === 'suspended') {
-      void this.ctx.resume();
+    if (this.ctx) {
+      this.wake(this.ctx);
+      this.restSoon(this.ctx);
     }
     if (!this.unlocked) {
       this.unlocked = true;
       // Kick off lazy preload of known SFX; non-blocking
       this.preload(Object.keys(SFX_FILE_MAP) as SfxKey[]).catch(() => {});
     }
+  }
+
+  /**
+   * The output sleeps a second after the last cue. Left running it mixes silence on the phone's audio threads
+   * (about a core on a Galaxy A16), beside whatever the wallet is proving.
+   */
+  private restSoon(ctx: AudioContext) {
+    if (this.restTimer) clearTimeout(this.restTimer);
+    this.restTimer = setTimeout(() => {
+      this.restTimer = null;
+      ctx.suspend().catch((e: unknown) => logger.warn('[audio] the sound output did not go to sleep', e));
+    }, 1000);
+  }
+
+  private wake(ctx: AudioContext) {
+    if (ctx.state !== 'suspended') return;
+    ctx.resume().catch((e: unknown) => logger.warn('[audio] the sound output did not wake', e));
   }
 
   /** Explicit preload for a set of keys. Will skip already-decoded entries. */
@@ -110,6 +132,8 @@ class AudioManagerImpl {
     }
     const ctx = this.ctx;
     if (!ctx) return;
+    this.wake(ctx);
+    this.restSoon(ctx);
 
     // If we have a decoded file, play it. Otherwise use the synth path.
     const decoded = this.decoded.get(key);

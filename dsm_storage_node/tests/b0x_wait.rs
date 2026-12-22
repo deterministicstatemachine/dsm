@@ -70,6 +70,7 @@ async fn wait_on(
                 from_seq: *from_seq,
             })
             .collect(),
+        index_marks: Vec::new(),
     };
     let request = common::ok_or_panic(
         Request::builder()
@@ -257,5 +258,103 @@ fn waits_starting_together_leave_the_pool_to_everyone_else() {
                 "a wait on an empty spool is answered once its bound passes"
             );
         }
+    });
+}
+
+/// A wait on an index, held until an address is appended there, is answered
+/// with the locator; an append under another locator, or under the same one in
+/// another namespace, wakes nothing. An append already past the mark answers
+/// at once, and one before it does not.
+#[test]
+fn a_wait_on_an_index_is_answered_when_an_address_is_appended_there() {
+    common::runtime().block_on(async {
+        let app = node("wait_index", Duration::from_secs(2)).await;
+        let send = |request: Request<Body>| {
+            let app = app.clone();
+            async move { common::ok_or_panic(app.oneshot(request).await, "the app answers") }
+        };
+        let object = b"an object".to_vec();
+        let namespace = "DSM/economic-proof/carry-record/v2";
+        let domain = common::ok_or_panic(
+            dsm::crypto::domain::TaggedHashDomain::try_new(namespace.as_bytes()),
+            "a namespace",
+        );
+        let address = dsm::storage_object::immutable_addr(domain, &object);
+        let put = send(common::ok_or_panic(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/immutable/put")
+                .header("content-type", "application/octet-stream")
+                .header("x-namespace", namespace)
+                .body(Body::from(object)),
+            "request",
+        ))
+        .await;
+        assert!(put.status().is_success(), "{}", put.status());
+        let append = |index: &'static str, locator: [u8; 32]| {
+            send(common::ok_or_panic(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!(
+                        "/api/v2/index/{}",
+                        dsm::utils::text_id::encode_base32_crockford(&locator)
+                    ))
+                    .header("x-namespace", index)
+                    .body(Body::from(address.to_vec())),
+                "request",
+            ))
+        };
+        let wait = |from_seq: u64| {
+            let asked = dsm::types::proto::B0xWaitRequest {
+                marks: Vec::new(),
+                index_marks: vec![dsm::types::proto::IndexWaitMark {
+                    namespace: b"DSM/one".to_vec(),
+                    locator: vec![0x81; 32],
+                    from_seq,
+                }],
+            };
+            let answered = send(common::ok_or_panic(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v2/b0x/wait")
+                    .header("content-type", "application/octet-stream")
+                    .body(Body::from(asked.encode_to_vec())),
+                "request",
+            ));
+            async move {
+                let answer = answered.await;
+                let status = answer.status();
+                let body = common::ok_or_panic(
+                    axum::body::to_bytes(answer.into_body(), usize::MAX).await,
+                    "body",
+                );
+                let ready = common::ok_or_panic(
+                    dsm::types::proto::B0xWaitResponse::decode(body.as_ref()),
+                    "a wait answer",
+                );
+                (status, ready.ready_indexes)
+            }
+        };
+
+        let waiting = tokio::spawn(wait(1));
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        for elsewhere in [append("DSM/one", [0x82; 32]), append("DSM/two", [0x81; 32])] {
+            assert_eq!(elsewhere.await.status(), StatusCode::NO_CONTENT);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!waiting.is_finished(), "an append elsewhere answered it");
+        assert_eq!(
+            append("DSM/one", [0x81; 32]).await.status(),
+            StatusCode::NO_CONTENT
+        );
+        let named = (StatusCode::OK, vec![vec![0x81u8; 32]]);
+        assert_eq!(common::ok_or_panic(waiting.await, "the wait"), named);
+
+        assert_eq!(wait(1).await, named, "an append past the mark answers");
+        assert_eq!(
+            wait(1_000).await,
+            (StatusCode::NO_CONTENT, Vec::new()),
+            "one before it does not"
+        );
     });
 }

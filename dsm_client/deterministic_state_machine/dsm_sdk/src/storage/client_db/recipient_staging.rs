@@ -418,6 +418,37 @@ pub fn pairs_in_flight() -> Result<Vec<StagedPair>> {
     Ok(rows)
 }
 
+/// The debits this device holds a bound pair for, each by the paying contact
+/// and the economic position its copies name, in the order they were staged:
+/// what a bound pair can be waiting on is that payer's carry there.
+pub fn bound_debits() -> Result<Vec<([u8; 32], u64)>> {
+    let binding = get_connection()?;
+    let conn = lock(&binding)?;
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT t.sender_device_id, o.economic_position
+         FROM recipient_pair p
+         JOIN recipient_staged_transfer t ON t.op_id = p.op_id
+         JOIN recipient_transfer_observation o ON o.op_id = p.op_id
+         WHERE p.state = 'bound'
+         ORDER BY p.rowid, o.economic_position",
+    )?;
+    let rows = stmt
+        .query_map([], |r| {
+            let sender: [u8; 32] = r.get(0)?;
+            let position: i64 = r.get(1)?;
+            let position = u64::try_from(position).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    1,
+                    rusqlite::types::Type::Integer,
+                    Box::new(e),
+                )
+            })?;
+            Ok((sender, position))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 /// The distinct locator hints the copies of a staged transfer carried.
 pub fn locator_hints(op_id: &[u8; 32]) -> Result<Vec<LocatorHint>> {
     let binding = get_connection()?;

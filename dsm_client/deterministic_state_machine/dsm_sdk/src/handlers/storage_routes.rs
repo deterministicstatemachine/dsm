@@ -2131,6 +2131,12 @@ impl AppRouterImpl {
             Ok(sdk) => sdk,
             Err(e) => return Err(report.stop(format!("b0x init failed: {e}"))),
         };
+        // A held transfer whose payer's carry has just been published waits for
+        // nothing the inbox could add: it is settled before the inbox is read.
+        if crate::sdk::payer_carries::take_announced() > 0 {
+            self.complete_split_transfers(&mut b0x_sdk, &mut report)
+                .await;
+        }
         // the per-contact rotated routes, tagged current or previous tip.
         let my_genesis = match self.core_sdk.local_genesis_hash().await {
             Ok(genesis) => match <[u8; 32]>::try_from(genesis.as_slice()) {

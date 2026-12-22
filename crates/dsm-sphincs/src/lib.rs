@@ -58,8 +58,10 @@
 
 #![cfg_attr(not(test), no_std)]
 extern crate alloc;
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 
 use rand::{RngCore, SeedableRng};
 use rand_chacha::ChaCha20Rng;
@@ -284,12 +286,36 @@ const CONTEXT_THASH: &str = "DSM/sphincs/v2/thash";
 const CONTEXT_PRF_MSG: &str = "DSM/sphincs/v2/prf-msg";
 const CONTEXT_H_MSG: &str = "DSM/sphincs/v2/h-msg";
 
+/// Keyed BLAKE3 under one key, for the many short calls of one signature.
+///
+/// Setting up a BLAKE3 state and clearing it again costs more than hashing a
+/// short input, so the calls under one key share one state. Each call starts
+/// by resetting it to the key's initial state, so what a call returns depends
+/// on its own input alone. The key and the state are cleared on drop, when the
+/// key generation, signature or verification that made them ends. The state is
+/// on the heap: the anchor firmware's stack does not hold it.
+struct KeyedHash {
+    state: RefCell<Box<Zeroizing<blake3::Hasher>>>,
+    #[cfg(test)]
+    key: [u8; 32],
+}
+
+impl KeyedHash {
+    fn new(key: &[u8; 32]) -> Self {
+        Self {
+            state: RefCell::new(Box::new(Zeroizing::new(blake3::Hasher::new_keyed(key)))),
+            #[cfg(test)]
+            key: *key,
+        }
+    }
+}
+
 /// What every hash call of one key needs: `n`, `PK.seed` and the tweakable
-/// hash's key, derived once from `PK.seed`.
+/// hash under the key derived once from `PK.seed`.
 struct PublicCtx {
     n: usize,
     pk_seed: Vec<u8>,
-    thash_key: [u8; 32],
+    thash: KeyedHash,
 }
 
 impl PublicCtx {
@@ -297,26 +323,27 @@ impl PublicCtx {
         Self {
             n,
             pk_seed: pk_seed.to_vec(),
-            thash_key: derive_key(CONTEXT_THASH, pk_seed),
+            thash: KeyedHash::new(&derive_key(CONTEXT_THASH, pk_seed)),
         }
     }
 }
 
-/// The PRF's key, derived once from `SK.seed`, cleared on drop.
+/// The PRF under its key, derived once from `SK.seed`, cleared on drop.
 struct SecretCtx {
-    prf_key: Zeroizing<[u8; 32]>,
+    prf: KeyedHash,
 }
 
 impl SecretCtx {
     fn new(sk_seed: &[u8]) -> Self {
         Self {
-            prf_key: Zeroizing::new(derive_key(CONTEXT_PRF, sk_seed)),
+            prf: KeyedHash::new(&Zeroizing::new(derive_key(CONTEXT_PRF, sk_seed))),
         }
     }
 }
 
-fn keyed(n: usize, key: &[u8; 32], inputs: &[&[u8]]) -> Vec<u8> {
-    let mut h = Zeroizing::new(blake3::Hasher::new_keyed(key));
+fn keyed(n: usize, hash: &KeyedHash, inputs: &[&[u8]]) -> Vec<u8> {
+    let mut h = hash.state.borrow_mut();
+    h.reset();
     for input in inputs {
         h.update(input);
     }
@@ -324,7 +351,7 @@ fn keyed(n: usize, key: &[u8; 32], inputs: &[&[u8]]) -> Vec<u8> {
     let digest = Zeroizing::new(h.finalize());
     out.copy_from_slice(&digest.as_bytes()[..n]);
     #[cfg(test)]
-    refinement_vectors::record(1, "", key, &inputs.concat(), &out);
+    refinement_vectors::record(1, "", &hash.key, &inputs.concat(), &out);
     out
 }
 
@@ -336,7 +363,7 @@ fn thash(pc: &PublicCtx, adrs: &Adrs, inputs: &[&[u8]]) -> Vec<u8> {
     let mut pieces: Vec<&[u8]> = Vec::with_capacity(1 + inputs.len());
     pieces.push(&a);
     pieces.extend_from_slice(inputs);
-    keyed(pc.n, &pc.thash_key, &pieces)
+    keyed(pc.n, &pc.thash, &pieces)
 }
 
 /// `PRF(PK.seed, SK.seed, ADRS)`: a secret value, cleared on drop.
@@ -344,13 +371,13 @@ fn prf(pc: &PublicCtx, sc: &SecretCtx, adrs: &Adrs) -> Zeroizing<Vec<u8>> {
     let a = adrs.as_bytes();
     #[cfg(test)]
     trace::record(&a, trace::ROLE_PRF, &[]);
-    Zeroizing::new(keyed(pc.n, &sc.prf_key, &[&pc.pk_seed, &a]))
+    Zeroizing::new(keyed(pc.n, &sc.prf, &[&pc.pk_seed, &a]))
 }
 
 /// `PRF_msg(SK.prf, opt_rand, M)`: the randomizer `R`.
 fn prf_msg(n: usize, sk_prf: &[u8], opt_rand: &[u8], m: &[u8]) -> Vec<u8> {
     let key = Zeroizing::new(derive_key(CONTEXT_PRF_MSG, sk_prf));
-    keyed(n, &key, &[opt_rand, m])
+    keyed(n, &KeyedHash::new(&key), &[opt_rand, m])
 }
 
 /// `H_msg(R, PK.seed, PK.root, M)`: `m` bytes.

@@ -263,6 +263,7 @@ fn a_held_wait_takes_no_slot_and_outlasts_the_request_time() {
                 address: dsm::utils::text_id::encode_base32_crockford(&[0x5Bu8; 32]),
                 from_seq: 1,
             }],
+            index_marks: Vec::new(),
         };
         let wait = common::ok_or_panic(
             Request::builder()

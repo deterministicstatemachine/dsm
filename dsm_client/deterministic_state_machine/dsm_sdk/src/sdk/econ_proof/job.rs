@@ -190,9 +190,6 @@ pub struct PayerHeld {
     pub carry: Option<Vec<u8>>,
 }
 
-/// The page's topic for a proof job running (payload `[1]`) or ended (`[0]`).
-pub const PROOF_BUSY_TOPIC: &str = "proof.busy";
-
 /// Each device's queue, by its store's database file.
 static QUEUES: Mutex<BTreeMap<PathBuf, mpsc::Sender<Job>>> = Mutex::new(BTreeMap::new());
 /// Every position queued or being worked on, by store: a resumed admission that finishes again is not queued twice.
@@ -411,7 +408,7 @@ fn run_queue(receive: mpsc::Receiver<Job>) {
             continue;
         }
         // The page pauses its endless decorative animations while a proof runs, so the prover has the CPU.
-        crate::host::post_event(PROOF_BUSY_TOPIC, &[1]);
+        let busy = crate::sdk::proving::Busy::start();
         // Freed pages go back to the system as the proofs free them, not at the allocator's next periodic release.
         if let Err(why) = super::memory::release_at_once() {
             log::info!("[econ-proof] position {position} proves with the app's decay time: {why}");
@@ -420,7 +417,7 @@ fn run_queue(receive: mpsc::Receiver<Job>) {
         if let Err(why) = super::memory::release_as_the_app_does() {
             log::error!("[econ-proof] after position {position} the decay time was not returned to the app's: {why}");
         }
-        crate::host::post_event(PROOF_BUSY_TOPIC, &[0]);
+        drop(busy);
         // The job's freed heap goes back to the system now, not at the next proof.
         if let Err(why) = super::memory::release_free() {
             log::info!(

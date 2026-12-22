@@ -39,6 +39,8 @@ pub mod outcome_programs;
 pub mod payer_carries; // a payer's carries, read before its step is accepted (DSM Amendment A47)
 pub mod payment_adjacency; // the acceptances a payment opens with, by reference
 pub mod payment_finalization; // an admitted payment installed once (DSM Amendment A45)
+/// The one turn to prove, and the page's notice of a proof, shared by both provers.
+pub(crate) mod proving;
 pub(crate) mod relationship_slot; // the order of a relationship's steps, on the nodes
 pub mod runtime_config;
 pub mod sdk_context;

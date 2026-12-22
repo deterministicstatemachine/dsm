@@ -55,7 +55,7 @@ use crate::sdk::economic_admission_flow::validated_root_or_activate;
 use crate::sdk::route_seats::{read_cell_kept, root_claim_final, AtLeader, NodeSeats};
 use crate::sdk::sofi_exercise::{write_exercise, LegWrite};
 use crate::sdk::sofi_publish::{fetch_fulfillment, fetch_precommit, fetch_preimage};
-use crate::sdk::sofi_reads::{verifier_error, LiveSofiReads, VerifierContext};
+use crate::sdk::sofi_reads::{verifier_error, KeptReadings, LiveSofiReads, VerifierContext};
 use crate::sdk::sofi_register::{
     install_fulfillment, position_cells, InstallError, InstallRequest, Installed,
 };
@@ -297,8 +297,9 @@ impl OwnStanding {
         &'a self,
         set: &'a StorageSet,
         accepted: &AcceptedGeneses,
+        kept: &KeptReadings,
     ) -> Result<VerifierContext<'a>, DsmError> {
-        VerifierContext::sharing(set, Some(self.own), Some(&self.admitted), accepted)
+        VerifierContext::sharing_kept(set, Some(self.own), Some(&self.admitted), accepted, kept)
     }
 }
 
@@ -353,12 +354,6 @@ pub(crate) fn leg_records<R: dsm::sofi::resolve::SofiReads + ?Sized>(
         .map_err(|why| refuse(format!("the exercise's proof: {why}; nothing written")))
 }
 
-/// One trade's proof is made at a time in this process. One a stage that
-/// failed left running is finished before the next starts, so two are never
-/// in memory together: a one-vault trade's proof holds about 600 MB on a
-/// Galaxy A16 while it is made, a route's about 850 MB.
-static PROVING: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
 /// The record of each leg of a fulfillment and the one proof of them all
 /// (SoFi Amendment S45), being made on a thread of its own. Everything the
 /// proof reads is read before it starts
@@ -408,13 +403,15 @@ impl LegProofs {
             .map(Self::proving))
     }
 
-    /// `steps`, being proven on a thread of their own, one set at a time in
-    /// the process.
+    /// `steps`, being proven on a thread of their own, in the process's one
+    /// turn to prove.
     fn proving(steps: dsm::sofi::vault_proof::LegSteps) -> Self {
+        let busy = crate::sdk::proving::Busy::start();
         Self(tokio::spawn(async move {
-            let one = PROVING.lock().await;
+            let one = crate::sdk::proving::TURN.lock().await;
             tokio::task::spawn_blocking(move || {
                 let _one = one;
+                let _busy = busy;
                 steps.prove()
             })
             .await
@@ -554,7 +551,10 @@ pub(crate) async fn own_closure_objects(
 /// `P.void_root`). `None` when position `position - 1` selected no root or
 /// was not admitted. The admitted head is read as this device admitted it; a
 /// position before it is read one hop, Core's check of it from its own parent
-/// (DSM Amendment A49).
+/// (DSM Amendment A49). Where `position` is the head itself and the claim it
+/// was admitted with is recorded, that claim's `P` states the root, and the
+/// position before is not verified over again to route a read. It routes and
+/// nothing more: whether the claim is final is the cell's.
 async fn own_root_before(
     genesis: &D32,
     device_id: &D32,
@@ -565,6 +565,9 @@ async fn own_root_before(
     };
     if before == 0 {
         return Ok(None);
+    }
+    if let Some(root) = root_the_head_was_built_on(position)? {
+        return Ok(Some(root));
     }
     Ok(match crate::sdk::head_rows::own_position(before)? {
         crate::sdk::head_rows::OwnPosition::Head(admitted) => match admitted {
@@ -583,6 +586,35 @@ async fn own_root_before(
             }
         }
     })
+}
+
+/// The void root of the `P` this device's head was admitted with, when
+/// `position` is that head and a resolved SoFi position. `None` for any other
+/// position, and for a head whose claim this device did not record (a restored
+/// wallet's). A recorded claim that is not the one admitted is an error.
+fn root_the_head_was_built_on(position: u64) -> Result<Option<D32>, DsmError> {
+    let crate::sdk::head_rows::OwnPosition::Head(AdmittedEconomicPosition::ResolvedSofi {
+        claim_entry,
+        ..
+    }) = crate::sdk::head_rows::own_position(position)?
+    else {
+        return Ok(None);
+    };
+    let Some(held) = economic_lineage::get_resolved_claim(position)
+        .map_err(|e| storage("the head's recorded claim", e))?
+    else {
+        return Ok(None);
+    };
+    if dsm::storage_cell::entry_digest(&held) != claim_entry {
+        return Err(refuse(format!(
+            "the claim recorded at position {position} is not the one admitted there"
+        )));
+    }
+    let claim = dsm::sofi::wire::AuthorizedSofiResolutionClaim::decode(&held)
+        .map_err(|e| refuse(format!("the claim recorded at position {position}: {e:?}")))?;
+    let precommit = TraderPrecommitBody::decode(claim.precommit())
+        .map_err(|e| refuse(format!("the P recorded at position {position}: {e:?}")))?;
+    Ok(Some(*precommit.void_root()))
 }
 
 /// The bytes final at `K_root(position)` of `(genesis, device_id)`, routed
@@ -682,6 +714,7 @@ pub async fn complete_pending_fulfillment(
     core: &CoreSDK,
     set: &StorageSet,
     accepted: &AcceptedGeneses,
+    kept: &KeptReadings,
 ) -> Result<Completion, DsmError> {
     let (position, fulfillment_id, standing) = pending_fenced(core)?;
     parent_published(core, set, position).await?;
@@ -698,7 +731,7 @@ pub async fn complete_pending_fulfillment(
         fulfillment_signature: &fulfillment.signature,
         own_objects: &own,
     };
-    let ctx = standing.context(set, accepted)?;
+    let ctx = standing.context(set, accepted, kept)?;
     let evidence = match ctx
         .verifier()
         .acquire_conformance_evidence(&install_request(&request).objects())
@@ -727,6 +760,7 @@ pub(crate) async fn complete_fulfillment(
     core: &CoreSDK,
     set: &StorageSet,
     accepted: &AcceptedGeneses,
+    kept: &KeptReadings,
     request: &FulfillRequest<'_>,
     evidence: &dsm::sofi::conformance::ConformanceEvidence,
     proofs: Option<LegProofs>,
@@ -738,7 +772,7 @@ pub(crate) async fn complete_fulfillment(
             "the fulfillment in hand is not the pending position's",
         ));
     }
-    let ctx = standing.context(set, accepted)?;
+    let ctx = standing.context(set, accepted, kept)?;
     write_pair_and_exercise(
         &ctx,
         set,
@@ -946,10 +980,15 @@ async fn read_position_ahead(
 /// `Pending` writes nothing and keeps the fence. An `Invalid` resolution is
 /// refused with its reason and keeps the fence too: the lineage is terminal
 /// there, and no root follows it.
+///
+/// `kept` is what the operation this position is finished in read and keeps:
+/// a claim it verified before the position was written is not verified again
+/// to settle it.
 pub async fn resolve_pending_position(
     core: &CoreSDK,
     set: &StorageSet,
     accepted: &AcceptedGeneses,
+    kept: &KeptReadings,
     _turn: &crate::sdk::vault_proof_io::PositionTurn,
 ) -> Result<Advanced, DsmError> {
     let (pending, fulfillment_id) = pending_fulfillment(core)?;
@@ -982,7 +1021,7 @@ pub async fn resolve_pending_position(
     // device only ever writes its own claims at its own positions, so any
     // other outcome is a local incoherence, not a race to wait out.
     let standing = OwnStanding::of(core, admitted)?;
-    let ctx = standing.context(set, accepted)?;
+    let ctx = standing.context(set, accepted, kept)?;
     let verifier = ctx.verifier();
     read_position_ahead(
         &verifier,

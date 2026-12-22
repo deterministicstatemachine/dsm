@@ -110,7 +110,6 @@ pub struct WalletTransaction {
     pub state_number: Option<u64>,
     pub hash: Vec<u8>, // blake3 raw bytes
     pub fee: u64,
-    pub signature: Option<Vec<u8>>,
     pub chain_tip_id: String, // decimal text
     pub metadata: HashMap<String, String>,
 }
@@ -211,18 +210,9 @@ impl WalletTransaction {
             state_number: None,
             hash: tx_hash.as_bytes().to_vec(),
             fee,
-            signature: None,
             chain_tip_id,
             metadata: HashMap::new(),
         }
-    }
-
-    pub fn sign(&mut self, private_key: &[u8]) -> Result<Vec<u8>, DsmError> {
-        let sig = dsm::crypto::signatures::sign_message(private_key, &self.hash).map_err(|e| {
-            DsmError::crypto(format!("Signing failed: {e}"), None::<std::io::Error>)
-        })?;
-        self.signature = Some(sig.clone());
-        Ok(sig)
     }
 }
 
@@ -563,28 +553,6 @@ impl WalletSDK {
             relationship_key,
             operation_nonce,
         ))
-    }
-
-    pub fn sign_transaction(
-        &self,
-        transaction: &WalletTransaction,
-    ) -> Result<WalletTransaction, DsmError> {
-        let self_id = self.device_id_string();
-        if transaction.from_device_id != self_id {
-            return Err(DsmError::unauthorized(
-                format!(
-                    "Cannot sign transaction from device {} using device {}",
-                    transaction.from_device_id, self_id
-                ),
-                None::<std::io::Error>,
-            ));
-        }
-
-        let private_key = crate::sdk::signing_authority::current_secret_key()?;
-
-        let mut tx = transaction.clone();
-        tx.sign(&private_key)?;
-        Ok(tx)
     }
 
     /// Sign arbitrary operation bytes with the device's SPHINCS+ key.
@@ -985,7 +953,7 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn test_create_and_sign_transaction() -> Result<(), Box<dyn std::error::Error>> {
+    async fn test_create_transaction() -> Result<(), Box<dyn std::error::Error>> {
         let wallet = WalletSDK::test_wallet()?;
         let to_device_id = crate::util::text_id::encode_base32_crockford(&[0xBB; 32]);
         wallet.add_counterparty(&to_device_id, vec![1, 2, 3], Some("Recipient"))?;
@@ -996,8 +964,6 @@ mod tests {
         assert_eq!(tx.to_device_id, to_device_id);
         assert_eq!(tx.amount, 100);
         assert_eq!(tx.status, super::TransactionStatus::Pending);
-        let signed = wallet.sign_transaction(&tx)?;
-        assert!(signed.signature.is_some());
         Ok(())
     }
 

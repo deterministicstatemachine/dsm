@@ -267,13 +267,22 @@ pub fn sign_receipt_with_per_step_ek_after(
     };
     let (ek_pk, ek_sk) = derive_per_step_ek(&ek_ctx, &s_master)?;
 
-    // 4. Sign cert.
-    let cert = sign_ek_cert(prior_sk, &ek_pk, &inputs.h_n)?;
-
-    // 5. Answer the receipt challenge with the new EK_sk over the caller's
+    // 4. The prior key certifies the new one, and
+    // 5. the new EK_sk answers the receipt challenge over the caller's
     //    response target (standard: session-bound commitment; online B side:
     //    that plus the recipient's canonical pair).
-    let sig = sphincs_sign(&ek_sk, signing_target).map_err(|e| {
+    // Neither signature is an input of the other, so they are made at once:
+    // on a phone each takes a tenth of a second.
+    let (cert, sig) = std::thread::scope(|both| {
+        let cert = both.spawn(|| sign_ek_cert(prior_sk, &ek_pk, &inputs.h_n));
+        let sig = sphincs_sign(&ek_sk, signing_target);
+        match cert.join() {
+            Ok(cert) => (cert, sig),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    });
+    let cert = cert?;
+    let sig = sig.map_err(|e| {
         DsmError::crypto(
             format!("per-step receipt challenge response sign failed: {e}"),
             None::<String>,

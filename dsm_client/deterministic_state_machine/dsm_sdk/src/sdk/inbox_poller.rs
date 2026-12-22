@@ -529,9 +529,10 @@ pub fn has_pending_settlement_work() -> anyhow::Result<bool> {
         return Ok(true);
     }
     // A received transfer staged and held (its payer's carry not yet
-    // published, say) is retried by the next sync, and nothing arrives in
-    // this device's inbox when the payer publishes: the poller keeps the
-    // settlement cadence while one is in flight.
+    // published, say) is retried by the next sync. The waiter's waits name
+    // that carry's index and sync when it is published; what else a held
+    // transfer can lack arrives nowhere, so the poller keeps the settlement
+    // cadence while one is in flight.
     let held = !crate::storage::client_db::recipient_staging::pairs_in_flight()?.is_empty();
     Ok(held
         || !crate::storage::client_db::pending_outbound_replies(
@@ -1200,9 +1201,12 @@ mod tests {
             .await
             .expect("A's carry is published");
         crate::test_support::two_device::carries_settled().await;
+        // B's wait names the carry: the sync settles the transfer first, and
+        // what it reads of the inbox afterwards credits nothing again.
+        crate::sdk::payer_carries::note_announced(&[vec![0x5A; 32]]);
         let synced = p.b.sync().await;
         assert!(synced.success, "{:?}", synced.errors);
-        assert!(synced.processed > 0, "B takes the transfer in");
+        assert_eq!(synced.processed, 1, "B takes the transfer in, once");
         assert_eq!(p.b.era_balance(), 10, "B is credited it once");
         assert!(!has_pending_settlement_work().expect("B's settlement state"));
     }

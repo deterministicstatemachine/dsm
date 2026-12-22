@@ -30,6 +30,10 @@ pub const MAX_WAIT: std::time::Duration = std::time::Duration::from_secs(25);
 /// contacts.
 pub const MAX_WAIT_MARKS: usize = 512;
 
+/// Indexes one wait may name beside its spools: the transfers one device holds
+/// for their payers' carries at once.
+pub const MAX_WAIT_INDEXES: usize = 64;
+
 /// Waits the node holds at once. One more is answered `503` at once, and the
 /// device falls back to reading on its own schedule.
 pub const MAX_WAITERS: usize = 4096;
@@ -64,28 +68,36 @@ const MAX_WAIT_BODY_BYTES: usize = 64 * 1024;
 /// falls further behind looks at its spools again instead.
 const ARRIVALS_BUFFER: usize = 1024;
 
-/// An entry a spool took: the spool and the position the entry holds there.
-/// A wait is answered from this alone, so a submit wakes its waits without
-/// any of them reading the store.
+/// What a wait watches: a spool by its key, or an index by its locator as the
+/// node keeps it ([`crate::api::cells::scoped_locator`]).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Watched {
+    Spool([u8; 32]),
+    Index(Arc<[u8]>),
+}
+
+/// An entry a spool or an index took: which, and the position the entry holds
+/// there. A wait is answered from this alone, so a write wakes its waits
+/// without any of them reading the store.
 #[derive(Clone, Debug)]
 struct Arrival {
-    spool: [u8; 32],
+    at: Watched,
     seq_num: i64,
 }
 
-/// The spools a wait names, each once and in spool order, with the position asked of each. Shared
+/// What a wait names, each once and in order, with the position asked of each. Shared
 /// between the wait and what holds its counts, so a held wait keeps one copy.
-type WaitMarks = Arc<[([u8; 32], i64)]>;
+type WaitMarks = Arc<[(Watched, i64)]>;
 
 /// What a wait is counted against: the peer its connection names, or nothing
 /// when the app is served without the node's listener.
 type Waiter = Option<crate::liveness::Peer>;
 
-/// The waits each peer holds, and the waits each holds on each spool.
+/// The waits each peer holds, and the waits each holds on each spool or index.
 #[derive(Default)]
 struct WaitCounts {
     per_peer: std::collections::HashMap<Waiter, usize>,
-    per_spool: std::collections::HashMap<(Waiter, [u8; 32]), usize>,
+    per_spool: std::collections::HashMap<(Waiter, Watched), usize>,
 }
 
 /// The spools that took an entry, announced to every wait (storage spec §8,
@@ -145,7 +157,7 @@ impl Drop for HeldWait {
     fn drop(&mut self) {
         let mut held = SpoolWaits::counts(&self.slot.counts);
         for (spool, _from) in self.marks.iter() {
-            let key = (self.slot.waiter, *spool);
+            let key = (self.slot.waiter, spool.clone());
             if let Some(count) = held.per_spool.get_mut(&key) {
                 *count -= 1;
                 if *count == 0 {
@@ -160,13 +172,20 @@ impl SpoolWaits {
     /// Wake every wait on the spool that took the entry at `seq_num`. With
     /// no wait held there is no one to wake, and the send has nowhere to go.
     fn announce(&self, spool: &[u8; 32], seq_num: i64) {
+        self.arrived(|| Watched::Spool(*spool), seq_num);
+    }
+
+    /// Wake every wait on the index that took the append at `seq`, by its
+    /// locator as the node keeps it.
+    pub(crate) fn announce_index(&self, scoped: &[u8], seq: i64) {
+        self.arrived(|| Watched::Index(scoped.into()), seq);
+    }
+
+    fn arrived(&self, at: impl FnOnce() -> Watched, seq_num: i64) {
         if self.arrivals.receiver_count() > 0 {
-            let arrival = Arrival {
-                spool: *spool,
-                seq_num,
-            };
+            let arrival = Arrival { at: at(), seq_num };
             if let Err(e) = self.arrivals.send(arrival) {
-                log::error!("b0x submit: an arrival reached no wait: {e}");
+                log::error!("b0x wait: an arrival reached no wait: {e}");
             }
         }
     }
@@ -211,13 +230,16 @@ impl SpoolWaits {
         let mut held = Self::counts(&self.counts);
         if marks.iter().any(|(spool, _from)| {
             held.per_spool
-                .get(&(slot.waiter, *spool))
+                .get(&(slot.waiter, spool.clone()))
                 .is_some_and(|n| *n >= MAX_WAITERS_PER_SPOOL)
         }) {
             return Err(StatusCode::SERVICE_UNAVAILABLE);
         }
         for (spool, _from) in marks.iter() {
-            *held.per_spool.entry((slot.waiter, *spool)).or_insert(0) += 1;
+            *held
+                .per_spool
+                .entry((slot.waiter, spool.clone()))
+                .or_insert(0) += 1;
         }
         drop(held);
         Ok(HeldWait { marks, slot })
@@ -361,9 +383,9 @@ async fn submit_b0x_envelope(
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Answer once any spool a [`dsm::types::proto::B0xWaitRequest`] names holds
-/// an entry at or after the position given for it: `200` with those spools
-/// in a `B0xWaitResponse`. Until then the wait is held; the router answers
+/// Answer once any spool or index a [`dsm::types::proto::B0xWaitRequest`]
+/// names holds an entry at or after the position given for it: `200` with
+/// those in a `B0xWaitResponse`. Until then the wait is held; the router answers
 /// `204` once its bound passes ([`wait_router`]). `400` for a request that is
 /// not one, `503` when [`MAX_WAITERS`] waits are already held, or
 /// [`MAX_WAITERS_PER_SPOOL`] on a spool it names. A submit wakes a wait with
@@ -399,7 +421,7 @@ async fn wait_for_spools(
     // Subscribed before the first look, so an entry that lands between the
     // look and the wait still wakes it.
     let mut arrivals = app.spool_waits.arrivals.subscribe();
-    let ready = ready_spools(&app, marks).await?;
+    let ready = ready_marks(&app, marks).await?;
     if !ready.is_empty() {
         return Ok(wait_answer(ready));
     }
@@ -409,18 +431,16 @@ async fn wait_for_spools(
             // asks: no wait reads the store to learn it.
             Ok(arrival) => {
                 let watched = marks
-                    .binary_search_by(|(spool, _from)| spool.cmp(&arrival.spool))
+                    .binary_search_by(|(at, _from)| at.cmp(&arrival.at))
                     .is_ok_and(|at| arrival.seq_num >= marks[at].1);
                 if watched {
-                    return Ok(wait_answer(vec![text_id::encode_base32_crockford(
-                        &arrival.spool,
-                    )]));
+                    return Ok(wait_answer(vec![arrival.at]));
                 }
             }
             // Arrivals went by unseen: look at the spools again.
             Err(RecvError::Lagged(missed)) => {
                 log::debug!("b0x wait: {missed} arrival(s) went by unseen; looking again");
-                let ready = ready_spools(&app, marks).await?;
+                let ready = ready_marks(&app, marks).await?;
                 if !ready.is_empty() {
                     return Ok(wait_answer(ready));
                 }
@@ -440,61 +460,102 @@ fn wait_marks(body: &[u8]) -> Result<WaitMarks, StatusCode> {
         log::info!("b0x wait: the request does not decode: {e}");
         StatusCode::BAD_REQUEST
     })?;
-    if request.marks.is_empty() || request.marks.len() > MAX_WAIT_MARKS {
+    if (request.marks.is_empty() && request.index_marks.is_empty())
+        || request.marks.len() > MAX_WAIT_MARKS
+        || request.index_marks.len() > MAX_WAIT_INDEXES
+    {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut marks = Vec::with_capacity(request.marks.len());
+    // Positions are the node's own sequence numbers; one past every one a
+    // spool or an index can hold was never handed out.
+    let position = |from_seq: u64| {
+        i64::try_from(from_seq).map_err(|e| {
+            log::info!("b0x wait: {from_seq} is not a position: {e}");
+            StatusCode::BAD_REQUEST
+        })
+    };
+    let mut marks = Vec::with_capacity(request.marks.len() + request.index_marks.len());
     for mark in &request.marks {
         let key = canonical_spool_key(&mark.address).ok_or(StatusCode::BAD_REQUEST)?;
-        // Positions are the node's own sequence numbers; one past every one a
-        // spool can hold was never handed out.
-        let from = i64::try_from(mark.from_seq).map_err(|e| {
-            log::info!(
-                "b0x wait: position {} is not a spool position: {e}",
-                mark.from_seq
-            );
-            StatusCode::BAD_REQUEST
-        })?;
-        marks.push((spool_key_bytes(&key)?, from));
+        marks.push((
+            Watched::Spool(spool_key_bytes(&key)?),
+            position(mark.from_seq)?,
+        ));
+    }
+    for mark in request.index_marks {
+        if mark.locator.len() != 32 {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        let namespace = crate::api::cells::namespace_bytes(mark.namespace)?;
+        let scoped = crate::api::cells::scoped_locator(namespace, &mark.locator);
+        marks.push((Watched::Index(scoped.into()), position(mark.from_seq)?));
     }
     marks.sort_unstable();
-    marks.dedup_by_key(|(spool, _from)| *spool);
+    marks.dedup_by(|next, kept| next.0 == kept.0);
     Ok(marks.into())
 }
 
-/// The spools among `marks` that hold an entry at or after the position
-/// given for each, read from the store once this wait's turn among
-/// [`WAIT_LOOKS`] comes; until then it holds no connection.
-async fn ready_spools(
-    app: &AppState,
-    marks: &[([u8; 32], i64)],
-) -> Result<Vec<String>, StatusCode> {
+/// What `marks` names that holds an entry at or after the position given for
+/// it, read from the store once this wait's turn among [`WAIT_LOOKS`] comes;
+/// until then it holds no connection.
+async fn ready_marks(app: &AppState, marks: &[(Watched, i64)]) -> Result<Vec<Watched>, StatusCode> {
     let _turn = app.spool_waits.looks.acquire().await.map_err(|e| {
         log::error!("b0x wait: the store's turns are closed: {e}");
         StatusCode::SERVICE_UNAVAILABLE
     })?;
     // The store names a spool by its text; that spelling is made for the
     // read and dropped with it.
-    let named: Vec<(String, i64)> = marks
-        .iter()
-        .map(|(spool, from)| (text_id::encode_base32_crockford(spool), *from))
-        .collect();
-    crate::db::spool_ready(&app.db_pool, &named)
-        .await
-        .map_err(|e| {
-            log::error!("b0x wait: spool_ready failed: {e:?}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })
+    let mut spools: Vec<(String, i64)> = Vec::new();
+    let mut indexes: Vec<(&[u8], i64)> = Vec::new();
+    for (at, from) in marks {
+        match at {
+            Watched::Spool(spool) => {
+                spools.push((text_id::encode_base32_crockford(spool), *from));
+            }
+            Watched::Index(scoped) => indexes.push((scoped.as_ref(), *from)),
+        }
+    }
+    let mut ready = Vec::new();
+    if !spools.is_empty() {
+        let held = crate::db::spool_ready(&app.db_pool, &spools)
+            .await
+            .map_err(|e| {
+                log::error!("b0x wait: spool_ready failed: {e:?}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        for spool in held {
+            ready.push(Watched::Spool(spool_key_bytes(&spool)?));
+        }
+    }
+    if !indexes.is_empty() {
+        let held = crate::db::index_ready(&app.db_pool, &indexes)
+            .await
+            .map_err(|e| {
+                log::error!("b0x wait: index_ready failed: {e:?}");
+                StatusCode::INTERNAL_SERVER_ERROR
+            })?;
+        ready.extend(held.into_iter().map(|scoped| Watched::Index(scoped.into())));
+    }
+    Ok(ready)
 }
 
-/// A wait's answer: the spools that hold an entry for it.
-fn wait_answer(ready: Vec<String>) -> axum::response::Response {
+/// A wait's answer: the spools, and the locators, that hold an entry for it.
+fn wait_answer(ready: Vec<Watched>) -> axum::response::Response {
     let mut headers = axum::http::HeaderMap::new();
     headers.insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("application/octet-stream"),
     );
-    let answer = dsm::types::proto::B0xWaitResponse { ready };
+    let mut answer = dsm::types::proto::B0xWaitResponse::default();
+    for at in ready {
+        match at {
+            Watched::Spool(spool) => answer.ready.push(text_id::encode_base32_crockford(&spool)),
+            // A scoped locator ends in the 32 bytes the device named.
+            Watched::Index(scoped) => answer
+                .ready_indexes
+                .extend(scoped.last_chunk::<32>().map(|locator| locator.to_vec())),
+        }
+    }
     (StatusCode::OK, headers, answer.encode_to_vec()).into_response()
 }
 
@@ -1131,6 +1192,7 @@ mod tests {
                     from_seq: 1,
                 })
                 .collect(),
+            index_marks: Vec::new(),
         };
         Request::builder()
             .method("POST")

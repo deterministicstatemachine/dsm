@@ -1,64 +1,64 @@
 rust_file	rust_line	rust_symbol	lean_definition_or_obligation	git_blob
-crates/dsm-sphincs/src/lib.rs	106	SphincsVariant	Variant	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	120	Params	Params	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	157	param_set	params	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	71	Error	typed failure result; model None	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	79	CryptoFailure	four source failure reasons	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	87	message	fixed diagnostic reporting text (not wire authority)	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	146	compute_wots_len2	Params.len (finite six-variant specialization)	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	194	sizes	params / signature_sizes	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	211	Adrs	Adrs / be_roundtrip / type_clears	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	219	set_layer	Adrs.layer	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	222	set_tree	Adrs.tree / be8 / RustExtraction.tree_set_correct	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	228	set_type_and_clear	Adrs.setType / type_clears / RustExtraction.type_clear_correct	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	234	set_keypair	Adrs.keypair	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	237	keypair	Adrs.keypair	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	240	set_chain	Adrs.chain	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	243	set_tree_height	Adrs.chain	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	246	set_hash	Adrs.hash	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	249	set_tree_index	Adrs.hash	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	252	tree_index	Adrs.hash	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	255	as_bytes	Adrs.bytes / be_roundtrip / address_width	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	289	PublicCtx	deriveKey(thash)	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	306	SecretCtx	deriveKey(prf)	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	267	derive_key	deriveKey / Blake3.derive_request / derive_xof_same_32 / evaluate_width	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	318	keyed	keyed / Blake3.keyed_request / evaluate_width	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	332	thash	thash / Blake3.thash_request	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	343	prf	prf / Blake3.prf_request	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	351	prf_msg	sign (deriveKey(prf-msg) then keyed) / Blake3.derive / keyedHash	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	357	h_msg	hmsg / Blake3.hmsg_request / deployed_hmsg_widths / root_prefix	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	380	base_2b	base2b / base2b_digit_bound / RustExtraction.base_2b_complete / parser_outer_complete_fuel / refill_complete / refill_read_count_noninterference	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	400	to_int	toInt	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	405	to_byte	be / be_roundtrip	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	411	wots_digits	wotsDigits / wots_digit_count / wots_digit_bound / checksum_width_three	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	423	chain	chain / chain_composes / chain_width / wots_generated_digit_recovers	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	435	wots_sk_adrs	wotsSign / wotsPkgen	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	443	wots_compress	wotsCompress	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	452	wots_pkgen	wotsPkgen / wots_pkgen_width	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	466	wots_sign	wotsSign / wots_sign_correct	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	480	wots_pk_from_sig	wotsPkFromSig	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	499	xmss_node	xmssNode / xmss_node_parent / xmss_node_width / xmss_signer_tree_path	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	522	xmss_sign	xmssSign / xmss_sign_correct	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	543	xmss_pk_from_sig	xmssPkFromSig / xmss_authentication_path_recovers_tree	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	574	next_layer	nextLayer / next_layer_reconstructs / RustExtraction.next_layer_refines	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	579	ht_sign	htSign / supported_ht_sign_correct	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	607	ht_verify	htRoot / verification_structure	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	642	fors_sk_gen	forsSecret	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	652	fors_node	forsNode / fors_node_parent / fors_node_width / fors_signer_tree_path	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	667	fors_sign	forsSign / fors_sign_correct	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	687	fors_pk_from_sig	forsPkFromSig / fors_authentication_path_recovers_tree	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	717	Indices	Indices	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	723	split_digest	splitDigest / digest_tree_bounded / digest_leaf_bounded	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	739	fors_adrs	verify/sign (FORS address)	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	750	SphincsKeyPair	generateKeypair pair of bytes	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	767	generate_keypair_from_seed	generateKeypair / keygen_sign_verify / SeedHybrid.lean:keygen_expansion_refines / seed_prg_hybrid_bound	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	804	sign	sign / signer_correct	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	851	verify	verify / verification_structure	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	884	public_key_bytes	2*Params.n	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	887	secret_key_bytes	4*Params.n	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	890	signature_bytes	Params.sigBytes	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	897	sphincs_sign	sign(.spx256f)	e7b801a54ae6a8436373847eab797b1b9577d3ce
-crates/dsm-sphincs/src/lib.rs	903	sphincs_verify	verify(.spx256f)	e7b801a54ae6a8436373847eab797b1b9577d3ce
+crates/dsm-sphincs/src/lib.rs	108	SphincsVariant	Variant	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	122	Params	Params	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	159	param_set	params	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	73	Error	typed failure result; model None	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	81	CryptoFailure	four source failure reasons	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	89	message	fixed diagnostic reporting text (not wire authority)	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	148	compute_wots_len2	Params.len (finite six-variant specialization)	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	196	sizes	params / signature_sizes	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	213	Adrs	Adrs / be_roundtrip / type_clears	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	221	set_layer	Adrs.layer	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	224	set_tree	Adrs.tree / be8 / RustExtraction.tree_set_correct	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	230	set_type_and_clear	Adrs.setType / type_clears / RustExtraction.type_clear_correct	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	236	set_keypair	Adrs.keypair	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	239	keypair	Adrs.keypair	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	242	set_chain	Adrs.chain	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	245	set_tree_height	Adrs.chain	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	248	set_hash	Adrs.hash	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	251	set_tree_index	Adrs.hash	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	254	tree_index	Adrs.hash	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	257	as_bytes	Adrs.bytes / be_roundtrip / address_width	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	315	PublicCtx	deriveKey(thash)	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	332	SecretCtx	deriveKey(prf)	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	269	derive_key	deriveKey / Blake3.derive_request / derive_xof_same_32 / evaluate_width	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	344	keyed	keyed / Blake3.keyed_request / evaluate_width	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	359	thash	thash / Blake3.thash_request	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	370	prf	prf / Blake3.prf_request	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	378	prf_msg	sign (deriveKey(prf-msg) then keyed) / Blake3.derive / keyedHash	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	384	h_msg	hmsg / Blake3.hmsg_request / deployed_hmsg_widths / root_prefix	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	407	base_2b	base2b / base2b_digit_bound / RustExtraction.base_2b_complete / parser_outer_complete_fuel / refill_complete / refill_read_count_noninterference	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	427	to_int	toInt	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	432	to_byte	be / be_roundtrip	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	438	wots_digits	wotsDigits / wots_digit_count / wots_digit_bound / checksum_width_three	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	450	chain	chain / chain_composes / chain_width / wots_generated_digit_recovers	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	462	wots_sk_adrs	wotsSign / wotsPkgen	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	470	wots_compress	wotsCompress	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	479	wots_pkgen	wotsPkgen / wots_pkgen_width	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	493	wots_sign	wotsSign / wots_sign_correct	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	507	wots_pk_from_sig	wotsPkFromSig	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	526	xmss_node	xmssNode / xmss_node_parent / xmss_node_width / xmss_signer_tree_path	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	549	xmss_sign	xmssSign / xmss_sign_correct	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	570	xmss_pk_from_sig	xmssPkFromSig / xmss_authentication_path_recovers_tree	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	601	next_layer	nextLayer / next_layer_reconstructs / RustExtraction.next_layer_refines	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	606	ht_sign	htSign / supported_ht_sign_correct	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	634	ht_verify	htRoot / verification_structure	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	669	fors_sk_gen	forsSecret	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	679	fors_node	forsNode / fors_node_parent / fors_node_width / fors_signer_tree_path	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	694	fors_sign	forsSign / fors_sign_correct	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	714	fors_pk_from_sig	forsPkFromSig / fors_authentication_path_recovers_tree	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	744	Indices	Indices	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	750	split_digest	splitDigest / digest_tree_bounded / digest_leaf_bounded	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	766	fors_adrs	verify/sign (FORS address)	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	777	SphincsKeyPair	generateKeypair pair of bytes	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	794	generate_keypair_from_seed	generateKeypair / keygen_sign_verify / SeedHybrid.lean:keygen_expansion_refines / seed_prg_hybrid_bound	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	831	sign	sign / signer_correct	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	878	verify	verify / verification_structure	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	911	public_key_bytes	2*Params.n	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	914	secret_key_bytes	4*Params.n	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	917	signature_bytes	Params.sigBytes	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	924	sphincs_sign	sign(.spx256f)	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
+crates/dsm-sphincs/src/lib.rs	930	sphincs_verify	verify(.spx256f)	ff1b2c6fb0ffe24ae106eef7a1a434532845c39e
 dsm_client/deterministic_state_machine/dsm/src/crypto/sphincs.rs	28	generate_keypair	OS entropy boundary; unproved	eb8d98a71c250712058f88e66fe24ccfda57027b
 dsm_client/deterministic_state_machine/dsm/src/crypto/sphincs.rs	43	generate_keypair_from_seed	generateKeypair	eb8d98a71c250712058f88e66fe24ccfda57027b
 dsm_client/deterministic_state_machine/dsm/src/crypto/sphincs.rs	51	sign	sign	eb8d98a71c250712058f88e66fe24ccfda57027b
@@ -97,6 +97,6 @@ dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/connect/signed.rs	16	sign
 dsm_client/deterministic_state_machine/dsm/src/sofi/escrow.rs	101	statement	WrapperInjective.lean: escrow_statement_injective / signing_domain_separation	05f341f104e208d6bc30e6645135e246b6c4095f
 dsm_client/deterministic_state_machine/dsm/src/sofi/escrow.rs	128	sign_statement	sphincs_sign on statement digest; unproved	05f341f104e208d6bc30e6645135e246b6c4095f
 dsm_client/deterministic_state_machine/dsm/src/sofi/escrow.rs	181	verdict_authority	signer set + verify per signature; tested, unproved	05f341f104e208d6bc30e6645135e246b6c4095f
-dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/sofi_flow.rs	1	module boundary	unproved	c3f120a5e91d3ce03967f45a3298c4b67826a0ed
+dsm_client/deterministic_state_machine/dsm_sdk/src/sdk/sofi_flow.rs	1	module boundary	unproved	971033e9ee54d853b21940cd35cc1862be2f4b71
 crates/dsm-anchor-secure-monitor/src/anchor_glue.rs	1	module boundary	unproved	a317375b02f43f197648e56836695330b5bcd35c
 dsm_client/deterministic_state_machine/dsm_sdk/src/bluetooth/anchor_accept.rs	1	module boundary	unproved	a9448185250e167fc745c9ef0e7ed09f64b82c7d

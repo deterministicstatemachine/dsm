@@ -62,6 +62,11 @@ pub async fn read_under(
     let reads = client
         .read_index_after(index.source_bytes(), locator, &[], CANDIDATES_AT_MOST)
         .await;
+    for (member, read) in set.members().iter().zip(&reads) {
+        if let Some(read) = read {
+            note_read_to(locator, &member.endpoint, read);
+        }
+    }
     let merged: Vec<Option<dsm::sofi::storage::MemberIndex>> = reads
         .iter()
         .map(|read| read.as_ref().map(IndexRead::member_index))
@@ -75,15 +80,22 @@ pub async fn read_under(
             ))
         }
     };
+    // An address is its bytes: the first member's that re-hash to it are the
+    // candidate, and no other member is asked for them. The candidates are
+    // read at once.
     let mut candidates = Vec::new();
     let mut passed_over = Vec::new();
-    for addr in addrs.iter().take(CANDIDATES_AT_MOST) {
-        match dsm::sofi::storage::judge(addr, &client.get_immutable(addr).await) {
-            dsm::sofi::storage::Candidate::Stored(bytes)
-            | dsm::sofi::storage::Candidate::Seen(bytes) => candidates.push(bytes),
-            dsm::sofi::storage::Candidate::Unestablished => {
-                passed_over.push("no member served its bytes".into())
-            }
+    let read = futures::future::join_all(
+        addrs
+            .iter()
+            .take(CANDIDATES_AT_MOST)
+            .map(|addr| client.fetch_verified(addr)),
+    )
+    .await;
+    for bytes in read {
+        match bytes {
+            Some(bytes) => candidates.push(bytes),
+            None => passed_over.push("no member served its bytes".into()),
         }
     }
     Ok(Read {
@@ -91,6 +103,85 @@ pub async fn read_under(
         read: addrs.len().min(CANDIDATES_AT_MOST),
         passed_over,
     })
+}
+
+/// Where this process last read each locator to, by locator and member: the
+/// append after the last one it saw. A wait on the locator starts there
+/// ([`held_carries`]), so an append already read and not accepted wakes
+/// nothing again.
+static READ_TO: std::sync::Mutex<std::collections::BTreeMap<([u8; 32], String), u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn read_to() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<([u8; 32], String), u64>>
+{
+    match READ_TO.lock() {
+        Ok(ends) => ends,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Only what waits on a locator reads this, and only a locator with an append
+/// is kept: a wait on one never seen to hold any starts at its first append.
+fn note_read_to(locator: &[u8; 32], endpoint: &str, read: &IndexRead) {
+    let Some(last) = read.entries.iter().map(|(seq, _)| *seq).max() else {
+        return;
+    };
+    // Sequences start at 1; a member naming one below that has shown nothing.
+    let last = last.max(0).unsigned_abs();
+    read_to().insert((*locator, endpoint.to_string()), last.saturating_add(1));
+}
+
+/// The first append on `endpoint` under `locator` this process has not read.
+pub(crate) fn unread_from(locator: &[u8; 32], endpoint: &str) -> u64 {
+    match read_to().get(&(*locator, endpoint.to_string())) {
+        Some(from) => *from,
+        None => 1,
+    }
+}
+
+/// The carries a wait said were published for transfers this device holds, not
+/// looked at yet.
+static ANNOUNCED: std::sync::Mutex<std::collections::BTreeSet<Vec<u8>>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
+
+fn announced() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<Vec<u8>>> {
+    match ANNOUNCED.lock() {
+        Ok(named) => named,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// A wait answered that these carries' indexes hold something new.
+pub(crate) fn note_announced(locators: &[Vec<u8>]) {
+    announced().extend(locators.iter().cloned());
+}
+
+/// How many carries were announced since this was last asked. An announcement
+/// says only which work to do first: the carry itself is read and held to the
+/// transfer as it is without one.
+pub(crate) fn take_announced() -> usize {
+    std::mem::take(&mut *announced()).len()
+}
+
+/// The locators of the payers' carries this device holds bound transfers for:
+/// what its waits name beside its inboxes, so a carry is read as it is
+/// published. What was read of any other locator is forgotten.
+pub(crate) fn held_carries() -> Result<std::collections::BTreeSet<[u8; 32]>, String> {
+    let mut held = std::collections::BTreeSet::new();
+    for (sender, position) in crate::storage::client_db::recipient_staging::bound_debits()
+        .map_err(|e| format!("the held transfers are unreadable: {e}"))?
+    {
+        let Some(contact) = crate::storage::client_db::get_contact_by_device_id(&sender)
+            .map_err(|e| format!("the payer's contact is unreadable: {e}"))?
+        else {
+            continue;
+        };
+        let genesis = <[u8; 32]>::try_from(contact.genesis_hash.as_slice())
+            .map_err(|e| format!("the payer's genesis is not 32 bytes: {e}"))?;
+        held.insert(locator(&genesis, &sender, position));
+    }
+    read_to().retain(|(locator, _), _| held.contains(locator));
+    Ok(held)
 }
 
 /// The carry records published for the payer's debit at `position`, unjudged.
