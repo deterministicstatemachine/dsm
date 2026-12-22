@@ -110,6 +110,24 @@ the outcome Core derived at its position (the verdicts selecting Void or Realize
 funding the trade, Core's when the position is current; no proof reads them). Each per step, not
 cumulative.
 
+## A realized trade tied to its vault steps (`TradeBinding.lean`)
+
+The program before the change is the one of the rows above (IV `82188860…0a71`, at 028b6ad29); the program after it is
+IV `dffd40fd…aa5c` on `feat/trade-proof-binds-trader`.
+
+| What | Source | Model |
+|---|---|---|
+| Before: P's three fields read, the outcome the prover's hint | `econ_resolved.py:103-257` at 028b6ad29 (`rv_real`) | `Precommit`, `TodayRun` |
+| A P of an invented realize root is a run, its carry proved and accepted, and no valid history reaches its root | same; Core's step of the payment after it (`lineage.rs:1096-1288`) | `false_trade_is_todays_run`, `false_carry_proved`, `todays_run_carries_a_false_root` |
+| After: Realized only with the trade's vault steps in the trace; a vault step only in a resolved position | `guest.rs` (`ECON_SLOT`, `vs_on[0] * (ec_resolve + 1) == 0`), `econ_resolved.py` (`rv_resolved`, `real`) | `BoundRun` |
+| After: `E` opened once; `B°` held to the steps; `T°` at q over the root before, its movements exact, each balance checked; the root its fold gives | `econ_trade.py` (`tr_trade`, `tr_swap`, `tr_terminal`, `tr_entry`, `tr_fold_next`); reference `econ_trade_program.rs` (`trade`) | `Trade`, `TraderEffect`, `TradeProved` |
+| The bound run's carries are `Valid`; the false one is no bound run | | `bound_run_valid`, `false_trade_refused` |
+
+`hvault` is a hypothesis of both: each proven trade's vault side is a source Core authenticates, that is, the vault's
+chain before it is a proven chain and the trade took the vault's cell. The proof establishes the first (each vault step
+goes on from its vault's chain proof, or from its genesis root). It does not establish the second, that the trade landed:
+that is finality, read from the vault's cells when the position is current.
+
 ## Results
-See `Theorems.lean` and `Transition.lean`. Axioms: Lean's own `propext`, `Quot.sound`,
+See `Theorems.lean`, `Transition.lean` and `TradeBinding.lean`. Axioms: Lean's own `propext`, `Quot.sound`,
 `Classical.choice` only (`Axioms.lean`).

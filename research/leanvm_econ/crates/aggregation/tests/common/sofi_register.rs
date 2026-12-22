@@ -57,6 +57,8 @@ impl Worst {
             GATE - s.total_committed,
             s.memory_used
         );
+        let rows: Vec<String> = Stats::TABLES.iter().zip(s.table_heights).map(|(t, n)| format!("{t} {n}")).collect();
+        eprintln!("TOKEN   rows: {}", rows.join(", "));
         self.0 = self.0.max(s.total_committed);
         self.1 += 1;
         self.2 += ms;

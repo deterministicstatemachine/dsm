@@ -343,12 +343,18 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// Re-pinned for the two merged: the resolved position's proof beside the one-segment reads. 422,038 instructions
 /// (compiled for 2^20). Was
 /// 6031763766a9134f16716fd54beab1487a6d2a9b2e308e52b25e5451ac2da79d.
+///
+/// Re-pinned for a realized trade tied to its vault steps (`tr_trade`; owner, 2026-12-22: "Tie it into the vault
+/// proof." and "Yes, build it"): a resolved position is Realized only by proving its trade's vault steps in the same
+/// trace, `E` opened once there, `T°` and `B°` held to what the steps did, every balance checked, the root installed the
+/// one `T°` gives over the parent's; no vault step is proven outside a trader's position. 424,729 instructions (compiled
+/// for 2^20). Was 82188860f3ac1e0c529a598bd0874cdfc22256599f03dd5633ef9985f9730a71.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "82188860f3ac1e0c529a598bd0874cdfc22256599f03dd5633ef9985f9730a71";
+const SECOND_PROGRAM_IV: &str = "dffd40fdaec638f5377782f618a16ffb6344679a70d69b37009e44ced47aaa5c";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
@@ -1628,11 +1634,13 @@ fn a_route_is_one_node_with_a_step_in_each_vault() {
     );
 }
 
-/// Research build: the second program. A vault chain proves and verifies under it as under the first; a proof of one
-/// program is no proof of the other and no child of the other's node; and a node of the second with no economic step
-/// states no economic chain, in its claims or in the statement its run publishes.
+/// Research build: the second program proves no vault step outside its trader's position (owner, 2026-12-22: "Tie it
+/// into the vault proof."), so a vault's chain in one of its statements is a trade its trader could cover. A step alone
+/// is refused by the program, at a vault's first step and over the first program's proof of it; a proof of one program
+/// is no proof of the other and no child of the other's node; and a node states the economic chain its run wrote and no
+/// other. The chains a trade's proof states are `tests/sofi_resolved.rs`'s.
 #[test]
-fn the_second_program_states_no_economic_chain_without_a_step() {
+fn the_second_program_proves_no_vault_step_alone() {
     StableProver::init();
     let (v1, v2) = (GuestVersion::V1, GuestVersion::V2);
     assert_ne!(
@@ -1646,63 +1654,14 @@ fn the_second_program_states_no_economic_chain_without_a_step() {
         r_prev: f.r_prev,
     };
     let node = |children: &[(EconomicClaims, AggregateProof)], step: &VaultStep| {
-        aggregate_economic::<StableProver>(
-            children,
-            vec![],
-            vec![],
-            None,
-            OutputClaims::All,
-            1,
-            std::slice::from_ref(step),
-        )
-        .map(|(claims, proof, _)| (claims, proof))
+        aggregate_economic::<StableProver>(children, vec![], vec![], None, OutputClaims::All, 1, std::slice::from_ref(step))
+            .map(|(claims, proof, _)| (claims, proof))
     };
-    let chain = EconomicStatement {
-        position: 1,
-        root: [7; 32],
-        ..EconomicStatement::default()
-    };
-    let mut nodes: Vec<(EconomicClaims, AggregateProof)> = Vec::new();
-    for (i, f) in steps.iter().enumerate() {
-        let children: Vec<_> = nodes.last().cloned().into_iter().collect();
-        let (claims, proof) = node(&children, &step_of(f)).expect("a node of the second program");
-        assert_eq!(claims.economic, None, "node {i} states an economic chain");
-        assert_eq!(claims.claims.vaults.len(), 1);
-        assert_eq!(claims.claims.vaults[0].r_last, f.public.r_next);
-        assert!(proof.verify_economic(&claims), "node {i} verifies");
-        // Its statement binds the economic slot: the proof is of no claims that state a chain there.
-        for economic in [EconomicStatement::default(), chain] {
-            let stated = EconomicClaims {
-                economic: Some(economic),
-                ..claims.clone()
-            };
-            assert!(!proof.verify_economic(&stated), "node {i} verified an economic chain");
-        }
-        // It is no proof of the first program.
-        assert!(
-            !proof.verify(&claims.claims),
-            "node {i} verified as the first program's"
-        );
-        let wire = AggregateProof::from_bytes_of(v2, &proof.to_bytes()).expect("the proof decodes");
-        let claims_wire = EconomicClaims::from_bytes(&claims.to_bytes()).expect("the claims decode");
-        assert!(wire.verify_economic(&claims_wire), "node {i} verifies from its bytes");
-        nodes.push((claims, proof));
-    }
-    assert_eq!(
-        nodes[1].0.claims.vaults[0].parent,
-        nodes[0].1.commitment_economic(&nodes[0].0),
-        "the chain names the proof it extended, as the second program states it"
-    );
-    // A prover that publishes a statement with a chain in the slot its run wrote zeros to.
-    super::hints::STATES.set(Some(chain));
-    assert_eq!(
-        node(&[], &step_of(&steps[0])).err(),
-        Some(AggregateError::ProvingFailed),
-        "a node stated an economic chain"
-    );
-    // A proof of the first program: no proof of the second, and no child of the second's node.
+    // The first program proves the step alone; the second does not.
     let (first_claims, first_proof, _) = vault_nodes(&steps[..1]).remove(0);
     assert!(first_proof.verify(&first_claims));
+    assert_eq!(node(&[], &step_of(&steps[0])).err(), Some(AggregateError::ProvingFailed), "a vault step alone");
+    // The first program's proof: no proof of the second, and no child of the second's node.
     let as_second = EconomicClaims {
         claims: first_claims,
         economic: None,
@@ -1711,14 +1670,34 @@ fn the_second_program_states_no_economic_chain_without_a_step() {
         !first_proof.verify_economic(&as_second),
         "the first program's proof verified as the second's"
     );
-    let mixed = node(&[(as_second, first_proof)], &step_of(&steps[1])).err();
-    assert!(
-        matches!(
-            mixed,
-            Some(AggregateError::InvalidChild | AggregateError::ProvingFailed)
-        ),
-        "a node of the second program took a proof of the first: {mixed:?}"
+    assert_eq!(
+        node(&[(as_second, first_proof)], &step_of(&steps[1])).err(),
+        Some(AggregateError::InvalidChild),
+        "a node of the second program took a proof of the first"
     );
+    // A payment's proof: none of the first program, from its bytes as made, and of the carry its run wrote alone.
+    let fields = vault_step::econ::vector_fields(ECONOMIC_VECTOR).expect("the vector");
+    let (first, release) = vault_step::econ::vector_first(&fields).expect("position 1");
+    let [a, _] = vault_step::econ::vector_steps(&fields).expect("two steps");
+    let k1 = e_faucet(&first, release);
+    let mut hist = vault_step::history::Fixed::default();
+    hist.append(&e_entry(&k1));
+    let d = vault_step::econ::debit_step(&a).expect("Core's debit at 2");
+    let payment = e_payment(&a, d, &hist.siblings(2));
+    let (claims, proof) = e_made("the payment", e_pay(std::slice::from_ref(&k1), &payment));
+    assert!(claims.claims.vaults.is_empty(), "a payment states a vault's chain");
+    assert!(!proof.verify(&claims.claims), "a payment's proof verified as the first program's");
+    let wire = AggregateProof::from_bytes_of(v2, &proof.to_bytes()).expect("the proof decodes");
+    let claims_wire = EconomicClaims::from_bytes(&claims.to_bytes()).expect("the claims decode");
+    assert!(wire.verify_economic(&claims_wire), "the payment verifies from its bytes");
+    let carry = claims.economic.expect("the carry");
+    let richer = EconomicStatement { root: [7; 32], ..carry };
+    for economic in [None, Some(EconomicStatement::default()), Some(richer)] {
+        assert!(!proof.verify_economic(&EconomicClaims { economic, ..claims.clone() }), "another economic chain verified");
+    }
+    // A prover that publishes a statement with a root its run did not write.
+    super::hints::STATES.set(Some(richer));
+    e_refused("a node stating a root its run did not write", e_pay(std::slice::from_ref(&k1), &payment));
 }
 
 /// Research build: the second program verifies no raw signature and checks no blob matrix (`second_source` pins their

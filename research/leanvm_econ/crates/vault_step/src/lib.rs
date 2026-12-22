@@ -7,6 +7,7 @@ pub mod econ_final_program;
 pub mod econ_create_program;
 pub mod econ_sofi_program;
 pub mod econ_resolved_program;
+pub mod econ_trade_program;
 pub mod econ_program;
 pub mod fact;
 pub mod facts;
