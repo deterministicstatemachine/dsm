@@ -53,7 +53,8 @@ use crate::sdk::economic_admission_flow::{
 use crate::sdk::economic_registers::{resolve_peer, LiveRegisterResolver};
 use crate::sdk::sofi_advance::{
     complete_fulfillment, complete_pending_fulfillment, fulfill, own_closure_objects,
-    own_parent_claim, resolve_pending_position, Advanced, Completion, FulfillRequest, LegProofs,
+    own_parent_claim, own_parent_object, resolve_pending_position, Advanced, Completion,
+    FulfillRequest, LegProofs,
 };
 use crate::sdk::sofi_reads::{
     local_leaves_of_validated, verifier_error, KeptReadings, LiveSofiReads, VerifierContext,
@@ -2948,34 +2949,30 @@ pub(crate) async fn prepare_fulfillment(
     }
     let att_a = crate::sdk::signing_authority::current_att_a()?;
     let produced = build_fulfillment(&checked, &attempts, att_a).map_err(refuse)?;
-    // The legs' proof starts here, on a thread of its own, over the evidence
-    // the draft was just checked on: it reads nothing of `F`'s signature,
-    // of what is published or of `F`'s conformance, so it is made while
-    // those are, and the exercise waits only for what is left of it. Where
-    // it cannot start yet, the gate starts it once `F` conforms, and says
-    // why.
+    let fulfillment_signature = sign(produced.signs.bytes())?;
+    // The trade's proof starts here, on a thread of its own, over the evidence
+    // the draft was just checked on: it proves this trader's position with
+    // the legs' steps, so it reads `F` under its signature (SoFi Amendment
+    // S48), and nothing of what is published or of `F`'s conformance: it is
+    // made while those are, and the exercise waits only for what is left of
+    // it.
     let proofs = match produced.publish.iter().find_map(|item| match item {
         ToPublish::Fulfillment(body) => Some(body),
         _ => None,
     }) {
-        Some(fulfillment) => match LegProofs::start_over(
+        Some(fulfillment) => LegProofs::start_ahead(
             &verifier,
-            checked.precommit(),
-            checked.preimage(),
-            fulfillment,
-            &evidence,
-        )? {
-            Ok(started) => Some(started),
-            Err(why) => {
-                log::info!(
-                    "[sofi] position: its proofs are not started ahead of its signature: {why}"
-                );
-                None
-            }
-        },
+            &ExerciseObjects {
+                precommit: checked.precommit(),
+                preimage: checked.preimage(),
+                fulfillment,
+                fulfillment_signature: &fulfillment_signature,
+                own_objects: &own_parent_object(checked.precommit())?,
+            },
+            Some(&evidence),
+        )?,
         None => None,
     };
-    let fulfillment_signature = sign(produced.signs.bytes())?;
     let objects = produced
         .publish
         .iter()
@@ -3083,15 +3080,7 @@ async fn publish_gated<R: SofiReads>(
     // stage 8 starts it and says why it is not made.
     let proofs = match started {
         Some(started) => Some(started),
-        None => match LegProofs::start(verifier, &objects)? {
-            Ok(started) => Some(started),
-            Err(why) => {
-                log::info!(
-                    "[sofi] position: its proofs are not started ahead of the exercise: {why}"
-                );
-                None
-            }
-        },
+        None => LegProofs::start_ahead(verifier, &objects, None)?,
     };
     let publication = Publication::Fulfillment {
         body: &fulfillment.body,

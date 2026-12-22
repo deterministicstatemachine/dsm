@@ -954,7 +954,7 @@ pub(super) async fn open_market(p: &Pair) -> Market {
 }
 
 /// B's one-hop trade of `amount_in` ERA for TKN in the market.
-fn trade_request(p: &Pair, m: &Market, amount_in: u64) -> generated::SofiTradeRequest {
+pub(super) fn trade_request(p: &Pair, m: &Market, amount_in: u64) -> generated::SofiTradeRequest {
     generated::SofiTradeRequest {
         vault_id: m.vault_id.to_vec(),
         token_in_policy_commit: m.era.to_vec(),
@@ -973,7 +973,7 @@ pub(super) fn position_of(r: &AppResult, route: &str) -> (u64, i32) {
 }
 
 /// B's `sofi.resolve`.
-async fn resolve(p: &Pair) -> (u64, i32) {
+pub(super) async fn resolve(p: &Pair) -> (u64, i32) {
     position_of(
         &invoke(
             &p.b,
@@ -1741,15 +1741,18 @@ enum PairPart {
 /// `d`'s pending trade as storage holds it: its `F`, what `K_root(q)` holds
 /// for it (`F` and its `P`), and the exercise built from the objects the
 /// trade published.
-struct PendingTrade {
+pub(super) struct PendingTrade {
     fulfillment: dsm::sofi::publication::Signed<TraderFulfillmentBody>,
-    claim: Vec<u8>,
-    exercise: SofiExercise,
+    pub(super) claim: Vec<u8>,
+    pub(super) exercise: SofiExercise,
 }
 
 /// Read `d`'s pending trade back from storage and build its exercise, as
 /// `d`'s own stage 8 builds it.
-async fn pending_trade(d: &TestDevice, set: &crate::sdk::storage_set::StorageSet) -> PendingTrade {
+pub(super) async fn pending_trade(
+    d: &TestDevice,
+    set: &crate::sdk::storage_set::StorageSet,
+) -> PendingTrade {
     d.enter();
     let head = d
         .router()
@@ -2432,10 +2435,19 @@ async fn an_exercise_no_proof_can_be_made_for_holds_no_key() {
         0,
         &|digest| dsm::crypto::sphincs::sphincs_sign(&secret_key, &digest).expect("B signs"),
         &|objects| {
-            // The prover is asked for the step's proof and what it answers is
-            // kept; the exercise carries none.
+            // The prover is asked for the step's proof, with B's own claim
+            // before the trade in hand, and what it answers is kept; the
+            // exercise carries none.
+            let own_claim = crate::sdk::sofi_advance::own_parent_object(objects.precommit)
+                .expect("B's own claim before the trade");
+            let mut own_objects = objects.own_objects.clone();
+            own_objects.extend(own_claim);
+            let objects = dsm::sofi::resolve::ExerciseObjects {
+                own_objects: &own_objects,
+                ..*objects
+            };
             asked.borrow_mut().push(
-                crate::sdk::sofi_advance::leg_records(&verifier, objects)
+                crate::sdk::sofi_advance::leg_records(&verifier, &objects)
                     .map(|records| records.records.len())
                     .map_err(|why| why.to_string()),
             );
@@ -2832,7 +2844,8 @@ async fn an_exercise_carrying_other_bytes_than_its_closure_holds_no_key() {
             preimage: &preimage,
             fulfillment: &fulfillment.body,
             fulfillment_signature: &fulfillment.signature,
-            own_objects: &BTreeMap::new(),
+            own_objects: &crate::sdk::sofi_advance::own_parent_object(&precommit)
+                .expect("B's own claim before the trade"),
         },
     )
     .expect("the proof of B's step");

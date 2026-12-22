@@ -105,19 +105,27 @@ fn reads_at_most(job: &Job, scheduled: u64) -> u64 {
     }
 }
 
-/// A resolved SoFi position of this device as Core admitted it: what its proof reads, and the root and claim entry
-/// Core admitted there.
+/// A resolved SoFi position of this device as Core admitted it: its carry or what it is proven from, and the root and
+/// claim entry Core admitted there.
 pub struct ResolvedOwn {
-    pub raw: engine::RawResolved,
+    pub proof: ResolvedProof,
     pub root: D32,
     pub claim_entry: D32,
 }
 
-/// A resolved SoFi position's proof inputs from what this device's store kept when Core admitted it: the root and the
-/// claim entry admitted at `position`, `C_q` recorded with that admission (F under its one signature, and P, as
-/// `K_root(q)` holds it), and the parent's exact claim envelope when the parent is a single-root position. The outcome
-/// is the one Core selected: Realized when the admitted root is P's realize root, else Void (P's void root, the
-/// parent's).
+/// A resolved SoFi position's carry, by the outcome Core selected.
+pub enum ResolvedProof {
+    /// The carry record of its trade's own proof, which also proves the vaults' steps (SoFi Amendment S48).
+    Realized(Vec<u8>),
+    /// What its carry is proven from.
+    Void(engine::RawVoid),
+}
+
+/// A resolved SoFi position from what this device's store kept when Core admitted it: the root and the claim entry
+/// admitted at `position`, and `C_q` recorded with that admission (F under its one signature, and P, as `K_root(q)`
+/// holds it). The outcome is the one Core selected. Realized, when the admitted root is P's realize root: the carry
+/// recorded with the admission, its trade's own proof. Void (P's void root, the parent's): the parent's exact claim
+/// envelope when the parent is a single-root position.
 pub fn own_resolved(position: u64) -> Result<ResolvedOwn, String> {
     use crate::storage::client_db::economic_lineage;
     let (root, claim_entry) = match economic_lineage::get_admitted_at(position)
@@ -147,6 +155,16 @@ pub fn own_resolved(position: u64) -> Result<ResolvedOwn, String> {
         .map_err(|e| format!("C_q at {position}: {e:?}"))?;
     let precommit = dsm::sofi::wire::TraderPrecommitBody::decode(decoded.precommit())
         .map_err(|e| format!("P at {position}: {e:?}"))?;
+    if *precommit.realize_root() == root {
+        let carry = economic_lineage::get_resolved_carry(position)
+            .map_err(|e| format!("the trade's carry at {position}: {e}"))?
+            .ok_or(format!("no trade's carry recorded at {position}"))?;
+        return Ok(ResolvedOwn {
+            proof: ResolvedProof::Realized(carry),
+            root,
+            claim_entry,
+        });
+    }
     let parent = position.checked_sub(1).ok_or("a resolved position at 0")?;
     let parent_envelope = match economic_lineage::get_admitted_at(parent)
         .map_err(|e| format!("the admitted position {parent}: {e}"))?
@@ -167,13 +185,11 @@ pub fn own_resolved(position: u64) -> Result<ResolvedOwn, String> {
             ))
         }
     };
-    let realized = *precommit.realize_root() == root;
     Ok(ResolvedOwn {
-        raw: engine::RawResolved {
+        proof: ResolvedProof::Void(engine::RawVoid {
             held,
             parent_envelope,
-            realized,
-        },
+        }),
         root,
         claim_entry,
     })
@@ -378,8 +394,8 @@ pub fn abandon_all() {
 fn run_queue(receive: mpsc::Receiver<Job>) {
     let ready = engine::init();
     match &ready {
-        Ok(()) => log::info!("[econ-proof] engines pinned (leanvm-e1 economic, leanvm-b3 vault); economic program compiled"),
-        Err(why) => log::error!("[econ-proof] the engines are not the pinned ones: {why}"),
+        Ok(()) => log::info!("[econ-proof] engine pinned (leanvm-e1); economic program compiled"),
+        Err(why) => log::error!("[econ-proof] the engine is not the pinned one: {why}"),
     }
     let mut native_since = meter::snapshot();
     // Where records are owed, and how many retries in a row found members that took none of them.
@@ -703,7 +719,7 @@ fn run(job: &Job, ready: &Result<(), String>, native_since: &meter::Snapshot) ->
         Ok(()) => prove(job),
         Err(why) => {
             let mut row = MetricsRow::new("unknown", job.position);
-            row.reason = format!("the engines are not the pinned ones: {why}");
+            row.reason = format!("the engine is not the pinned one: {why}");
             Outcome::Row(Box::new(row))
         }
     };
@@ -1396,10 +1412,15 @@ fn resolved(job: &Job, r: &ResolvedOwn) -> Outcome {
     let mut row = MetricsRow::new("resolved", position);
     let mut rec = Recorder::new(format!("resolved position={position}"));
     let outcome = (|| -> Result<(), Stop> {
-        let parent = parent_carry(job)?
-            .ok_or("a resolved SoFi position at the register's first position")?;
         let witness = history_for(job)?;
-        let carry = engine::prove_resolved(&r.raw, &parent, &witness, &mut rec)?;
+        let carry = match &r.proof {
+            ResolvedProof::Realized(record) => bind::decode_carry(record)?.0,
+            ResolvedProof::Void(raw) => {
+                let parent = parent_carry(job)?
+                    .ok_or("a resolved SoFi position at the register's first position")?;
+                engine::prove_void(raw, &parent, &witness, &mut rec)?
+            }
+        };
         if job.admission == Admission::Awaited {
             resolved_admitted(position, r)?;
         }

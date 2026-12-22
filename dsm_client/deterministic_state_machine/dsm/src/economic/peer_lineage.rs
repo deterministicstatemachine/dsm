@@ -3807,38 +3807,39 @@ mod tests {
         );
     }
 
-    /// A CARRY FROM THE VAULT ENGINE IS REFUSED: a proof beta's vault engine
-    /// (leanvm-b3) made, published as the payer's carry, is no carry of the
-    /// economic engine, whichever way it is presented: with the vault claims
-    /// it proves, and with economic claims forged to name the payer at the
-    /// position as a carry owing nothing, which the proof does not verify.
-    /// MUTATION CONTROL: verifying a carry with the vault engine, or taking a
-    /// carry's statement without verifying it, turns this red.
+    /// A PROOF OF A VAULT STEP ALONE IS NO CARRY: a proof the engine's first
+    /// program made of a vault step, which states no position of anybody,
+    /// published as the payer's carry, is refused whichever way it is
+    /// presented: with the vault claims it proves, and with economic claims
+    /// forged to name the payer at the position as a carry owing nothing,
+    /// which the proof does not verify.
+    /// MUTATION CONTROL: verifying a carry under the first program, or taking
+    /// a carry's statement without verifying it, turns this red.
     #[test]
-    fn a_carry_from_the_vault_engine_is_refused() {
+    fn a_proof_of_a_vault_step_alone_is_no_carry() {
         use crate::economic::payer_carry::CarryRefusal;
-        use leanvm_isa::Prover as _;
+        use econ_isa::Prover as _;
         static INIT: std::sync::Once = std::sync::Once::new();
-        INIT.call_once(leanvm_prover::StableProver::init);
+        INIT.call_once(econ_prover::StableProver::init);
         let position = 6;
-        let f = &vault_step::fixture::chain(11, 1)[0];
+        let f = &econ_vault_step::fixture::chain(11, 1)[0];
         let (vault_claims, vault_proof, _) =
-            aggregation::aggregate_with_vault::<leanvm_prover::StableProver>(
+            econ_aggregation::aggregate_with_vault::<econ_prover::StableProver>(
                 &[],
                 Vec::new(),
                 Vec::new(),
                 None,
-                aggregation::OutputClaims::All,
+                econ_aggregation::OutputClaims::All,
                 1,
-                &[aggregation::VaultStep {
+                &[econ_aggregation::VaultStep {
                     witness: f.witness.clone(),
                     r_prev: f.r_prev,
                 }],
             )
-            .expect("the vault engine proves a vault step");
+            .expect("the first program proves a vault step");
         assert!(
             vault_proof.verify(&vault_claims),
-            "the vault engine accepts its own proof"
+            "the first program accepts its own proof"
         );
         let proof = vault_proof.to_bytes();
 
@@ -3867,7 +3868,7 @@ mod tests {
         // Forged: economic claims naming the payer at the position, as a carry
         // owing nothing, over the vault proof.
         let claims = econ_aggregation::AggregateClaims::from_bytes(&vault_claims.to_bytes())
-            .expect("the vault claims decode for the economic engine");
+            .expect("the vault claims decode");
         let forged = econ_aggregation::EconomicClaims {
             claims,
             economic: Some(econ_aggregation::EconomicStatement {
@@ -3879,7 +3880,7 @@ mod tests {
             }),
         };
         let forged = carry_record(&forged.to_bytes(), &proof);
-        // The vault engine's proof decodes as an economic proof and does not
+        // The vault step's proof decodes as an economic proof and does not
         // verify under the economic program.
         let no_carry_proof = CarryRefusal::DoesNotVerify;
         assert_eq!(

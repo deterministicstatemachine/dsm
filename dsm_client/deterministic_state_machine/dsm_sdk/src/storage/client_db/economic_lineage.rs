@@ -477,18 +477,24 @@ pub fn record_admitted_with_conn(
 /// history starts at its head (DSM Amendment A49): a position before it is read
 /// one hop when it is asked for, never written at restore.
 /// A resolved SoFi position's claim `C_q` (`held`, the exact bytes `K_root(q)` holds), recorded in the transaction
-/// that admits the position at `economic_position`.
+/// that admits the position at `economic_position`, with a Realized position's carry (`carry`, its trade's own proof).
+/// The carry before is let go: this position's claim was submitted only once that carry was published.
 pub fn record_resolved_claim_with_conn(
     tx: &Transaction<'_>,
     economic_position: u64,
     held: &[u8],
+    carry: Option<&[u8]>,
 ) -> Result<()> {
     let position =
         i64::try_from(economic_position).map_err(|e| anyhow!("position overflow: {e}"))?;
     tx.execute(
-        "INSERT INTO economic_resolved_claim (economic_position, held) VALUES (?1, ?2)
-         ON CONFLICT(economic_position) DO UPDATE SET held = excluded.held",
-        params![position, held],
+        "INSERT INTO economic_resolved_claim (economic_position, held, carry) VALUES (?1, ?2, ?3)
+         ON CONFLICT(economic_position) DO UPDATE SET held = excluded.held, carry = excluded.carry",
+        params![position, held, carry],
+    )?;
+    tx.execute(
+        "UPDATE economic_resolved_claim SET carry = NULL WHERE economic_position < ?1",
+        params![position],
     )?;
     Ok(())
 }
@@ -506,6 +512,22 @@ pub fn get_resolved_claim(economic_position: u64) -> Result<Option<Vec<u8>>> {
             |r| r.get(0),
         )
         .optional()?)
+}
+
+/// The carry recorded when the Realized SoFi position at `economic_position` was admitted, if it is held.
+pub fn get_resolved_carry(economic_position: u64) -> Result<Option<Vec<u8>>> {
+    let position =
+        i64::try_from(economic_position).map_err(|e| anyhow!("position overflow: {e}"))?;
+    let binding = get_connection()?;
+    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
+    Ok(conn
+        .query_row(
+            "SELECT carry FROM economic_resolved_claim WHERE economic_position = ?1",
+            params![position],
+            |r| r.get::<_, Option<Vec<u8>>>(0),
+        )
+        .optional()?
+        .flatten())
 }
 
 fn record_admitted_history_with_conn(

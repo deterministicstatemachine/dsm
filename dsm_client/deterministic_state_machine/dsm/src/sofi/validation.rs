@@ -907,7 +907,7 @@ pub struct VaultPostState {
     /// paths against `pre_root`, all as this recomputation took them. `None`
     /// where the operation is not the one shape the vault step proves (the
     /// state leaf and the trader's relationship leaf, nothing else).
-    witness: Option<vault_step::reference::StepWitness>,
+    witness: Option<econ_vault_step::reference::StepWitness>,
 }
 
 impl VaultPostState {
@@ -961,7 +961,7 @@ impl VaultPostState {
 
     /// The vault step's witness for this generation, when the operation is
     /// one the vault step proves.
-    pub fn proof_witness(&self) -> Option<&vault_step::reference::StepWitness> {
+    pub fn proof_witness(&self) -> Option<&econ_vault_step::reference::StepWitness> {
         self.witness.as_ref()
     }
 }
@@ -1152,8 +1152,8 @@ fn step_witness(
     entries: &[FoldEntry],
     e: &D32,
     step: &BundleStep,
-) -> Result<Option<vault_step::reference::StepWitness>, Refusal> {
-    use vault_step::reference as vs;
+) -> Result<Option<econ_vault_step::reference::StepWitness>, Refusal> {
+    use econ_vault_step::reference as vs;
     let vault_id = *core.vault_id();
     let BundleStep::Vault { attempt, .. } = step else {
         return Ok(None);
@@ -1369,6 +1369,22 @@ pub fn named_pre_balances(preimage: &SettlementPreimage) -> Vec<D32> {
         }
     }
     out
+}
+
+/// The token and amount of each `TraderPreBalance` `𝒞_E^pre` names, from the
+/// objects `evidence` holds: the trader's balance before of every token it
+/// held any of (SoFi Amendment S12).
+pub(crate) fn trader_balances_before(
+    preimage: &SettlementPreimage,
+    evidence: &Evidence,
+) -> Result<Vec<(D32, u64)>, Refusal> {
+    named_pre_balances(preimage)
+        .iter()
+        .map(|addr| {
+            let balance = evidence.pre_balance(addr)?;
+            Ok((*balance.policy_commit(), balance.amount()))
+        })
+        .collect()
 }
 
 /// The trader's balances before the operation, for every balance entry of
@@ -3072,11 +3088,22 @@ pub(crate) mod fixtures {
 
     /// Fixture token `i` with the policy flags `flags`.
     pub(crate) fn token_policy_bytes_with(i: u8, flags: u8) -> Vec<u8> {
+        token_policy_bytes_of(&G, &dev(), &trader_keys().0, i, flags)
+    }
+
+    /// Fixture token `i` with the policy flags `flags`, created by the device
+    /// `(genesis, device_id)`, `signer` its one signer.
+    pub(crate) fn token_policy_bytes_of(
+        genesis: &D32,
+        device_id: &D32,
+        signer: &[u8],
+        i: u8,
+        flags: u8,
+    ) -> Vec<u8> {
         use crate::economic::token_policy::{
             ReleaseRule, ALLOWLIST_KIND_NONE, SUPPLY_CLASS_NATIVE, TOKEN_KIND_FUNGIBLE,
             TOKEN_POLICY_VERSION,
         };
-        let signer = &trader_keys().0;
         let ticker = format!("T{i:02}");
         let alias = format!("Token {i}");
         let mut blob = vec![
@@ -3086,8 +3113,8 @@ pub(crate) mod fixtures {
             flags,
             ReleaseRule::AllAtCreation.code(),
         ];
-        blob.extend_from_slice(&G);
-        blob.extend_from_slice(&dev());
+        blob.extend_from_slice(genesis);
+        blob.extend_from_slice(device_id);
         blob.push(1);
         blob.push(1);
         blob.extend_from_slice(&(signer.len() as u16).to_be_bytes());

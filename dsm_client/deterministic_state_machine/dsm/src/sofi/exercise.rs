@@ -47,7 +47,9 @@ type D32 = [u8; 32];
 /// one object per reference in `𝒞_E^pre`, and a swap carries, for each leg
 /// of `P`, a record whose header is the leg's own (its vault, its parent
 /// root, the key `F`'s attempt derives there, and `E`), all of them records
-/// of the exercise's one proof, which Core verified (SoFi Amendment S45).
+/// of the exercise's one proof, which Core verified (SoFi Amendment S45),
+/// and that proof states this trader's own position: `C_q` its claim, `P`'s
+/// void root before it and `P`'s realize root after.
 /// [`recognize_exercise`] is its only
 /// constructor and the fields are read-only, so every one of these bindings
 /// holds for every value of the type.
@@ -75,6 +77,13 @@ impl RecognizedExercise {
     /// Every verified proof record the exercise carries, in `P`'s leg order.
     pub fn records(&self) -> &[CheckedRecord] {
         &self.records
+    }
+
+    /// The trader's carry at `q` were this trade realized: the exercise's one
+    /// proof, as a register publishes a carry (`economic::payer_carry`). None
+    /// for an exercise rebuilt from published objects alone.
+    pub fn realized_carry(&self) -> Option<Vec<u8>> {
+        self.records.first().map(CheckedRecord::carry_record)
     }
 
     /// The exact bytes recognized: what a writer carries to every leg key its
@@ -300,11 +309,11 @@ fn recognize(bytes: &[u8], carried: Records) -> Option<RecognizedExercise> {
     let precommit = authorized.precommit;
     // The exercise's F and P are the value a relayer writes at `K_root(q)`
     // (`0x007A`, SoFi Amendment S40).
-    match AuthorizedSofiResolutionClaim::new(
+    let held = match AuthorizedSofiResolutionClaim::new(
         exercise.fulfillment().to_vec(),
         exercise.precommit().to_vec(),
     ) {
-        Ok(..) => {}
+        Ok(held) => held,
         Err(why) => {
             log::info!("[sofi exercise] not an exercise: its F and P are no K_root value: {why}");
             return None;
@@ -371,7 +380,7 @@ fn recognize(bytes: &[u8], carried: Records) -> Option<RecognizedExercise> {
         if exercise.records().len() != precommit.legs().len() {
             return None;
         }
-        let op_digest = vault_step::reference::op_digest(match preimage.settlement() {
+        let op_digest = econ_vault_step::reference::op_digest(match preimage.settlement() {
             SettlementBody::Release {
                 verdict_cell,
                 outcome,
@@ -379,14 +388,32 @@ fn recognize(bytes: &[u8], carried: Records) -> Option<RecognizedExercise> {
             } => Some((verdict_cell, outcome.as_slice())),
             SettlementBody::Swap { .. } | SettlementBody::Close { .. } => None,
         });
-        // The proof is verified once, for every leg's record.
-        let records = match check_records(exercise.records(), exercise.proof()) {
-            Ok(records) => records,
+        // The proof is verified once, for every leg's record and for the
+        // trader's position.
+        let checked = match check_records(exercise.records(), exercise.proof()) {
+            Ok(checked) => checked,
             Err(why) => {
                 log::info!("[sofi exercise] not an exercise: its records are refused: {why}");
                 return None;
             }
         };
+        // The position the proof states is this trade's: `C_q`, the very `F`
+        // and `P` in hand, the claim of `P`'s trader at `q`, from the root
+        // `P` was built on to the one it realizes. The trade the proof opened
+        // is therefore this one, and its trader could pay for it.
+        let position = &checked.position;
+        if position.claim != crate::storage_cell::entry_digest(&held.encode())
+            || position.genesis != *precommit.genesis()
+            || position.device != *precommit.device_id()
+            || position.position != fulfillment.body.position()
+            || position.register_set != *precommit.storage_set_id()
+            || position.root_prev != *precommit.void_root()
+            || position.root != *precommit.realize_root()
+        {
+            log::info!("[sofi exercise] not an exercise: its proof is of another position");
+            return None;
+        }
+        let records = checked.records;
         for (leg, record) in precommit.legs().iter().zip(&records) {
             let attempt = fulfillment
                 .body
@@ -817,127 +844,53 @@ pub(crate) mod fixtures {
     use crate::sofi::conformance::derive_policy_fulfillments;
     use crate::sofi::derive::precommit_id;
     use crate::sofi::publication::Publication;
-    use crate::sofi::validation::fixtures::{trader_keys, Fixture};
+    use crate::sofi::proven_trader::{market, swap_fixture_n, trader, Market};
+    use crate::sofi::validation::fixtures::Fixture;
     use crate::sofi::wire::AttemptEntry;
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, OnceLock};
 
     /// The trader's key, as every fixture `P` commits it.
     pub(crate) fn key() -> &'static [u8] {
-        &trader_keys().0
+        &trader().pk
     }
 
     /// The trader's signature over `digest`.
     pub(crate) fn signed(digest: D32) -> Vec<u8> {
-        crate::crypto::sphincs::sphincs_sign(&trader_keys().1, &digest).unwrap()
+        trader().signs(&digest)
     }
 
     /// The record of each leg of the fixture's operation under `fb`, in
-    /// `P`'s leg order, and the one proof of them all: a swap's, a close's or
-    /// a release's, each leg the first step of a chain that starts at the
-    /// fixture vault's own root. An operation is proven once per set of
-    /// headers and kept: the fixtures build the same operation many times.
-    pub(crate) fn records(
-        f: &Fixture,
-        fb: &TraderFulfillmentBody,
-    ) -> crate::sofi::vault_proof::LegRecords {
-        use crate::sofi::validation::vault_post_states;
-        use crate::sofi::vault_proof::LegRecords;
-        use crate::sofi::wire::{CoreEntry, VaultRelationshipLeaf};
-        use std::collections::BTreeMap;
-        use std::sync::{Mutex, OnceLock};
-        static PROVEN: OnceLock<Mutex<BTreeMap<Vec<D32>, LegRecords>>> = OnceLock::new();
-        let posts = vault_post_states(&f.precommit, fb, &f.preimage, &f.evidence).unwrap();
-        let legs: Vec<_> = f
-            .precommit
-            .legs()
-            .iter()
-            .map(|leg| {
-                let post = posts
-                    .iter()
-                    .find(|post| *post.vault_id() == leg.vault_id)
-                    .unwrap();
-                let attempt = fb
-                    .attempts()
-                    .iter()
-                    .find(|a| a.vault_id == leg.vault_id)
-                    .unwrap()
-                    .attempt;
-                let header = crate::sofi::vault_proof::VaultHeader {
-                    vault_id: leg.vault_id,
-                    parent_root: leg.parent_root,
-                    root: *post.root(),
-                    generation: post.generation(),
-                    cell_key: derive::successor_attempt_key(
-                        &leg.vault_id,
-                        &leg.parent_root,
-                        attempt,
-                    ),
-                    settlement: *f.precommit.external_commitment(),
-                }
-                .commitment();
-                (leg, post, header)
-            })
-            .collect();
-        let headers: Vec<D32> = legs.iter().map(|(_, _, header)| *header).collect();
-        let proven = PROVEN.get_or_init(|| Mutex::new(BTreeMap::new()));
-        if let Some(records) = proven.lock().unwrap().get(&headers) {
-            return records.clone();
-        }
-        // Each fixture vault's tree at its leg's parent: its state leaf and
-        // the trader's relationship leaf, as the core's own entries state
-        // them.
-        let trees: Vec<_> = legs
-            .iter()
-            .map(|(leg, _, _)| {
-                let core = f
-                    .preimage
-                    .dlv_cores()
-                    .iter()
-                    .find(|core| *core.vault_id() == leg.vault_id)
-                    .unwrap();
-                let state = f.evidence.vault_state(&leg.vault_id).unwrap();
-                let mut rows = vec![(
-                    derive::vault_state_key(&leg.vault_id),
-                    derive::vault_state_leaf_value(&state).unwrap(),
-                    state.encode().unwrap(),
-                )];
-                for entry in core.entries() {
-                    if let CoreEntry::Relationship { base, .. } = entry {
-                        let leaf = VaultRelationshipLeaf {
-                            trader_genesis: *core.trader_genesis(),
-                            trader_device_id: *core.trader_device_id(),
-                            leaf: *base,
-                        };
-                        rows.push((
-                            entry.key(),
-                            derive::vault_relationship_leaf_value(&leaf),
-                            leaf.encode(),
-                        ));
-                    }
-                }
-                crate::sofi::frontier::vault_tree_at(&leg.vault_id, &leg.parent_root, &rows)
-                    .unwrap()
-            })
-            .collect();
-        let steps: Vec<_> = legs
-            .iter()
-            .zip(&trees)
-            .map(|((_, post, _), tree)| (None, tree, *post))
-            .collect();
+    /// `P`'s leg order, and the one proof of them all and of the trader's
+    /// position, as the trader at `market` proves them. An operation is
+    /// proven once and kept: the fixtures build the same one many times.
+    pub(crate) fn records(market: &Market, f: &Fixture, fb: &TraderFulfillmentBody) -> LegRecords {
+        static PROVEN: OnceLock<Mutex<BTreeMap<D32, LegRecords>>> = OnceLock::new();
         // One proof holds at most `ROUTE_MAX_LEGS` steps (SoFi Amendment
         // S45), so a route past the cap has no proof of its own: whoever
-        // writes one can only carry a proof of fewer steps. The fixture's is
-        // the proof of its first `ROUTE_MAX_LEGS` legs beside the record of
-        // every leg. A route within the cap is proven whole.
-        let mut records = LegRecords::default();
-        for part in steps.chunks(crate::sofi::wire::ROUTE_MAX_LEGS) {
-            let proven = crate::sofi::vault_proof::prove_steps(part).unwrap();
-            records.records.extend(proven.records);
-            if records.proof.is_empty() {
-                records.proof = proven.proof;
-            }
+        // writes one can only carry another trade's. The fixture's is the
+        // route's through its first `ROUTE_MAX_LEGS` vaults.
+        if f.precommit.legs().len() > crate::sofi::wire::ROUTE_MAX_LEGS {
+            let within = swap_fixture_n(crate::sofi::wire::ROUTE_MAX_LEGS);
+            let x = exercise(&within, &[0; crate::sofi::wire::ROUTE_MAX_LEGS]).exercise;
+            return LegRecords {
+                records: x.records().to_vec(),
+                proof: x.proof().to_vec(),
+            };
         }
-        proven.lock().unwrap().insert(headers, records.clone());
+        let claim = crate::storage_cell::entry_digest(&held(&f.precommit, fb));
+        let proven = PROVEN.get_or_init(|| Mutex::new(BTreeMap::new()));
+        if let Some(records) = proven.lock().unwrap().get(&claim) {
+            return records.clone();
+        }
+        let records = market.prove(f, fb).unwrap();
+        proven.lock().unwrap().insert(claim, records.clone());
         records
+    }
+
+    /// `F` and `P` as `K_root(q)` holds them, `F` signed by the trader.
+    pub(crate) fn held(p: &TraderPrecommitBody, f: &TraderFulfillmentBody) -> Vec<u8> {
+        crate::sofi::validation::fixtures::held_claim_under(p, f, &trader().sk)
     }
 
     /// An exercise with the precommit and fulfillment body it carries.
@@ -951,6 +904,11 @@ pub(crate) mod fixtures {
     /// `C_q` of `P` and `F`, the canonical witnesses over the shadows P(E)
     /// commits, and the parent claim its closure references.
     pub(crate) fn exercise(f: &Fixture, attempts: &[u64]) -> Built {
+        exercise_by(market(), f, attempts)
+    }
+
+    /// [`exercise`], by the trader at `market`.
+    pub(crate) fn exercise_by(market: &Market, f: &Fixture, attempts: &[u64]) -> Built {
         let p = &f.precommit;
         let canonical = derive::canonical_legs(&f.preimage).unwrap();
         let shadows: Vec<D32> = p
@@ -984,10 +942,10 @@ pub(crate) mod fixtures {
             p.position() + 1,
             ALG,
             key(),
-            crate::sofi::validation::fixtures::TRADER_ATT_A,
+            trader().att_a,
         )
         .unwrap();
-        let carried = records(f, &fb);
+        let carried = records(market, f, &fb);
         let x = SofiExercise::new(
             Publication::Fulfillment {
                 body: &fb,
@@ -1025,7 +983,7 @@ mod tests {
     use crate::crypto::sphincs::generate_sphincs_keypair;
     use crate::sofi::publication::Publication;
     use crate::sofi::registration::fulfillment_proves_the_device;
-    use crate::sofi::validation::fixtures::{swap_fixture_n, TRADER_ATT_A};
+    use crate::sofi::proven_trader::{market, swap_fixture_n, trader, Pays};
     use crate::route_chain::fixtures::{committed_set, committed_set_id, Cell};
     use crate::route_chain::{CellFact, ChainState, ROUTE_LEN};
 
@@ -1211,7 +1169,7 @@ mod tests {
             fb.position(),
             ALG,
             &other_pk,
-            crate::sofi::validation::fixtures::TRADER_ATT_A,
+            trader().att_a,
         )
         .unwrap();
         let foreign_sig = crate::crypto::sphincs::sphincs_sign(
@@ -1294,7 +1252,8 @@ mod tests {
     /// with the `AttA` it carries deriving the DevID `P` names. An `F` under
     /// the trader's key with another `AttA` verifies; but that `F` can never
     /// hold the trader's `K_ful(q)`, so an exercise carrying it must hold no
-    /// vault key. Mutation: drop the device check.
+    /// vault key. The operation carries no proof here: a proof is of one `F`,
+    /// so it would refuse this one too. Mutation: drop the device check.
     #[test]
     fn an_exercise_whose_fulfillment_does_not_prove_the_traders_device_is_nothing() {
         let f = swap_fixture_n(2);
@@ -1323,11 +1282,11 @@ mod tests {
             x.preimage().to_vec(),
             x.witnesses().to_vec(),
             x.closure().to_vec(),
-            x.records().to_vec(),
-            x.proof().to_vec(),
+            Vec::new(),
+            Vec::new(),
         )
         .unwrap();
-        assert!(recognize_exercise(&bent.encode()).is_none());
+        assert!(recognize_rebuilt(&bent.encode()).is_none());
     }
 
     /// An exercise final at its attempt cell has a completion proof built
@@ -1505,9 +1464,10 @@ mod tests {
         let bytes = built.exercise.encode();
         let leg = &built.precommit.legs()[0];
         let e = *built.precommit.external_commitment();
-        let carried = super::fixtures::records(&f, &built.fulfillment);
+        let carried = super::fixtures::records(market(), &f, &built.fulfillment);
         let record = crate::sofi::vault_proof::check_records(&carried.records, &carried.proof)
             .expect("the records")
+            .records
             .into_iter()
             .find(|record| record.header().vault_id == leg.vault_id)
             .expect("the leg's record");
@@ -1703,7 +1663,7 @@ mod tests {
             like.position(),
             ALG,
             key(),
-            TRADER_ATT_A,
+            trader().att_a,
         )
         .unwrap()
     }
@@ -1718,10 +1678,72 @@ mod tests {
         set
     }
 
+    /// An exercise carries its own trade's proof (owner, 2026-12-22: "Tie it
+    /// into the vault proof"). A trade's records and proof, honest and
+    /// verifying, beside the same trade exercised at another attempt, and
+    /// beside another trade from the same position, are the proof of another
+    /// position's claim, and neither exercise is recognized.
+    ///
+    /// MUTATION CONTROL: dropping the claim from the position's comparison
+    /// turns this red.
+    #[test]
+    fn an_exercise_carrying_another_trades_proof_is_nothing() {
+        let f = swap_fixture_n(1);
+        let at_zero = exercise(&f, &[0]);
+        let at_one = exercise(&f, &[1]);
+        assert!(recognize_exercise(&at_one.exercise.encode()).is_some());
+        let carrying = |own: &Built, of: &SofiExercise| {
+            let x = &own.exercise;
+            recognize_exercise(&assembled(
+                &own.precommit,
+                &own.fulfillment,
+                x.preimage().to_vec(),
+                x.witnesses().to_vec(),
+                x.closure().to_vec(),
+                of.records().to_vec(),
+                of.proof().to_vec(),
+            ))
+        };
+        assert!(carrying(&at_one, &at_one.exercise).is_some());
+        assert!(carrying(&at_one, &at_zero.exercise).is_none());
+        let smaller = market().swap(&[(0, Pays::First)], 500);
+        let smaller = exercise(&smaller, &[0]);
+        assert!(carrying(&smaller, &smaller.exercise).is_some());
+        assert!(carrying(&smaller, &at_zero.exercise).is_none());
+    }
+
+    /// The carry an exercise yields is the trader's position the trade
+    /// realizes: it verifies as a payer's carry at `q`, over `P`'s void root,
+    /// with `P`'s realize root and the entry `K_root(q)` holds.
+    #[test]
+    fn a_recognized_exercise_yields_the_traders_realized_carry() {
+        let f = swap_fixture_n(2);
+        let built = exercise(&f, &[0, 1]);
+        let (p, fb) = (&built.precommit, &built.fulfillment);
+        let recognized = recognize_exercise(&built.exercise.encode()).unwrap();
+        let carry = recognized.realized_carry().expect("the trade's proof");
+        let state = crate::economic::payer_carry::verified_carry(
+            &carry,
+            p.genesis(),
+            p.device_id(),
+            fb.position(),
+        )
+        .expect("the carry verifies");
+        assert_eq!(
+            (state.root_prev, state.root, state.claim),
+            (
+                *p.void_root(),
+                *p.realize_root(),
+                crate::storage_cell::entry_digest(&held(p, fb))
+            )
+        );
+    }
+
     /// MR-SOFI-0275 (G3), recognition condition: `F` names `PrecommitId(P)`.
     /// An `F` naming another precommit, signed by the trader, over P's own
     /// witnesses and their set, satisfies every other condition and is not
-    /// an exercise.
+    /// an exercise. The operation carries no proof here: a proof is of one
+    /// `F`, so it would refuse this one too.
     ///
     /// MUTATION CONTROL: dropping the precommit-id comparison
     /// (`g3_precommit_id`) turns this red.
@@ -1737,18 +1759,18 @@ mod tests {
                 x.preimage().to_vec(),
                 x.witnesses().to_vec(),
                 x.closure().to_vec(),
-                x.records().to_vec(),
-                x.proof().to_vec(),
+                Vec::new(),
+                Vec::new(),
             )
         };
         assert!(
-            recognize_exercise(&parts(fb)).is_some(),
+            recognize_rebuilt(&parts(fb)).is_some(),
             "the honest parts are an exercise"
         );
         let elsewhere = derive::precommit_id(&swap_fixture_n(1).precommit);
         assert_ne!(elsewhere, *fb.precommit_id());
         let stray = fulfillment_of(elsewhere, fb.policy_fulfillment_set().to_vec(), fb);
-        assert!(recognize_exercise(&parts(&stray)).is_none());
+        assert!(recognize_rebuilt(&parts(&stray)).is_none());
     }
 
     /// MR-SOFI-0275 (G3), recognition condition: `F`'s key is the key `P`
@@ -1756,6 +1778,8 @@ mod tests {
     /// with the trader's `F` and witnesses built on it, satisfies every other
     /// condition (`F` names it and still proves the device) and is not an
     /// exercise: a setup is verified against `P`'s key (SoFi Amendment S40).
+    /// The operation carries no proof here: a proof is of one `P`, so it would
+    /// refuse this one too.
     ///
     /// MUTATION CONTROL: dropping the key comparison (`g3_same_key`) turns
     /// this red.
@@ -1799,17 +1823,18 @@ mod tests {
                 .map(DlvPolicyFulfillmentBody::encode)
                 .collect(),
             x.closure().to_vec(),
-            x.records().to_vec(),
-            x.proof().to_vec(),
+            Vec::new(),
+            Vec::new(),
         );
-        assert!(recognize_exercise(&bytes).is_none());
+        assert!(recognize_rebuilt(&bytes).is_none());
     }
 
     /// MR-SOFI-0275 (G3), recognition condition: the carried `P(E)`
     /// recomputes the `E` that `P` commits. Another operation's `P(E)` and
     /// closure, with P's witnesses bound to the `E` that preimage recomputes
     /// and the trader's `F` over them, satisfies every other condition and is
-    /// not an exercise.
+    /// not an exercise. The operation carries no proof here: a proof is of one
+    /// `F`, so it would refuse this one too.
     ///
     /// MUTATION CONTROL: dropping the `E` comparison (`g3_e`) turns this red.
     #[test]
@@ -1838,10 +1863,10 @@ mod tests {
                 .map(DlvPolicyFulfillmentBody::encode)
                 .collect(),
             other.closure_in_order(),
-            x.records().to_vec(),
-            x.proof().to_vec(),
+            Vec::new(),
+            Vec::new(),
         );
-        assert!(recognize_exercise(&bytes).is_none());
+        assert!(recognize_rebuilt(&bytes).is_none());
     }
 
     /// MR-SOFI-0275 (G3), recognition condition: one witness per leg. The

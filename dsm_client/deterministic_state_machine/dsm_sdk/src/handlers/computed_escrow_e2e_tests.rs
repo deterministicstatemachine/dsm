@@ -798,9 +798,13 @@ async fn a_release_naming_another_cell_than_the_match_cell_holds_no_key() {
     let a = lock(&p.a, &p.b, &setup, MatchSide::A, stake, None)
         .await
         .expect("A's lock");
+    // Each side reads the other's vault, whose creation it takes from the
+    // other's proof.
+    crate::test_support::two_device::carries_settled().await;
     lock(&p.b, &p.a, &setup, MatchSide::B, stake, Some(a.vault_id))
         .await
         .expect("B's lock");
+    crate::test_support::two_device::carries_settled().await;
     ready(&p.a, &a.match_cell, None).await;
     p.a.enter();
     let withdrawn = computed_flow::withdraw(&p.a.router().core_sdk, &set(), &a.match_cell)

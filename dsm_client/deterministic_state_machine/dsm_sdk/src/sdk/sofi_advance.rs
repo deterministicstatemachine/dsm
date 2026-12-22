@@ -348,27 +348,30 @@ pub(crate) fn leg_records<R: dsm::sofi::resolve::SofiReads + ?Sized>(
     verifier: &dsm::sofi::resolve::Verifier<'_, R>,
     objects: &dsm::sofi::resolve::ExerciseObjects<'_>,
 ) -> Result<dsm::sofi::vault_proof::LegRecords, DsmError> {
+    let missing = |why| storage("the trader's proof at the position before", why);
+    let parent = crate::sdk::econ_proof::trader::OwnParent::of(objects.fulfillment.position())
+        .and_then(|own| own.wait())
+        .map_err(missing)?;
+    let trader = dsm::sofi::vault_proof::TraderSide::of(objects, objects.own_objects)
+        .map_err(|why| refuse(format!("the exercise's proof: {why}; nothing written")))?;
     verifier
-        .leg_records(objects)
+        .leg_records(objects, &trader, &parent)
         .map_err(verifier_error)?
         .map_err(|why| refuse(format!("the exercise's proof: {why}; nothing written")))
 }
 
-/// The record of each leg of a fulfillment and the one proof of them all
-/// (SoFi Amendment S45), being made on a thread of its own. Everything the
-/// proof reads is read before it starts
+/// The record of each leg of a fulfillment and the one proof of them all and
+/// of this trader's position (SoFi Amendments S45, S48), being
+/// made on a thread of its own once `F` is signed. It extends the trader's own
+/// proof at the position before, which it waits for where that is still being
+/// made; everything else it reads is read before it starts
 /// ([`dsm::sofi::resolve::Verifier::leg_steps`]), so the stages between the
 /// start and the exercise (publishing `F`, the transition, the registration
 /// pair) run while it is made, and the exercise waits only for what is left
 /// of it. The proof and the records are the same ones stage 8 makes when it
 /// makes them itself.
 pub(crate) struct LegProofs(
-    tokio::task::JoinHandle<
-        Result<
-            Result<dsm::sofi::vault_proof::LegRecords, dsm::sofi::vault_proof::ProveRefused>,
-            tokio::task::JoinError,
-        >,
-    >,
+    tokio::task::JoinHandle<Result<dsm::sofi::vault_proof::LegRecords, DsmError>>,
 );
 
 impl LegProofs {
@@ -379,55 +382,93 @@ impl LegProofs {
         verifier: &dsm::sofi::resolve::Verifier<'_, R>,
         objects: &dsm::sofi::resolve::ExerciseObjects<'_>,
     ) -> Result<Result<Self, dsm::sofi::resolve::LegProofMissing>, DsmError> {
-        Ok(verifier
-            .leg_steps(objects)
-            .map_err(verifier_error)?
-            .map(Self::proving))
+        match verifier.leg_steps(objects).map_err(verifier_error)? {
+            Ok(steps) => Self::proving(steps, objects, own_parent(objects)?).map(Ok),
+            Err(why) => Ok(Err(why)),
+        }
     }
 
-    /// [`Self::start`] for a producer, over `validated`, the evidence its
-    /// draft was checked on, and `fulfillment`, the body it built on that
-    /// draft: started before `F` is signed, frozen, published or found to
-    /// conform, since the proof reads none of that. A fulfillment that is
-    /// then not published leaves a proof nothing carries.
-    pub(crate) fn start_over<R: dsm::sofi::resolve::SofiReads + ?Sized>(
+    /// [`Self::start`] ahead of stage 8, while `F` is published and
+    /// registered: over `validated` where the caller holds the evidence its
+    /// draft was checked on. `None`, the reason logged, when it cannot start
+    /// yet; stage 8 then starts it, and says why it is not made. A fulfillment
+    /// that is then not published leaves a proof nothing carries.
+    pub(crate) fn start_ahead<R: dsm::sofi::resolve::SofiReads + ?Sized>(
         verifier: &dsm::sofi::resolve::Verifier<'_, R>,
-        precommit: &dsm::sofi::wire::TraderPrecommitBody,
-        preimage: &dsm::sofi::wire::SettlementPreimage,
-        fulfillment: &dsm::sofi::wire::TraderFulfillmentBody,
-        validated: &dsm::sofi::validation::Evidence,
-    ) -> Result<Result<Self, dsm::sofi::resolve::LegProofMissing>, DsmError> {
-        Ok(verifier
-            .leg_steps_over(precommit, preimage, fulfillment, validated)
-            .map_err(verifier_error)?
-            .map(Self::proving))
+        objects: &dsm::sofi::resolve::ExerciseObjects<'_>,
+        validated: Option<&dsm::sofi::validation::Evidence>,
+    ) -> Result<Option<Self>, DsmError> {
+        let parent = own_parent(objects)?;
+        if let Some(why) = parent
+            .not_coming()
+            .map_err(|e| storage("the trader's proof at the position before", e))?
+        {
+            log::info!("[sofi] position: its proof is not started ahead of the exercise: {why}");
+            return Ok(None);
+        }
+        let steps = match validated {
+            Some(validated) => verifier.leg_steps_over(
+                objects.precommit,
+                objects.preimage,
+                objects.fulfillment,
+                validated,
+            ),
+            None => verifier.leg_steps(objects),
+        };
+        match steps.map_err(verifier_error)? {
+            Ok(steps) => Self::proving(steps, objects, parent).map(Some),
+            Err(why) => {
+                log::info!(
+                    "[sofi] position: its proof is not started ahead of the exercise: {why}"
+                );
+                Ok(None)
+            }
+        }
     }
 
-    /// `steps`, being proven on a thread of their own, in the process's one
-    /// turn to prove.
-    fn proving(steps: dsm::sofi::vault_proof::LegSteps) -> Self {
+    /// `steps` and this trader's side of `objects`, being proven on a thread
+    /// of their own over `parent`, in the process's one turn to prove. The
+    /// turn is taken once `parent` is made, which takes it too.
+    fn proving(
+        steps: dsm::sofi::vault_proof::LegSteps,
+        objects: &dsm::sofi::resolve::ExerciseObjects<'_>,
+        parent: crate::sdk::econ_proof::trader::OwnParent,
+    ) -> Result<Self, DsmError> {
+        let trader = dsm::sofi::vault_proof::TraderSide::of(objects, objects.own_objects)
+            .map_err(|why| refuse(format!("the exercise's proof: {why}; nothing written")))?;
         let busy = crate::sdk::proving::Busy::start();
-        Self(tokio::spawn(async move {
+        let stopped = |e| storage("the exercise's proof", e);
+        Ok(Self(tokio::spawn(async move {
+            let parent = tokio::task::spawn_blocking(move || parent.wait())
+                .await
+                .map_err(stopped)?
+                .map_err(|why| storage("the trader's proof at the position before", why))?;
             let one = crate::sdk::proving::TURN.lock().await;
             tokio::task::spawn_blocking(move || {
                 let _one = one;
                 let _busy = busy;
-                steps.prove()
+                steps.prove(&trader, &parent)
             })
             .await
-        }))
+            .map_err(stopped)?
+            .map_err(|why| refuse(format!("the exercise's proof: {why}; nothing written")))
+        })))
     }
 
     /// The records and their proof, once it is made.
     async fn records(self) -> Result<dsm::sofi::vault_proof::LegRecords, DsmError> {
-        match self.0.await {
-            Ok(Ok(Ok(records))) => Ok(records),
-            Ok(Ok(Err(why))) => Err(refuse(format!(
-                "the exercise's proof: {why}; nothing written"
-            ))),
-            Ok(Err(stopped)) | Err(stopped) => Err(storage("the exercise's proof", stopped)),
-        }
+        self.0
+            .await
+            .map_err(|stopped| storage("the exercise's proof", stopped))?
     }
+}
+
+/// This device's own proof before the trade `objects` are.
+fn own_parent(
+    objects: &dsm::sofi::resolve::ExerciseObjects<'_>,
+) -> Result<crate::sdk::econ_proof::trader::OwnParent, DsmError> {
+    crate::sdk::econ_proof::trader::OwnParent::of(objects.fulfillment.position())
+        .map_err(|e| storage("the trader's proof at the position before", e))
 }
 
 /// Stage 8: the exercise, built over `evidence`, the evidence its
@@ -501,6 +542,31 @@ fn pending_fulfillment(core: &CoreSDK) -> Result<(PendingEconomicAdmission, D32)
     }
 }
 
+/// The claim this device registered at `position`, in its exact envelope, when
+/// it is the one `claim_ref` names.
+fn own_single_root_claim(position: u64, claim_ref: &D32) -> Result<Option<Vec<u8>>, DsmError> {
+    Ok(economic_lineage::get_frozen_root_claim(position)
+        .map_err(|e| storage("frozen root claim", e))?
+        .map(|(.., bytes)| bytes)
+        .filter(|bytes| derive::claim_ref(bytes) == *claim_ref))
+}
+
+/// The one object of its own a trade's proof reads: the exact claim before the
+/// trade, when `precommit` names a single-root one. A conditional one is read
+/// by nothing in the proof.
+pub(crate) fn own_parent_object(
+    precommit: &TraderPrecommitBody,
+) -> Result<BTreeMap<ValidationRef, Vec<u8>>, DsmError> {
+    let reference = precommit.parent_reference();
+    let ValidationRef::SingleRootClaim { claim_ref } = &reference else {
+        return Ok(BTreeMap::new());
+    };
+    Ok(own_single_root_claim(precommit.position(), claim_ref)?
+        .map(|bytes| (reference, bytes))
+        .into_iter()
+        .collect())
+}
+
 /// The closure objects only this trader holds exactly, from its own durable
 /// state: the claim envelope it registered at `p` for a `SingleRootClaim`
 /// naming that claim; a `ConditionalClaim` is the final bytes at `K_root` of
@@ -515,13 +581,8 @@ pub(crate) async fn own_closure_objects(
     for reference in preimage.settlement().closure().refs() {
         match reference {
             ValidationRef::SingleRootClaim { claim_ref } => {
-                if let Some((.., bytes)) =
-                    economic_lineage::get_frozen_root_claim(precommit.position())
-                        .map_err(|e| storage("frozen root claim", e))?
-                {
-                    if derive::claim_ref(&bytes) == *claim_ref {
-                        own.insert(*reference, bytes);
-                    }
+                if let Some(bytes) = own_single_root_claim(precommit.position(), claim_ref)? {
+                    own.insert(*reference, bytes);
                 }
             }
             ValidationRef::ConditionalClaim {
@@ -1254,6 +1315,12 @@ pub async fn resolve_pending_position(
     )
     .map_err(|e| refuse(format!("C_q: {e:?}")))?
     .encode();
+    // A trade that Realized is proven already: its proof is this device's
+    // carry at `q` (SoFi Amendment S48).
+    let carry = match realized {
+        Some(_) => exercise.realized_carry(),
+        None => None,
+    };
     core.admit_resolved_sofi_position(
         &advanced,
         fulfillment_id,
@@ -1261,9 +1328,10 @@ pub async fn resolve_pending_position(
         &leaves,
         &set.id(),
         &held,
+        carry.as_deref(),
     )?;
-    // The position is admitted: its carry is proven in one proof over the parent's, from what the admission recorded.
-    #[cfg(feature = "econ-proof")]
+    // The position is admitted: its carry is the trade's own proof when it Realized, and is proven over the parent's
+    // when it is Void, from what the admission recorded.
     crate::sdk::econ_proof::resolved(core, q);
     // The position is admitted: the pointers are published now. A leader
     // that does not answer leaves its pointer owed, which is no error; an

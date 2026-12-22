@@ -194,7 +194,7 @@ async fn held_exercise(
 /// every verifier acquires. `None` while the pair is not registered on this
 /// `F` or an object is not yet in hand: nothing is carried, and nothing is
 /// decided.
-fn rebuilt_exercise(
+async fn rebuilt_exercise(
     set: &StorageSet,
     fulfillment: &Signed<TraderFulfillmentBody>,
     precommit: &TraderPrecommitBody,
@@ -223,8 +223,27 @@ fn rebuilt_exercise(
         log::info!("[sofi relay] the pair is not registered on this F; no exercise is rebuilt");
         return Ok(None);
     }
+    // The trade's proof extends the trader's own at the position before, which
+    // the trader published before it claimed this one (SoFi Amendment S48).
+    let Some(parent) = crate::sdk::econ_proof::trader::published_parent(
+        set,
+        precommit.genesis(),
+        precommit.device_id(),
+        precommit.position(),
+        precommit.void_root(),
+    )
+    .await
+    .map_err(|e| {
+        DsmError::storage(
+            format!("the trader's proof at the position before: {e}"),
+            None::<std::io::Error>,
+        )
+    })?
+    else {
+        return Ok(None);
+    };
     match verifier
-        .rebuild_exercise_for_its_keys(precommit, fulfillment)
+        .rebuild_exercise_for_its_keys(precommit, fulfillment, parent)
         .map_err(verifier_error)?
     {
         Ok(exercise) => Ok(Some(exercise.bytes().to_vec())),
@@ -297,7 +316,7 @@ pub async fn relay_fulfillment(
     let pair = carry_pair(set, &fulfillment, &precommit).await?;
     let legs = match held {
         Some((_, bytes)) => carry_exercise(set, cells, &bytes).await?,
-        None => match rebuilt_exercise(set, &fulfillment, &precommit)? {
+        None => match rebuilt_exercise(set, &fulfillment, &precommit).await? {
             Some(bytes) => carry_exercise(set, cells, &bytes).await?,
             None => Vec::new(),
         },

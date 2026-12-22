@@ -43,11 +43,10 @@
 //! A missing carry, or one that does not verify or bind, is refused with a
 //! [`CarryRefusal`]. There is no other way in.
 //!
-//! Core links the economic engine's verifier side only: it decodes a carry,
-//! checks the engine's version and the program's digest against the pins
-//! here, and verifies the proof. It never proves. Beta's vault engine
-//! (leanvm-b3, `research/leanvm`) stays pinned apart: a proof of either engine
-//! is refused by the other.
+//! Core decodes a carry, checks the engine's version and the program's digest
+//! against the pins here, and verifies the proof. A realized trade's carry is
+//! the trade's own proof, the one its vaults' records are of
+//! (`sofi::vault_proof`): there is one engine and one program.
 
 use econ_aggregation::{AggregateProof, EconomicClaims, EconomicKind, GuestVersion};
 use econ_vault_step as vs;
@@ -83,9 +82,14 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// SoFi position's one proof over its parent carry (`C_q` hashed to the
 /// claim entry, P naming the parent, Void the parent's root, Realized P's
 /// realize root, for a swap of any number of legs, a close and a release);
-/// its settlement, verdicts, F's signature and the vault side are Core's.
+/// its settlement, verdicts, F's signature and the vault side are Core's;
+/// then from 82188860... for a realized position being its trade's own proof:
+/// `E` opened once, the settlement and the trader's write set held to the
+/// vault steps proven beside them, the balances before covering the trade,
+/// and P's realize root the root that write set gives. A position with no
+/// vault step is Void.
 pub const ECON_PROGRAM_IV: &str =
-    "82188860f3ac1e0c529a598bd0874cdfc22256599f03dd5633ef9985f9730a71";
+    "dffd40fdaec638f5377782f618a16ffb6344679a70d69b37009e44ced47aaa5c";
 /// Why a payer's carry is refused. Each is a refusal: the step is not
 /// accepted through that carry, and nothing accepts it without one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -307,6 +311,14 @@ pub fn decode_carry_record(bytes: &[u8]) -> Result<(EconomicClaims, AggregatePro
     Ok((claims, proof))
 }
 
+/// The carry record of `claims` and `proof`, each in its canonical bytes: what
+/// [`decode_carry_record`] decodes.
+pub fn carry_record(claims: &[u8], proof: &[u8]) -> Vec<u8> {
+    let field = |bytes: &[u8]| [&(bytes.len() as u32).to_be_bytes()[..], bytes].concat();
+    let node = [field(claims), field(proof)].concat();
+    [CARRY_RECORD_MAGIC, &field(&node)].concat()
+}
+
 /// What a verified carry states of the payer's register at its position.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CarriedState {
@@ -349,15 +361,7 @@ pub fn verified_carry(
 ) -> Result<CarriedState, CarryRefusal> {
     engine_pinned()?;
     let (claims, proof) = decode_carry_record(record)?;
-    let s = claims
-        .economic
-        .ok_or_else(|| CarryRefusal::NotACarry("it states no economic statement".into()))?;
-    if s.kind != EconomicKind::Carry {
-        return Err(CarryRefusal::NotACarry(format!("it states a {:?}", s.kind)));
-    }
-    if !all_zero(&s.owed) {
-        return Err(CarryRefusal::OwesFacts);
-    }
+    let s = stated_carry(&claims)?;
     if s.genesis != *genesis {
         return Err(CarryRefusal::OtherRegister);
     }
@@ -374,6 +378,21 @@ pub fn verified_carry(
     // the sender chose.
     if !proof.verify_economic(&claims) {
         return Err(CarryRefusal::DoesNotVerify);
+    }
+    Ok(s)
+}
+
+/// What `claims` state as a carry owing nothing. Nothing is verified: it is
+/// established only by a proof that verifies against exactly these claims.
+pub(crate) fn stated_carry(claims: &EconomicClaims) -> Result<CarriedState, CarryRefusal> {
+    let s = claims
+        .economic
+        .ok_or_else(|| CarryRefusal::NotACarry("it states no economic statement".into()))?;
+    if s.kind != EconomicKind::Carry {
+        return Err(CarryRefusal::NotACarry(format!("it states a {:?}", s.kind)));
+    }
+    if !all_zero(&s.owed) {
+        return Err(CarryRefusal::OwesFacts);
     }
     Ok(CarriedState {
         register_set: s.network,

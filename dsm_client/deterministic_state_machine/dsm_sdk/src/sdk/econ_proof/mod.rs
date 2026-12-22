@@ -20,8 +20,10 @@
 //!   carry published under its generation's locator, authenticated by Core's reads of two reserve cells, extended
 //!   forward only, published for the next claimant once its release reads final ([`job`], [`transport`]).
 //! - A faucet claim at any position is carried from its parent carry (none at the register's first position) and RC_g.
-//! - A resolved SoFi position (a swap of any number of legs, a close, a release; Realized or Void) is carried in its one
-//!   proof over its parent carry, from the claim `C_q` its admission recorded ([`resolved`]). A position the carry does
+//! - A resolved SoFi position (a swap of any number of legs, a close, a release) that Realized is carried by its trade's
+//!   own proof, which Core made with the vaults' steps over this device's parent carry ([`trader`], SoFi Amendment S48)
+//!   and its admission recorded; one that is Void, in its one proof over its parent carry, from the claim `C_q` its
+//!   admission recorded ([`resolved`]). A position the carry does
 //!   not cover (an offline boundary) is an `uncovered` row; every later carry of the register fails on it, naming it.
 //! - Every carry this device keeps (debit, burn, token creation, credit, faucet claim) is published under its own
 //!   locator, and published
@@ -38,6 +40,7 @@ pub mod memory;
 pub mod meter;
 pub mod recover;
 pub mod store;
+pub mod trader;
 pub mod transport;
 
 #[cfg(test)]
