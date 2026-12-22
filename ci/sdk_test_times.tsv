@@ -870,7 +870,7 @@ sdk::email_receipts::tests::an_intent_missing_its_amount_or_with_a_control_chara
 sdk::email_receipts::tests::the_signed_digest_covers_every_field_but_the_signature	0.0
 sdk::final_reads::tests::only_the_object_itself_is_kept	0.0
 sdk::final_reads::tests::the_earliest_goes_first_past_the_budget	0.0
-sdk::inbox_poller::tests::a_contact_withholding_its_certificate_cannot_hold_the_settlement_cadence	13.6
+sdk::inbox_poller::tests::a_contact_withholding_its_carry_cannot_hold_the_settlement_cadence	13.6
 sdk::inbox_poller::tests::a_device_with_contacts_keeps_listening_in_the_background	0.1
 sdk::inbox_poller::tests::a_hold_is_released_when_its_test_fails	0.0
 sdk::inbox_poller::tests::a_lifecycle_stop_is_declined_while_settlement_state_is_unreadable	0.1
