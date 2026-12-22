@@ -283,6 +283,23 @@ pub(crate) fn finalized_send(
         dsm::crypto::spool_address::ArtifactRole::EvidenceA.content_digest(&receipt_commit_bytes);
     let evidence_submission_id =
         dsm::crypto::spool_address::artifact_submission_id(&evidence_digest);
+    // The acceptances this payment opens with, named by address (owner,
+    // 2026-12-21: "Attach by reference."): this payment's key chains to the
+    // newest of them, and the payee records them before it checks it.
+    let adjacency: Vec<[u8; 32]> = crate::sdk::payment_adjacency::owed_to(
+        &to_device_id,
+        &from_b32,
+        &send.sender_genesis,
+        &sender_proposal.projection_parent,
+    )
+    .map_err(|e| {
+        invalid(format!(
+            "wallet.send: the acceptances this payment opens with (nothing sent): {e}"
+        ))
+    })?
+    .iter()
+    .map(|a| a.addr)
+    .collect();
     let evidence = crate::sdk::b0x_sdk::B0xSDK::evidence_envelope_of(
         &from_b32,
         &to_device_id_str,
@@ -290,6 +307,7 @@ pub(crate) fn finalized_send(
         &evidence_submission_id,
         &evidence_digest,
         &receipt_commit_bytes,
+        &adjacency,
     )
     .map_err(|e| {
         invalid(format!(

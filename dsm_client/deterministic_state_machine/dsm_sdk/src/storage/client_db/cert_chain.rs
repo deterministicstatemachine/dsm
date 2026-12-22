@@ -502,10 +502,7 @@ pub fn load_local_chain_head_sk(
 /// and promoted into `cert_chain_heads` on finalization — as a
 /// `(ek_pk, ek_sk)` pair with the secret decrypted under the at-rest key.
 ///
-/// The finality certificate for that transition is signed with exactly this
-/// key (the recipient chained `ek_pk_a` for it and verifies under it), BEFORE
-/// the finalize transaction promotes and deletes the pending row. `None` ⇔ no
-/// pending row for that commitment.
+/// `None` ⇔ no pending row for that commitment.
 pub fn pending_local_head_signer(
     relationship_key: &[u8; 32],
     commitment_hash: &[u8; 32],

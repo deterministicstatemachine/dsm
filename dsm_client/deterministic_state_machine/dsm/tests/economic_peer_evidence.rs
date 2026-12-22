@@ -253,7 +253,6 @@ fn acceptance_fixture() -> AcceptanceFixture {
         ek_pk_b: ek_pk_b.clone(),
         b_parent_tip: b_parent.to_vec(),
         b_child_tip: b_child.to_vec(),
-        recipient_economic_release_addr: Vec::new(),
     };
 
     let bundle = generated::PeerTransferAcceptanceEvidenceV1 {
@@ -425,7 +424,6 @@ fn ek_ancestry_walks_one_step_and_refuses_unhashed_substitution() {
         ek_pk_b: ek_pk_b.clone(),
         b_parent_tip: b_parent.to_vec(),
         b_child_tip: b_child.to_vec(),
-        recipient_economic_release_addr: Vec::new(),
     };
     bundle.receipt_countersign_b_bytes = countersign.encode_to_vec();
     bundle.b_prior_step_addr = Some(prior_addr.to_vec());
@@ -476,7 +474,6 @@ fn countersigned_after(
         ek_pk_b,
         b_parent_tip: b_parent.to_vec(),
         b_child_tip: b_child.to_vec(),
-        recipient_economic_release_addr: Vec::new(),
     };
     bundle.receipt_countersign_b_bytes = countersign.encode_to_vec();
     bundle.b_prior_step_addr = Some(prior_addr.to_vec());

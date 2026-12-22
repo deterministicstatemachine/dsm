@@ -317,9 +317,9 @@ pub fn unbound_receipts_from(sender: &[u8; 32]) -> Result<Vec<StagedReceipt>> {
 
 /// The most staged transfers, and separately the most staged receipts, one
 /// contact can hold here that no pair holds yet (SA-100). An honest contact
-/// has at most one unresolved transfer toward this device at a time (the
-/// finality barrier allows one unresolved semantic predecessor per
-/// originator), so it never comes near this. A contact that signs more cannot
+/// is final at delivery and can send again before this device reads: what is
+/// past the bound stays on the spool and is taken as the backlog clears. A
+/// contact that signs more cannot
 /// grow this store past it, nor the signature checks every sync repeats over
 /// what is staged. The bound is per contact: one contact's backlog never holds
 /// another's objects back.

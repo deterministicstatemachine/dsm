@@ -14,10 +14,12 @@ Every extraction in this round is taken against exactly these bytes:
 
 | File | `git hash-object` | Lines |
 |---|---|---|
-| `specs/DSM_High_Level_Explainer.md` | `8fa1c54ae6dc45d9cc901f48bb1e2899031a0da7` | 4640 |
+| `specs/DSM_High_Level_Explainer.md` | `17fcd54fc86cb5ddb5133e2ec068c149fda95573` | 4651 |
 | `specs/SoFi_Settlement_Specification.md` | `e43cff069f62e924533f52081d6ae45165766cb6` | 3232 |
 | `specs/dBTC_Native_Specification.md` | `233a3e72a5b16a023af830f4c8ffaad4ba9391a8` | 2160 |
 | `specs/DSM_Storage_Node_Specification.md` | `341cde0a9623de0542e5b89f3172b4f6c05b1beb` | 655 |
+
+Explainer pin updated 2026-12-21 a third time, for DSM Amendment A51, an online payment final at its sender once delivered, and the order of a relationship's steps held in slots on the storage nodes (owner, 2026-12-21: "Finality happens on the sender side."; "It needs to confirm that it hit the receiver's inbox, though. No counter-signature or anything."; "I meant for the order, not as the authoritator, but just as a reference on the order."; "go ahead and fix it, please."). MR-DSM-0441 to 0446.
 
 Explainer pin updated 2026-12-21 again, for DSM Amendment A50, every transition Core accepts is one proof, its recovery data is published before the next claim, and a restore refuses what its reads do not decide (owner, 2026-12-21: "fix restore fail-closed. Don't treat a generic incomplete result as non-final and step back."; "Yes, authorize the narrow Core change that distinguishes positively established non-finality from incomplete evidence. Never install a stale head because verification is incomplete. Do not change the finality rules themselves."; "Use authenticated multipart storage rather than imposing a single-object limit on the wallet's recoverable state."; "If the necessary data is unavailable, restoration must explicitly refuse."). A50 supersedes, in A49, the rows as one object, their size limit and the refusal of a resolved SoFi head; A49 gains one parenthesis pointing to it, inside its own line. Rows added: MR-DSM-0435 to 0440; MR-DSM-0431 is marked superseded in part. A50 is inserted after A49, so no earlier line moves.
 
@@ -276,7 +278,7 @@ Reconciled on 2026-09-22 from two extractions: `claude-chat` (798 rows) and `cha
 | DSM_Storage_Node_Specification.md | 128 | 122 | 6 |
 | **Total** | **859** | **652** | **207** |
 
-Added afterwards by amendment (§7.1): DSM 165, SoFi 156, storage 37, for 1222 canonical requirements in all.
+Added afterwards by amendment (§7.1): DSM 171, SoFi 156, storage 37, for 1228 canonical requirements in all.
 
 Columns: **ID** is the canonical ID (`MR-<spec>-nnnn`, in document order). **Sources** are the extraction IDs merged into the row (`cc:` claude-chat, `gpt:` chatgpt); the first source locates the quote. **Flags** carry the findings in §8.7 that bear on the row.
 
@@ -719,6 +721,12 @@ Columns: **ID** is the canonical ID (`MR-<spec>-nnnn`, in document order). **Sou
 | MR-DSM-0438 | obligation | explicit | A transition's proof compresses only the evidence chunks holding bytes a step reads, every run between entering as its aligned BLAKE3 subtrees' chaining values at their chunk counters, so that evidence up to the store's object cap proves in one proof and no transition Core accepts is refused for its length. | amendment: DSM Amendment A50 (2026-12-21) | owner | none |
 | MR-DSM-0439 | obligation | explicit | A device submits a claim at `q + 1`, or installs a resolved pair there, only once the carry, history witness and rows of `q` are published and read back from its register set under the carry store's rule, holding the claim with its reason otherwise; on starting, a device whose admitted head has no carry proves that one step from what it stored at admission. | amendment: DSM Amendment A50 (2026-12-21) | owner | none |
 | MR-DSM-0440 | prohibition | explicit | When a final head's carry or rows are not published, a restore proves the head's carry once from its parent's published carry and the head's own objects, and takes its rows as the parent's with the head's own mutations applied only when they recompute the proven root, then publishes both; when the parent's records are missing too or any input is unavailable it refuses with its reason, and reads nothing further back. | amendment: DSM Amendment A50 (2026-12-21) | owner | none |
+| MR-DSM-0441 | obligation | explicit | An online payment whose economic position is final is final at its sender when a quorum of the storage nodes holds its transfer and its receipt in the recipient's inbox: in one transaction the relationship's tip moves to the step's, the step's key becomes the sender's head and the send gate is released, with no countersignature, certificate or online recipient. | amendment: DSM Amendment A51 (2026-12-21) | owner | none |
+| MR-DSM-0442 | obligation | explicit | A transfer's evidence names by content address the acceptances the receiver needs to follow the sender's keys; the receiver reads them first, holds the transfer pending when one cannot be read, or when it or the transfer steps from a head the receiver does not hold yet or the receiver is restarting keys it lost, checks one for a step it already recorded against the key before that step, and refuses it for good when one made from the head it holds does not verify. | amendment: DSM Amendment A51 (2026-12-21) | owner | none |
+| MR-DSM-0443 | obligation | explicit | Every payment and termination takes the slot of the relationship tip it steps from, the application cell only the relationship's two devices can write, named by that tip and carrying the tip the step reaches; the first write recognized at the cell's leader holds it, and a payment takes its slot after its position is final and before its receipt and route are built. | amendment: DSM Amendment A51 (2026-12-21) | owner | none |
+| MR-DSM-0444 | obligation | explicit | A device that finds another step in the slot of its tip moves to the tip that slot carries, keeps the other side's step as one still to be read on the inbox route of the tip it was made from, and takes the next slot; it never waits for the other device, a slot whose step never comes holds up no later payment, and no relationship is ended while a step that came first is still to be read. | amendment: DSM Amendment A51 (2026-12-21) | owner | none |
+| MR-DSM-0445 | authority | explicit | A slot orders steps and decides no step's validity, which rests on its signatures, its sender's own parent and Core's acceptance. | amendment: DSM Amendment A51 (2026-12-21) | owner | none |
+| MR-DSM-0446 | prohibition | explicit | No payment is debited or staged when the sync before it could not read the device's inboxes from enough members to meet every delivery; it is refused with the reason. | amendment: DSM Amendment A51 (2026-12-21) | owner | none |
 
 ### 8.2 SoFi settlement specification
 

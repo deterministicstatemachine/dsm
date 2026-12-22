@@ -291,9 +291,8 @@ pub struct ResyncAudit<'a> {
 }
 
 /// One step a finalize records in a signer's chain: the restart step in the
-/// restarting device's chain, and on that device the counterparty's latest
-/// step when its own record of the counterparty's chain was lost with its
-/// heads.
+/// restarting device's chain, and on that device every step of either chain it
+/// verified and did not hold.
 pub struct ResyncStep<'a> {
     pub signer: [u8; 32],
     pub addr: [u8; 32],
@@ -392,9 +391,9 @@ pub fn finalize_cert_resync_atomically(
         }
     }
 
-    // (3) The restart step (and the counterparty's step, when this device's
-    // record of it was lost) in their signers' chains: the next acceptance
-    // bundle names the restart step as this device's predecessor.
+    // (3) The restart step (after the steps of either chain this device did
+    // not hold) in their signers' chains: the next acceptance bundle names the
+    // restart step as this device's predecessor.
     for step in steps {
         super::economic_lineage::append_ek_step_with_conn(
             &tx,
@@ -1199,42 +1198,6 @@ mod tests {
         assert!(
             cert_resync_blocks_send(&REL).unwrap(),
             "block must remain after abort"
-        );
-    }
-
-    /// Finality barrier: a send that is finalized locally but whose checkpoint
-    /// has not reached quorum (`finalization_checkpoint_pending`) is an
-    /// UNSETTLED obligation for cert resync — the relationship still owes the
-    /// peer a certificate signed by its current per-step lineage.
-    #[test]
-    #[serial_test::serial]
-    fn a_checkpoint_pending_send_is_a_pending_obligation() {
-        init();
-        {
-            let binding = crate::storage::client_db::get_connection().expect("conn");
-            let conn = binding.lock().expect("lock");
-            conn.execute(
-                "INSERT INTO sender_outbox (relationship_key, canonical_parent, canonical_child, \
-                 commitment, projection_parent, projection_target, routing_address, submission_id, \
-                 envelope_bytes, proposal_nonce, local_expected_prev, is_first_ek_step, status, \
-                 message_ids) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'R', 'SID', X'00', ?7, \
-                 NULL, 1, ?8, NULL)",
-                rusqlite::params![
-                    REL.as_slice(),
-                    vec![0x01u8; 32],
-                    vec![0x02u8; 32],
-                    vec![0x03u8; 32],
-                    vec![0x04u8; 32],
-                    vec![0x05u8; 32],
-                    vec![0x06u8; 32],
-                    crate::storage::client_db::OUTBOX_FINALIZATION_CHECKPOINT_PENDING,
-                ],
-            )
-            .expect("seed row");
-        }
-        assert!(
-            resync_pending_obligation(&REL).expect("query").is_some(),
-            "finalization_checkpoint_pending must count as an unsettled outbox row"
         );
     }
 }

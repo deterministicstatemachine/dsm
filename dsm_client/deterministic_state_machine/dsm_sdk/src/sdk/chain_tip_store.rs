@@ -40,18 +40,16 @@ impl ChainTipStore for SqliteChainTipStore {
             counterparty_device_id: *device_id,
             expected_parent_tip,
             target_tip: new_tip,
-            crossing: client_db::bilateral_tip_sync::CrossingSteps::Refuse,
         };
         match client_db::bilateral_tip_sync::sync_bilateral_tips_atomically(&request) {
             Ok(outcome) => match outcome {
                 client_db::bilateral_tip_sync::TipSyncOutcome::Advanced { .. }
                 | client_db::bilateral_tip_sync::TipSyncOutcome::RepairedAtTarget { .. }
                 | client_db::bilateral_tip_sync::TipSyncOutcome::AlreadyAtTarget { .. } => Ok(true),
-                // This store's syncs refuse crossings: one step at a time.
-                client_db::bilateral_tip_sync::TipSyncOutcome::Joined { new_tip: tip }
-                | client_db::bilateral_tip_sync::TipSyncOutcome::AlreadyJoined { tip } => {
+                // An offline step takes no slot: this store never moves past one.
+                client_db::bilateral_tip_sync::TipSyncOutcome::PassedByItsSlot { tip } => {
                     Err(DsmError::InvalidState(format!(
-                        "SqliteChainTipStore: a one-step-at-a-time sync joined concurrent steps \
+                        "SqliteChainTipStore: an offline step was already moved past by its slot, \
                          at {}",
                         crate::util::text_id::encode_base32_crockford(&tip[..4])
                     )))

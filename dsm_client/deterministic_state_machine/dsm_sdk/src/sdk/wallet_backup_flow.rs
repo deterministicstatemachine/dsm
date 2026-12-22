@@ -97,6 +97,7 @@ pub const BACKUP_TABLES: &[&str] = &[
     "cert_resync_state",
     "counterparty_canonical_heads",
     "relationship_passed_tips",
+    "relationship_open_steps",
     "peer_offline_account",
     "peer_ek_step",
     "acceptance_fold_journal",
@@ -325,12 +326,11 @@ impl<'a> Reader<'a> {
 
 // ── taking and installing ───────────────────────────────────────────────────
 
-/// A journal row a backup carries: one still in flight (prepared, applied,
-/// or awaiting the sender's finality), or one at or after its contact's
+/// A journal row a backup carries: one still in flight (prepared or
+/// applied), or one at or after its contact's
 /// latest accepted step. Earlier steps are history the relationship has moved
 /// past: nothing a restored wallet does with that contact reads them.
 const KEPT_JOURNAL: &str = "(j.status IN ('prepared', 'applied') \
-     OR (j.status != 'rejected' AND j.peer_finalized = 0) \
      OR j.rowid >= COALESCE((SELECT MAX(l.rowid) FROM acceptance_fold_journal l \
                               WHERE l.relationship_key = j.relationship_key \
                                 AND l.status != 'rejected'), 0))";

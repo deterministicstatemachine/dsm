@@ -499,14 +499,6 @@ pub(crate) async fn cycle_after(before: u64, limit: std::time::Duration) {
     }
 }
 
-/// A poller cycle completes, as the poller's own does, for a test that waits
-/// on one while the harness holds the poller off.
-#[cfg(test)]
-pub(crate) fn complete_cycle_for_test() {
-    CYCLES_COMPLETED.fetch_add(1, Ordering::SeqCst);
-    CYCLE_DONE.notify_waiters();
-}
-
 /// Whether the poller has been told to stop.
 pub(crate) fn poller_stopping() -> bool {
     POLLER_STOP.load(Ordering::SeqCst)
@@ -536,21 +528,16 @@ pub fn has_pending_settlement_work() -> anyhow::Result<bool> {
     if crate::storage::client_db::has_outstanding_cert_resync()? {
         return Ok(true);
     }
-    // Finality barrier: a sender whose certificate has not reached quorum must
-    // keep sweeping; a recipient still awaiting a certificate must keep
-    // polling — a backgrounded device would otherwise never be released.
-    if !crate::storage::client_db::finalization_checkpoint_pending_sender_outbox()?.is_empty() {
-        return Ok(true);
-    }
-    if crate::storage::client_db::any_relationship_awaits_peer_finalization()? {
-        return Ok(true);
-    }
     // A received transfer staged and held (its payer's carry not yet
     // published, say) is retried by the next sync, and nothing arrives in
     // this device's inbox when the payer publishes: the poller keeps the
     // settlement cadence while one is in flight.
     let held = !crate::storage::client_db::recipient_staging::pairs_in_flight()?.is_empty();
-    Ok(held || !crate::storage::client_db::pending_outbound_replies()?.is_empty())
+    Ok(held
+        || !crate::storage::client_db::pending_outbound_replies(
+            crate::storage::client_db::RepliesOf::RelationshipSteps,
+        )?
+        .is_empty())
 }
 
 /// What the poller does when the app leaves the screen.

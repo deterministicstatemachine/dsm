@@ -744,6 +744,60 @@ pub fn held_ek_step(signer_devid: &[u8; 32], step_addr: &[u8; 32]) -> Result<Opt
         .optional()?)
 }
 
+/// The key the step at `step_addr` certified, when this device recorded it in
+/// `signer_devid`'s chain on `rel_key`.
+pub fn ek_step_key(
+    rel_key: &[u8; 32],
+    signer_devid: &[u8; 32],
+    step_addr: &[u8; 32],
+) -> Result<Option<Vec<u8>>> {
+    let binding = get_connection()?;
+    let conn = binding
+        .lock()
+        .map_err(|e| anyhow!("the client database connection is poisoned: {e}"))?;
+    Ok(conn
+        .query_row(
+            "SELECT ek_pk FROM ek_cert_step_chain
+             WHERE rel_key = ?1 AND signer_devid = ?2 AND step_addr = ?3",
+            params![
+                rel_key.as_slice(),
+                signer_devid.as_slice(),
+                step_addr.as_slice()
+            ],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// The recorded step of `signer_devid`'s chain on `rel_key` that certified
+/// `ek_pk`: its address, and the key of the step recorded before it (none for
+/// the chain's first, which the signer's AK certifies).
+pub fn recorded_ek_step(
+    rel_key: &[u8; 32],
+    signer_devid: &[u8; 32],
+    ek_pk: &[u8],
+) -> Result<Option<([u8; 32], Option<Vec<u8>>)>> {
+    let Some(addr) = recorded_ek_step_addr(rel_key, signer_devid, ek_pk)? else {
+        return Ok(None);
+    };
+    let binding = get_connection()?;
+    let conn = binding
+        .lock()
+        .map_err(|e| anyhow!("the client database connection is poisoned: {e}"))?;
+    let before = conn
+        .query_row(
+            "SELECT ek_pk FROM ek_cert_step_chain
+             WHERE rel_key = ?1 AND signer_devid = ?2 AND step_ordinal <
+                   (SELECT step_ordinal FROM ek_cert_step_chain
+                    WHERE rel_key = ?1 AND signer_devid = ?2 AND step_addr = ?3)
+             ORDER BY step_ordinal DESC LIMIT 1",
+            params![rel_key.as_slice(), signer_devid.as_slice(), addr.as_slice()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(Some((addr, before)))
+}
+
 /// The ordinal of the recorded step object `step_addr` in `signer_devid`'s
 /// chain on `rel_key`, if recorded.
 fn recorded_ek_step_ordinal_with_conn(

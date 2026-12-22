@@ -36,7 +36,7 @@ use crate::common::domain_tags::{
     TAG_DSM_B0X_ARTIFACT_SUBMISSION_ID, TAG_DSM_B0X_CERTRESYNC_MESSAGE_ID, TAG_DSM_B0X_D,
     TAG_DSM_B0X_ENVELOPE_CONTENT, TAG_DSM_B0X_G, TAG_DSM_B0X_LOCKED, TAG_DSM_B0X_REPLY_MESSAGE_ID,
     TAG_DSM_B0X_ROUTE, TAG_DSM_B0X_SUBMISSION_ID, TAG_DSM_B0X_T, TAG_DSM_RECEIPT_EVIDENCE_A,
-    TAG_DSM_RECEIPT_EVIDENCE_B, TAG_DSM_RELATIONSHIP_FINALIZED_ARTIFACT,
+    TAG_DSM_RECEIPT_EVIDENCE_B,
 };
 use crate::crypto::blake3::{domain_hash_bytes, dsm_domain_hasher};
 use crate::crypto::domain::TaggedHashDomain;
@@ -153,8 +153,6 @@ pub enum ArtifactRole {
     EvidenceA,
     /// The B side's countersign delta, `ReceiptCountersignB`.
     CountersignB,
-    /// The sender's `RelationshipFinalizedV1` certificate.
-    RelationshipFinalized,
 }
 
 impl ArtifactRole {
@@ -171,7 +169,6 @@ impl ArtifactRole {
         let tag = match self {
             ArtifactRole::EvidenceA => TAG_DSM_RECEIPT_EVIDENCE_A,
             ArtifactRole::CountersignB => TAG_DSM_RECEIPT_EVIDENCE_B,
-            ArtifactRole::RelationshipFinalized => TAG_DSM_RELATIONSHIP_FINALIZED_ARTIFACT,
         };
         domain_hash_bytes(tag, full_wire_bytes)
     }
@@ -428,11 +425,6 @@ mod tests {
                 "ECARP8RJXY26BR61BMBS8QNBNERBN3A9V1RVVBKJ0JEEG0A3NW1G",
                 "WKSC48BR2N6S9CPYD1NBE3BYQR",
             ),
-            (
-                ArtifactRole::RelationshipFinalized,
-                "W95RT1EWCCFDA2PJR2D2DQAQAZJFABSTXPP68GFARSZ5QPBBN16G",
-                "2WTFRHHVYZTKX4P35D6DT77ZF8",
-            ),
         ] {
             let content = role.content_digest(&payload);
             assert_eq!(encode_base32_crockford(&content), digest, "{role:?}");
@@ -465,11 +457,7 @@ mod tests {
         let honest = vec![0x11u8; 512];
         let mut substituted = honest.clone();
         substituted[400] ^= 0x01;
-        for role in [
-            ArtifactRole::EvidenceA,
-            ArtifactRole::CountersignB,
-            ArtifactRole::RelationshipFinalized,
-        ] {
+        for role in [ArtifactRole::EvidenceA, ArtifactRole::CountersignB] {
             let (a, b) = (
                 role.content_digest(&honest),
                 role.content_digest(&substituted),
@@ -504,13 +492,10 @@ mod tests {
         let transfer_id = submission_id(&commitment);
         let a_digest = ArtifactRole::EvidenceA.content_digest(&payload);
         let b_digest = ArtifactRole::CountersignB.content_digest(&payload);
-        let f_digest = ArtifactRole::RelationshipFinalized.content_digest(&payload);
         let a_id = artifact_submission_id(&a_digest);
         let b_id = artifact_submission_id(&b_digest);
 
         assert_ne!(a_digest, b_digest, "role must separate the content address");
-        assert_ne!(a_digest, f_digest, "role must separate the content address");
-        assert_ne!(b_digest, f_digest, "role must separate the content address");
         assert_ne!(a_id, b_id, "role separation must reach the submission id");
         assert_ne!(
             a_id, transfer_id,

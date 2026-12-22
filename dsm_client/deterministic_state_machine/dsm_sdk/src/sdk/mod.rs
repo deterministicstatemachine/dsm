@@ -37,7 +37,9 @@ pub mod native_reserve;
 pub mod origin_cell_flow; // offline origin cells (DSM Amendment A39)
 pub mod outcome_programs;
 pub mod payer_carries; // a payer's carries, read before its step is accepted (DSM Amendment A47)
+pub mod payment_adjacency; // the acceptances a payment opens with, by reference
 pub mod payment_finalization; // an admitted payment installed once (DSM Amendment A45)
+pub(crate) mod relationship_slot; // the order of a relationship's steps, on the nodes
 pub mod runtime_config;
 pub mod sdk_context;
 pub mod wallet_backup_flow; // a wallet's sealed backups (DSM Amendment A40) // a wallet's head leaves, sealed beside its carry, and the restore from them (DSM Amendment A49)

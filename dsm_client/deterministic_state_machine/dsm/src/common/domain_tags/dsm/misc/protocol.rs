@@ -181,14 +181,6 @@ pub const TAG_DSM_RECEIPT_EVIDENCE_B: TaggedHashDomain<'static> =
 /// `sig_b` authenticates the pair the sender pins as the peer's head.
 pub const TAG_DSM_RECEIPT_B_CANONICAL: TaggedHashDomain<'static> =
     crate::tagged_domain!(b"DSM/receipt-b-canonical/v1");
-/// Signing target of a `RelationshipFinalizedV1` certificate: the canonical
-/// concatenation of its seven 32-byte fields.
-pub const TAG_DSM_RELATIONSHIP_FINALIZED: TaggedHashDomain<'static> =
-    crate::tagged_domain!(b"DSM/relationship-finalized/v1");
-/// Content address of a frozen `RelationshipFinalizedV1` artifact (role-separated
-/// like the evidence tags above).
-pub const TAG_DSM_RELATIONSHIP_FINALIZED_ARTIFACT: TaggedHashDomain<'static> =
-    crate::tagged_domain!(b"DSM/relationship-finalized-artifact/v1");
 /// One relationship instance: the relationship key and the tip its ESTABLISH
 /// step reached (DSM Amendment A34).
 pub const TAG_DSM_RELATIONSHIP_INSTANCE: TaggedHashDomain<'static> =

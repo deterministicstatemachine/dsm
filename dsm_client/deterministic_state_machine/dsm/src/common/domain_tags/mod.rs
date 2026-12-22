@@ -206,8 +206,9 @@ mod tests {
     // moving into Core (§6.119; the SDK declared them inline).
     // +2 with the restart request and done statements of a certificate
     // restart (DSM Amendment A20).
-    // +1 with the join of two online transfers that cross (owner ruling,
-    // 2026-10-29: "both settle"): `DSM/relationship-join/v1`.
+    // +1 with the slot that orders a relationship's online steps (owner,
+    // 2026-12-21): `DSM/relationship-slot/v1`, in the place of the join of
+    // two transfers that cross, which it leaves nothing to do.
     // +2 with what an offline account holds received (owner, 2026-11-07: an
     // offline payment needs a board on both sides): its key and its value.
     // +6 with a relationship's write grants (DSM Amendment A34): the instance,
@@ -243,7 +244,10 @@ mod tests {
     // its seed.
     // +1 with a value in parts (storage spec §6 rule 8, SoFi Amendment S45):
     // the address a shared run of a cell's value is kept at.
-    const EXPECTED_TAG_COUNT: usize = 457;
+    // -4 with a payment final at its sender once delivered (DSM Amendment
+    // A51): the recipient's economic release and the finality certificate,
+    // each with its signing or statement domain and its artifact domain.
+    const EXPECTED_TAG_COUNT: usize = 453;
 
     /// Scan the crate source for every declared domain-tag constant.
     ///
@@ -381,6 +385,11 @@ mod tests {
             "DSM/wallet-backup/seed/v1",
             "DSM/sofi/trader-precommit-sign/v1",
             "DSM/sofi/resolution-claim-sign/v1",
+            "DSM/recipient-economic-release-sign/v1",
+            "DSM/recipient-economic-release/v1",
+            "DSM/relationship-finalized/v1",
+            "DSM/relationship-finalized-artifact/v1",
+            "DSM/relationship-join/v1",
         ];
         for tag in all_tags() {
             assert!(

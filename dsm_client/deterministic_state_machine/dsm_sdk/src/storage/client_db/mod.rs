@@ -55,6 +55,7 @@ pub mod recipient_receipt_fold;
 pub mod recipient_staging;
 pub mod recovery;
 pub mod relationship_lifecycle;
+pub(crate) mod relationship_slots; // the counterparty's steps moved past before they were read
 pub mod relationship_write_authorization;
 pub mod route_writes;
 pub mod sender_outbox;
@@ -178,6 +179,18 @@ pub(crate) fn copy_test_database_to_slot(slot: &'static str) -> Result<()> {
     let arc = get_connection()?;
     let conn = arc.lock().map_err(|e| anyhow!("DB lock poisoned: {e}"))?;
     conn.execute("VACUUM INTO ?1", [target.to_string_lossy().as_ref()])?;
+    // The device's proofs are its own files beside the database: the copy of
+    // a device holds them too, or it could prove no step past its first.
+    #[cfg(feature = "econ-proof")]
+    {
+        use crate::sdk::econ_proof::store::DB_FILE as PROOFS;
+        let held = device_file_path(PROOFS)?;
+        if held.exists() {
+            let copied = base.join(format!("{gen}_{slot}_{PROOFS}"));
+            Connection::open(&held)?
+                .execute("VACUUM INTO ?1", [copied.to_string_lossy().as_ref()])?;
+        }
+    }
     Ok(())
 }
 
@@ -1297,19 +1310,8 @@ fn create_schema(conn: &Connection) -> Result<()> {
             -- it (B-canonical target); the sender pins the child as B's head.
             applied_parent_tip_b         BLOB NOT NULL,
             applied_child_tip_b          BLOB NOT NULL,
-            -- The exact signed RecipientEconomicReleaseV1 wire bytes, frozen
-            -- in the SAME accept transaction (3.5b PR4). The B->A reply
-            -- carries THIS; bare sig_b cannot finalize the sender.
-            release_bytes                BLOB,
-            -- 1 for a transfer, whose reply needs the release; 0 for a
-            -- relationship step (DSM Amendment A33), whose reply carries none.
+            -- 1 for a transfer; 0 for a relationship step (DSM Amendment A33).
             moves_value                  INTEGER NOT NULL CHECK (moves_value IN (0, 1)),
-            -- Finality barrier (recipient gate): 1 once the SENDER's verified
-            -- RelationshipFinalizedV1 for this transition landed. Only the
-            -- certificate handler flips it. While any non-rejected row on a
-            -- relationship is 0, this device may not originate on it.
-            peer_finalized               INTEGER NOT NULL DEFAULT 0
-                                         CHECK(peer_finalized IN (0, 1)),
             status                       TEXT NOT NULL,
             PRIMARY KEY (relationship_key, parent_tip)
         );
@@ -1540,16 +1542,15 @@ fn create_schema(conn: &Connection) -> Result<()> {
             submission_id       TEXT NOT NULL,   -- deterministic; the node message_id
             envelope_bytes      BLOB NOT NULL,   -- exact submitted bytes; retry replays these
             content_digest      BLOB NOT NULL,   -- role-domain-separated address of the payload
-            -- Frozen route for artifacts that do NOT ride the owning outbox's
-            -- route (the finality certificate goes to the RECIPIENT's route);
-            -- NULL ⇒ the owning outbox route.
+            -- Frozen route for an artifact that does NOT ride the owning
+            -- outbox's route; NULL ⇒ the owning outbox route.
             routing_address     TEXT,
             PRIMARY KEY (relationship_key, canonical_parent, proposal_nonce, role),
             UNIQUE (submission_id),
             FOREIGN KEY (relationship_key, canonical_parent, proposal_nonce)
                 REFERENCES sender_outbox(relationship_key, canonical_parent, proposal_nonce)
                 ON DELETE CASCADE,
-            CHECK (role IN ('evidence_a', 'countersign_b', 'relationship_finalized'))
+            CHECK (role IN ('evidence_a', 'countersign_b'))
         );
 
         -- ADR 0003 step 3: the recipient's durable staging area. Only the
@@ -1615,10 +1616,6 @@ fn create_schema(conn: &Connection) -> Result<()> {
             counterparty_device_id BLOB NOT NULL,
             child_tip              BLOB NOT NULL,
             receipt_bytes          BLOB NOT NULL,
-            -- The signed RecipientEconomicReleaseV1 wire bytes, frozen in
-            -- the accept transaction. The sender finalizes on the RELEASE,
-            -- not on bare sig_b.
-            release_bytes          BLOB,
             -- HELD (1) until ECON_ADMITTED: the terminal admission
             -- transaction promotes held rows to deliverable atomically.
             held                   INTEGER NOT NULL DEFAULT 0,
@@ -1791,6 +1788,16 @@ fn create_schema(conn: &Connection) -> Result<()> {
             counterparty_device_id BLOB NOT NULL,
             tip                    BLOB NOT NULL,
             PRIMARY KEY (counterparty_device_id, tip)
+        );
+
+        -- The counterparty's steps this device moved past by their slot,
+        -- before it read them (`relationship_slots`).
+        CREATE TABLE IF NOT EXISTS relationship_open_steps(
+            counterparty_device_id BLOB NOT NULL,
+            parent_tip             BLOB NOT NULL,
+            child_tip              BLOB NOT NULL,
+            taken_in               INTEGER NOT NULL,
+            PRIMARY KEY (counterparty_device_id, parent_tip)
         );
 
         CREATE TABLE IF NOT EXISTS transactions(
@@ -2402,7 +2409,6 @@ mod tests {
             counterparty_device_id: device_id,
             expected_parent_tip: target_tip,
             target_tip,
-            crossing: bilateral_tip_sync::CrossingSteps::Refuse,
         };
         bilateral_tip_sync::sync_bilateral_tips_atomically(&request).expect("sync should succeed");
 
@@ -2661,7 +2667,6 @@ mod tests {
             counterparty_device_id: device_id,
             expected_parent_tip: parent_tip,
             target_tip: new_tip,
-            crossing: bilateral_tip_sync::CrossingSteps::Refuse,
         };
         let outcome = bilateral_tip_sync::sync_bilateral_tips_atomically(&request)
             .expect("sync should succeed");
@@ -2699,7 +2704,6 @@ mod tests {
             counterparty_device_id: device_id,
             expected_parent_tip: target_tip,
             target_tip,
-            crossing: bilateral_tip_sync::CrossingSteps::Refuse,
         };
         let outcome = bilateral_tip_sync::sync_bilateral_tips_atomically(&request)
             .expect("sync should succeed");
@@ -2735,7 +2739,6 @@ mod tests {
             counterparty_device_id: device_id,
             expected_parent_tip: tip,
             target_tip: tip,
-            crossing: bilateral_tip_sync::CrossingSteps::Refuse,
         };
         let outcome = bilateral_tip_sync::sync_bilateral_tips_atomically(&request)
             .expect("sync should succeed");
@@ -2765,7 +2768,6 @@ mod tests {
             counterparty_device_id: device_id,
             expected_parent_tip: wrong_parent,
             target_tip: new_tip,
-            crossing: bilateral_tip_sync::CrossingSteps::Refuse,
         };
         let outcome = bilateral_tip_sync::sync_bilateral_tips_atomically(&request)
             .expect("sync should not error");
@@ -2807,7 +2809,6 @@ mod tests {
             counterparty_device_id: device_id,
             expected_parent_tip: parent_tip,
             target_tip: next_tip,
-            crossing: bilateral_tip_sync::CrossingSteps::Refuse,
         };
         let outcome = bilateral_tip_sync::sync_bilateral_tips_atomically(&request)
             .expect("sync should succeed");
@@ -3234,7 +3235,6 @@ mod tests {
             counterparty_device_id: device_id,
             expected_parent_tip: tip_a,
             target_tip: tip_b,
-            crossing: bilateral_tip_sync::CrossingSteps::Refuse,
         };
         bilateral_tip_sync::sync_bilateral_tips_atomically(&req1).expect("advance A→B");
         assert_eq!(
@@ -3251,7 +3251,6 @@ mod tests {
             counterparty_device_id: device_id,
             expected_parent_tip: tip_b,
             target_tip: tip_c,
-            crossing: bilateral_tip_sync::CrossingSteps::Refuse,
         };
         bilateral_tip_sync::sync_bilateral_tips_atomically(&req2).expect("advance B→C");
         assert_eq!(

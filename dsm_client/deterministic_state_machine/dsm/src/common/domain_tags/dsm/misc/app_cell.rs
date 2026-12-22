@@ -24,6 +24,9 @@ pub const TAG_DSM_APP_WRITE: TaggedHashDomain<'static> = crate::tagged_domain!(b
 /// `step = H(tag ‖ K_app ‖ occupant bytes)` — what the next cell's name
 /// commits of this cell and the write that holds it.
 pub const TAG_DSM_APP_STEP: TaggedHashDomain<'static> = crate::tagged_domain!(b"DSM/app/step/v1");
+/// The application whose cells are the slots of a relationship's steps.
+pub const TAG_DSM_RELATIONSHIP_SLOT: TaggedHashDomain<'static> =
+    crate::tagged_domain!(b"DSM/relationship-slot/v1");
 
 #[cfg(test)]
 pub(crate) const APP_CELL_TAGS: &[TaggedHashDomain<'static>] = &[
@@ -32,4 +35,5 @@ pub(crate) const APP_CELL_TAGS: &[TaggedHashDomain<'static>] = &[
     TAG_DSM_APP_CELL_SEED,
     TAG_DSM_APP_WRITE,
     TAG_DSM_APP_STEP,
+    TAG_DSM_RELATIONSHIP_SLOT,
 ];

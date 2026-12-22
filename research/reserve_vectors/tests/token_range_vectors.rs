@@ -1405,7 +1405,6 @@ fn acceptance_bundle(
         ek_pk_b: ek_b.public_key.clone(),
         b_parent_tip: b_pair.0.to_vec(),
         b_child_tip: b_pair.1.to_vec(),
-        recipient_economic_release_addr: Vec::new(),
     };
     Ok(proto::PeerTransferAcceptanceEvidenceV1 {
         transfer_request_bytes: request.encode_to_vec(),

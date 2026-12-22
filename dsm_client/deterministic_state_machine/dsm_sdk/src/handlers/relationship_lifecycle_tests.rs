@@ -69,18 +69,26 @@ async fn a_send_before_the_other_side_adds_is_refused_and_nothing_leaves() {
         .expect("a refused send carries its reason");
     assert!(why.contains("not send-ready"), "{why}");
     assert_eq!(p.a.era_balance(), before, "nothing was debited");
-    // No transfer was proposed: the only step in flight on the relationship,
-    // if any, is the maker's establishment.
+    // No transfer was proposed: the only step this device made on the
+    // relationship, if any, is the maker's establishment.
     p.a.enter();
-    let proposal = client_db::get_unfinalized_proposal_for_relationship(&p.a.rel_key_with(&c))
-        .expect("the proposals");
-    match proposal {
-        Some(step) => assert!(
-            step.is_lifecycle_step(),
-            "a transfer was proposed: {step:?}"
-        ),
-        None => assert!(!a_makes, "the maker's establishment is not in flight"),
-    }
+    let rel = p.a.rel_key_with(&c);
+    let made: Vec<_> = [
+        client_db::get_unfinalized_proposal_for_relationship(&rel).expect("the proposals"),
+        client_db::get_finalized_proposal_for_relationship(&rel).expect("the proposals"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    assert!(
+        made.iter().all(|step| step.is_lifecycle_step()),
+        "a transfer was proposed: {made:?}"
+    );
+    assert_eq!(
+        !made.is_empty(),
+        a_makes,
+        "the maker's establishment is made"
+    );
 }
 
 /// Both sides adding each other establishes the relationship: the maker's
@@ -179,6 +187,88 @@ async fn an_ended_relationship_refuses_sends_both_ways_and_takes_no_transfer() {
         why.contains("already ended"),
         "a second termination was not refused as final: {why}"
     );
+}
+
+/// A's payment to B is final and first in the relationship's order, and has
+/// not reached B's inbox when B ends the relationship: B is refused, with the
+/// reason, and nothing ends. Once the payment is delivered B is credited, and
+/// the relationship then ends on both sides. (Mutation: end it over a step
+/// still to be read → A is debited and B never credited.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_relationship_is_not_ended_over_a_payment_that_came_first() {
+    let p = Pair::boot(100, 0).await;
+    let (a0, b0) = (p.a.era_balance(), p.b.era_balance());
+    let members = crate::economic_fixtures::canonical_member_ids();
+    p.nodes.refuse_spool_writes(&members).await;
+    let sent = p.a.send(&p.b, 10).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    assert!(p.a.send_left_to_the_redrive(&p.b), "it is not delivered");
+    p.nodes.take_spool_writes(&members).await;
+
+    let end = generated::ContactTerminateRequest {
+        device_id: p.a.device_id.to_vec(),
+    };
+    p.b.enter();
+    let refused = p.b.invoke("contacts.terminate", &end).await;
+    assert!(!refused.success, "B ended it over A's payment");
+    let why = refused
+        .error_message
+        .expect("a refused termination carries its reason");
+    assert!(why.contains("came first"), "{why}");
+    assert_eq!(p.b.relationship_state(&p.a), RelationshipState::Established);
+
+    for _ in 0..3 {
+        p.a.sync().await;
+        p.b.sync().await;
+    }
+    assert_eq!(
+        (p.a.era_balance(), p.b.era_balance()),
+        (a0 - 10, b0 + 10),
+        "the payment that came first is credited"
+    );
+
+    p.b.enter();
+    let ended = p.b.invoke("contacts.terminate", &end).await;
+    assert!(ended.success, "{:?}", ended.error_message);
+    for _ in 0..3 {
+        p.a.sync().await;
+        p.b.sync().await;
+    }
+    assert_eq!(p.a.relationship_state(&p.b), RelationshipState::Ended);
+    assert_eq!(p.b.relationship_state(&p.a), RelationshipState::Ended);
+}
+
+/// The payer ends a relationship whose payment the other side accepted and
+/// never answered with a payment of its own: the acceptance goes ahead of the
+/// reply to the ending, whose key chains to it, and both sides end. (Mutation:
+/// send the reply alone → the payer cannot check it and never ends.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_relationship_ends_after_a_payment_that_was_never_answered() {
+    let p = Pair::boot(100, 0).await;
+    let b0 = p.b.era_balance();
+    let sent = p.a.send(&p.b, 10).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    let took = p.b.sync().await;
+    assert!(took.success, "{:?}", took.errors);
+    assert_eq!(p.b.era_balance(), b0 + 10);
+    p.a.enter();
+    let ended =
+        p.a.invoke(
+            "contacts.terminate",
+            &generated::ContactTerminateRequest {
+                device_id: p.b.device_id.to_vec(),
+            },
+        )
+        .await;
+    assert!(ended.success, "{:?}", ended.error_message);
+    for _ in 0..3 {
+        p.b.sync().await;
+        p.a.sync().await;
+    }
+    assert_eq!(p.b.relationship_state(&p.a), RelationshipState::Ended);
+    assert_eq!(p.a.relationship_state(&p.b), RelationshipState::Ended);
 }
 
 /// A device whose contact never added it back ends the relationship alone:

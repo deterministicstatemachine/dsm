@@ -9153,138 +9153,6 @@ export class PeerTransferAcceptanceEvidenceV1 extends Message<PeerTransferAccept
 }
 
 /**
- * The recipient's post-admission RELEASE — the TRANSPORT-ONLY finalization
- * authority (3.5b PR4; no CCB class). `sig_b` inside the published acceptance
- * bundle is acceptance PROVENANCE and becomes discoverable when the evidence
- * DAG publishes, BEFORE ECON_ADMITTED — so bare sig_b is insufficient to
- * finalize the sender. The release exists only once the recipient's credit is
- * admitted into validated R_econ: it is constructed and frozen in the accept
- * transaction (every field is an output of the build), HELD, and promoted to
- * deliverable in the SAME terminal transaction that records ECON_ADMITTED.
- * Sender finalization requires this release AND an independent read of
- * the recipient's register cell, final by its route chain, at the named position (post-root + manifest
- * address must match) — never the recipient's private "admitted" flag.
- *
- * @generated from message dsm.RecipientEconomicReleaseBodyV1
- */
-export class RecipientEconomicReleaseBodyV1 extends Message<RecipientEconomicReleaseBodyV1> {
-  /**
-   * @generated from field: bytes receipt_commitment = 1;
-   */
-  receiptCommitment = new Uint8Array(0);
-
-  /**
-   * @generated from field: bytes acceptance_evidence_addr = 2;
-   */
-  acceptanceEvidenceAddr = new Uint8Array(0);
-
-  /**
-   * @generated from field: bytes recipient_genesis = 3;
-   */
-  recipientGenesis = new Uint8Array(0);
-
-  /**
-   * @generated from field: bytes recipient_devid = 4;
-   */
-  recipientDevid = new Uint8Array(0);
-
-  /**
-   * @generated from field: uint64 recipient_economic_position = 5;
-   */
-  recipientEconomicPosition = protoInt64.zero;
-
-  /**
-   * @generated from field: bytes post_economic_root = 6;
-   */
-  postEconomicRoot = new Uint8Array(0);
-
-  /**
-   * @generated from field: bytes admission_manifest_addr = 7;
-   */
-  admissionManifestAddr = new Uint8Array(0);
-
-  constructor(data?: PartialMessage<RecipientEconomicReleaseBodyV1>) {
-    super();
-    proto3.util.initPartial(data, this);
-  }
-
-  static readonly runtime: typeof proto3 = proto3;
-  static readonly typeName = "dsm.RecipientEconomicReleaseBodyV1";
-  static readonly fields: FieldList = proto3.util.newFieldList(() => [
-    { no: 1, name: "receipt_commitment", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-    { no: 2, name: "acceptance_evidence_addr", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-    { no: 3, name: "recipient_genesis", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-    { no: 4, name: "recipient_devid", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-    { no: 5, name: "recipient_economic_position", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
-    { no: 6, name: "post_economic_root", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-    { no: 7, name: "admission_manifest_addr", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-  ]);
-
-  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RecipientEconomicReleaseBodyV1 {
-    return new RecipientEconomicReleaseBodyV1().fromBinary(bytes, options);
-  }
-
-  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RecipientEconomicReleaseBodyV1 {
-    return new RecipientEconomicReleaseBodyV1().fromJson(jsonValue, options);
-  }
-
-  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RecipientEconomicReleaseBodyV1 {
-    return new RecipientEconomicReleaseBodyV1().fromJsonString(jsonString, options);
-  }
-
-  static equals(a: RecipientEconomicReleaseBodyV1 | PlainMessage<RecipientEconomicReleaseBodyV1> | undefined, b: RecipientEconomicReleaseBodyV1 | PlainMessage<RecipientEconomicReleaseBodyV1> | undefined): boolean {
-    return proto3.util.equals(RecipientEconomicReleaseBodyV1, a, b);
-  }
-}
-
-/**
- * @generated from message dsm.RecipientEconomicReleaseV1
- */
-export class RecipientEconomicReleaseV1 extends Message<RecipientEconomicReleaseV1> {
-  /**
-   * exact encoded body (sign target)
-   *
-   * @generated from field: bytes body = 1;
-   */
-  body = new Uint8Array(0);
-
-  /**
-   * SPX256f over H(release-sign-tag, body)
-   *
-   * @generated from field: bytes recipient_signature = 2;
-   */
-  recipientSignature = new Uint8Array(0);
-
-  constructor(data?: PartialMessage<RecipientEconomicReleaseV1>) {
-    super();
-    proto3.util.initPartial(data, this);
-  }
-
-  static readonly runtime: typeof proto3 = proto3;
-  static readonly typeName = "dsm.RecipientEconomicReleaseV1";
-  static readonly fields: FieldList = proto3.util.newFieldList(() => [
-    { no: 1, name: "body", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-    { no: 2, name: "recipient_signature", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-  ]);
-
-  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RecipientEconomicReleaseV1 {
-    return new RecipientEconomicReleaseV1().fromBinary(bytes, options);
-  }
-
-  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RecipientEconomicReleaseV1 {
-    return new RecipientEconomicReleaseV1().fromJson(jsonValue, options);
-  }
-
-  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RecipientEconomicReleaseV1 {
-    return new RecipientEconomicReleaseV1().fromJsonString(jsonString, options);
-  }
-
-  static equals(a: RecipientEconomicReleaseV1 | PlainMessage<RecipientEconomicReleaseV1> | undefined, b: RecipientEconomicReleaseV1 | PlainMessage<RecipientEconomicReleaseV1> | undefined): boolean {
-    return proto3.util.equals(RecipientEconomicReleaseV1, a, b);
-  }
-}
-
-/**
  * @generated from message dsm.DsmSuccessorEvidenceV1
  */
 export class DsmSuccessorEvidenceV1 extends Message<DsmSuccessorEvidenceV1> {
@@ -24252,6 +24120,18 @@ export class ReceiptEvidenceA extends Message<ReceiptEvidenceA> {
    */
   fullReceiptBytes = new Uint8Array(0);
 
+  /**
+   * The acceptances this payment opens with, attached by reference (owner,
+   * 2026-12-21: "Attach by reference."): the immutable address, under
+   * DSM/receipt-evidence/B/v1, of each of the payer's B-side countersign
+   * deltas it still owes the payee, sealed for the payee, oldest first. The
+   * payment's key chains to the newest of them. A named object not yet Stored
+   * holds the payment as pending; one that does not open or verify refuses it.
+   *
+   * @generated from field: repeated bytes adjacency_addrs = 4;
+   */
+  adjacencyAddrs: Uint8Array[] = [];
+
   constructor(data?: PartialMessage<ReceiptEvidenceA>) {
     super();
     proto3.util.initPartial(data, this);
@@ -24261,6 +24141,7 @@ export class ReceiptEvidenceA extends Message<ReceiptEvidenceA> {
   static readonly typeName = "dsm.ReceiptEvidenceA";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 3, name: "full_receipt_bytes", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 4, name: "adjacency_addrs", kind: "scalar", T: 12 /* ScalarType.BYTES */, repeated: true },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ReceiptEvidenceA {
@@ -24350,21 +24231,6 @@ export class ReceiptCountersignB extends Message<ReceiptCountersignB> {
    */
   bChildTip = new Uint8Array(0);
 
-  /**
-   * 3.5b PR4: the CONTENT ADDRESS of the recipient's post-admission RELEASE
-   * (namespace DSM/recipient-economic-release/v1; the ~50KB SPHINCS+ release
-   * inline would exceed the reply-envelope cap). The countersign DELTA must
-   * carry it and the sender finalizes only after fetching + verifying the
-   * exact release bytes AND independently validating the registered root the
-   * release names — bare sig_b is acceptance provenance, insufficient to
-   * finalize. Left EMPTY inside acceptance bundles (the provenance object),
-   * which never carry finalization authority. The release object is frozen
-   * in the ADMIT transaction, never earlier.
-   *
-   * @generated from field: bytes recipient_economic_release_addr = 9;
-   */
-  recipientEconomicReleaseAddr = new Uint8Array(0);
-
   constructor(data?: PartialMessage<ReceiptCountersignB>) {
     super();
     proto3.util.initPartial(data, this);
@@ -24380,7 +24246,6 @@ export class ReceiptCountersignB extends Message<ReceiptCountersignB> {
     { no: 5, name: "ek_pk_b", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
     { no: 7, name: "b_parent_tip", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
     { no: 8, name: "b_child_tip", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-    { no: 9, name: "recipient_economic_release_addr", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ReceiptCountersignB {
@@ -24397,102 +24262,6 @@ export class ReceiptCountersignB extends Message<ReceiptCountersignB> {
 
   static equals(a: ReceiptCountersignB | PlainMessage<ReceiptCountersignB> | undefined, b: ReceiptCountersignB | PlainMessage<ReceiptCountersignB> | undefined): boolean {
     return proto3.util.equals(ReceiptCountersignB, a, b);
-  }
-}
-
-/**
- * Bilateral finality certificate (finality barrier). The SENDER issues it after
- * finalizing on the recipient's countersignature: it names the exact
- * transition and both sides' canonical heads for it, signed by the sender's
- * per-step EK for that transition (the same key the recipient chained
- * `ek_pk_a` for). The sender's gate is released only once this artifact
- * is stored (three members return its exact bytes); the recipient's next origination is released only
- * once it verifies it. Method `relationship.finalized.v1`; deterministic id
- * derived from the artifact digest; frozen route = the recipient's route.
- *
- * @generated from message dsm.RelationshipFinalizedV1
- */
-export class RelationshipFinalizedV1 extends Message<RelationshipFinalizedV1> {
-  /**
-   * @generated from field: bytes relationship_key = 1;
-   */
-  relationshipKey = new Uint8Array(0);
-
-  /**
-   * the receipt commitment
-   *
-   * @generated from field: bytes transition_commitment = 2;
-   */
-  transitionCommitment = new Uint8Array(0);
-
-  /**
-   * @generated from field: bytes sender_device_id = 3;
-   */
-  senderDeviceId = new Uint8Array(0);
-
-  /**
-   * @generated from field: bytes recipient_device_id = 4;
-   */
-  recipientDeviceId = new Uint8Array(0);
-
-  /**
-   * the sender's signed child (proposal.canonical_child)
-   *
-   * @generated from field: bytes sender_child_tip_a = 5;
-   */
-  senderChildTipA = new Uint8Array(0);
-
-  /**
-   * the recipient's pair from the delta
-   *
-   * @generated from field: bytes recipient_parent_tip_b = 6;
-   */
-  recipientParentTipB = new Uint8Array(0);
-
-  /**
-   * @generated from field: bytes recipient_child_tip_b = 7;
-   */
-  recipientChildTipB = new Uint8Array(0);
-
-  /**
-   * SPHINCS+ by the sender's per-step EK over the v1 target
-   *
-   * @generated from field: bytes signature_a = 8;
-   */
-  signatureA = new Uint8Array(0);
-
-  constructor(data?: PartialMessage<RelationshipFinalizedV1>) {
-    super();
-    proto3.util.initPartial(data, this);
-  }
-
-  static readonly runtime: typeof proto3 = proto3;
-  static readonly typeName = "dsm.RelationshipFinalizedV1";
-  static readonly fields: FieldList = proto3.util.newFieldList(() => [
-    { no: 1, name: "relationship_key", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-    { no: 2, name: "transition_commitment", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-    { no: 3, name: "sender_device_id", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-    { no: 4, name: "recipient_device_id", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-    { no: 5, name: "sender_child_tip_a", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-    { no: 6, name: "recipient_parent_tip_b", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-    { no: 7, name: "recipient_child_tip_b", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-    { no: 8, name: "signature_a", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
-  ]);
-
-  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): RelationshipFinalizedV1 {
-    return new RelationshipFinalizedV1().fromBinary(bytes, options);
-  }
-
-  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): RelationshipFinalizedV1 {
-    return new RelationshipFinalizedV1().fromJson(jsonValue, options);
-  }
-
-  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): RelationshipFinalizedV1 {
-    return new RelationshipFinalizedV1().fromJsonString(jsonString, options);
-  }
-
-  static equals(a: RelationshipFinalizedV1 | PlainMessage<RelationshipFinalizedV1> | undefined, b: RelationshipFinalizedV1 | PlainMessage<RelationshipFinalizedV1> | undefined): boolean {
-    return proto3.util.equals(RelationshipFinalizedV1, a, b);
   }
 }
 

@@ -464,9 +464,6 @@ pub struct B0xSDK {
     /// sites) stays stable; drained by the sender-finalization path via
     /// [`Self::take_countersign_deltas`].
     pending_countersign_deltas: Vec<CountersignDelta>,
-    /// Finality certificates (`relationship.finalized.v1`) decoded by the most
-    /// recent retrieve, drained by `take_relationship_finalized`.
-    pending_relationship_finalized: Vec<RelationshipFinalizedMessage>,
     /// ADR 0003 A-side evidence halves decoded by the most recent retrieve,
     /// drained by [`Self::take_evidence_artifacts`].
     pending_evidence_artifacts: Vec<EvidenceArtifact>,
@@ -516,7 +513,7 @@ pub(crate) const OFFLINE_BOUNDARY_NOTICE_METHOD: &str = "wallet.offlineBoundaryN
 
 /// Explicit invoke method that marks an ADR 0003 A-side evidence artifact. The
 /// evidence half is structurally distinct from both forward transfers and
-/// replies — discriminated by this exact string, NEVER trial-decoded. The producer (`build_evidence_envelope`) and this
+/// replies — discriminated by this exact string, NEVER trial-decoded. The producer (`evidence_envelope_of`) and this
 /// consumer key off this one constant so they cannot drift apart.
 pub(crate) const RECEIPT_EVIDENCE_A_METHOD: &str = "receipt.evidence.a";
 
@@ -524,10 +521,6 @@ pub(crate) const RECEIPT_EVIDENCE_A_METHOD: &str = "receipt.evidence.a";
 /// return leg. Same discipline: discriminated by this string alone, never
 /// trial-decoded, one constant shared by producer and consumer.
 pub(crate) const RECEIPT_COUNTERSIGN_B_METHOD: &str = "receipt.countersign.b";
-
-/// Explicit invoke method of a `RelationshipFinalizedV1` finality certificate
-/// (finality barrier). Same discipline: discriminated by this string alone.
-pub(crate) const RELATIONSHIP_FINALIZED_METHOD: &str = "relationship.finalized.v1";
 
 /// The invoke method of an online transfer: the one step that moves value.
 pub(crate) const WALLET_SEND_METHOD: &str = "wallet.send";
@@ -574,17 +567,6 @@ pub(crate) fn step_recipient(op: &Operation) -> Result<Vec<u8>, DsmError> {
             ))),
         },
     }
-}
-
-/// One finality certificate as it came off the wire: the node message id it
-/// is held under in the spool, the raw `ArgPack.body` (unvalidated `RelationshipFinalizedV1`),
-/// and the content key of the copy it came in, by which one that never will be
-/// taken is passed over.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RelationshipFinalizedMessage {
-    pub message_id: String,
-    pub body: Vec<u8>,
-    pub copy_key: String,
 }
 
 /// One B-side countersign delta as it came off the wire, kept whole so the
@@ -928,7 +910,6 @@ impl B0xSDK {
             circuit_breaker: CircuitBreaker::new(),
             quorum_k,
             pending_countersign_deltas: Vec::new(),
-            pending_relationship_finalized: Vec::new(),
             pending_evidence_artifacts: Vec::new(),
             pending_cert_resync: Vec::new(),
             pending_offline_boundary_notices: Vec::new(),
@@ -1022,112 +1003,6 @@ impl B0xSDK {
     /// downstream by the proposal's terminal status.
     pub fn take_countersign_deltas(&mut self) -> Vec<CountersignDelta> {
         std::mem::take(&mut self.pending_countersign_deltas)
-    }
-
-    /// Decode a finality certificate from a spooled envelope, discriminated on
-    /// the EXPLICIT invoke method — never trial-decoded. Returns the raw body;
-    /// the strict wire codec and the signature check happen in the recipient's
-    /// certificate handler.
-    pub(crate) fn decode_relationship_finalized(
-        env: &dsm::types::proto::Envelope,
-    ) -> Option<Vec<u8>> {
-        let Some(dsm::types::proto::envelope::Payload::UniversalTx(tx)) = &env.payload else {
-            return None;
-        };
-        for op in &tx.ops {
-            let Some(dsm::types::proto::universal_op::Kind::Invoke(invoke)) = &op.kind else {
-                continue;
-            };
-            if invoke.method != RELATIONSHIP_FINALIZED_METHOD {
-                continue;
-            }
-            let Some(args) = &invoke.args else { continue };
-            return Some(args.body.clone());
-        }
-        None
-    }
-
-    /// Drain the finality certificates decoded by the most recent retrieve.
-    /// Durable idempotency lives in the journal's `peer_finalized` flag.
-    pub fn take_relationship_finalized(&mut self) -> Vec<RelationshipFinalizedMessage> {
-        std::mem::take(&mut self.pending_relationship_finalized)
-    }
-
-    /// Build the `relationship.finalized.v1` envelope for an already-signed
-    /// `RelationshipFinalizedV1` (finality barrier). PURE: every input is a
-    /// parameter, so the bytes are byte-identical on rebuild — though the
-    /// sender never rebuilds; it freezes THESE bytes at finalize and the sweep
-    /// replays them. `message_id` = the artifact submission id (16 bytes
-    /// derived from the certificate digest); `op_id` = the digest itself.
-    /// Refuses at construction if over the node cap.
-    pub(crate) fn build_relationship_finalized_envelope(
-        local_device_id: &[u8; 32],
-        local_genesis: &[u8; 32],
-        certificate_wire: &[u8],
-        certificate_digest: &[u8; 32],
-        message_id_b32: &str,
-    ) -> Result<BuiltEnvelope, DsmError> {
-        use prost::Message as _;
-        let local_device_bytes = local_device_id.to_vec();
-        let msg_id_bytes = crate::util::text_id::decode_base32_crockford(message_id_b32)
-            .filter(|m| m.len() == 16)
-            .ok_or_else(|| {
-                DsmError::invalid_parameter(
-                    "build_relationship_finalized_envelope: message id must be base32(16)",
-                )
-            })?;
-        let invoke = dsm::types::proto::Invoke {
-            program: None,
-            method: RELATIONSHIP_FINALIZED_METHOD.to_string(),
-            args: Some(dsm::types::proto::ArgPack {
-                schema_hash: None,
-                codec: dsm::types::proto::Codec::Proto as i32,
-                body: certificate_wire.to_vec(),
-            }),
-            cosigners: vec![],
-            evidence: None,
-            nonce: None,
-        };
-        let op = dsm::types::proto::UniversalOp {
-            op_id: Some(dsm::types::proto::Hash32 {
-                v: certificate_digest.to_vec(),
-            }),
-            actor: local_device_bytes.clone(),
-            kind: Some(dsm::types::proto::universal_op::Kind::Invoke(invoke)),
-        };
-        let envelope = dsm::types::proto::Envelope {
-            version: 3,
-            headers: Some(dsm::types::proto::Headers {
-                device_id: local_device_bytes,
-                genesis_hash: local_genesis.to_vec(),
-            }),
-            message_id: msg_id_bytes,
-            payload: Some(dsm::types::proto::envelope::Payload::UniversalTx(
-                dsm::types::proto::UniversalTx {
-                    ops: vec![op],
-                    atomic: false,
-                },
-            )),
-        };
-        let mut buf = Vec::with_capacity(envelope.encoded_len());
-        envelope.encode(&mut buf).map_err(|e| {
-            DsmError::internal(
-                format!("finality certificate envelope encode failed: {e}"),
-                None::<std::io::Error>,
-            )
-        })?;
-        if buf.len() >= MAX_B0X_ENVELOPE_BYTES {
-            return Err(DsmError::invalid_parameter(format!(
-                "build_relationship_finalized_envelope: encoded envelope is {} bytes, at or over \
-                 the node's {MAX_B0X_ENVELOPE_BYTES}-byte cap",
-                buf.len()
-            )));
-        }
-        Ok(BuiltEnvelope {
-            bytes: buf,
-            message_id_b32: message_id_b32.to_string(),
-            to_device_id_bytes: Vec::new(),
-        })
     }
 
     /// Decode a cert-resync control message (method + framed body) from a spooled
@@ -1240,7 +1115,7 @@ impl B0xSDK {
     /// was computed over. Nothing A-side rides back; the sender overlays this
     /// onto the receipt it authored and froze. Refuses at construction if the
     /// encoded envelope would not fit under the node cap — the same guard
-    /// `build_evidence_envelope` applies.
+    /// `evidence_envelope_of` applies.
     pub(crate) fn build_countersign_reply_envelope(
         &self,
         local_genesis: &[u8; 32],
@@ -1248,18 +1123,36 @@ impl B0xSDK {
         expected_commitment: &[u8; 32],
         full_countersigned_receipt_bytes: &[u8],
         b_pair: ([u8; 32], [u8; 32]),
-        release_bytes: &[u8],
+    ) -> Result<BuiltEnvelope, DsmError> {
+        Self::countersign_reply_envelope_of(
+            &self.device_id,
+            local_genesis,
+            sender_projection_tip,
+            expected_commitment,
+            full_countersigned_receipt_bytes,
+            b_pair,
+        )
+    }
+
+    /// [`Self::build_countersign_reply_envelope`] for the device `device_id`
+    /// (Base32): the same bytes, with no client.
+    pub(crate) fn countersign_reply_envelope_of(
+        device_id: &str,
+        local_genesis: &[u8; 32],
+        sender_projection_tip: &[u8; 32],
+        expected_commitment: &[u8; 32],
+        full_countersigned_receipt_bytes: &[u8],
+        b_pair: ([u8; 32], [u8; 32]),
     ) -> Result<BuiltEnvelope, DsmError> {
         use prost::Message as _;
 
-        let local_device_bytes =
-            crate::util::text_id::decode_base32_crockford(self.device_id.trim())
-                .filter(|b| b.len() == 32)
-                .ok_or_else(|| {
-                    DsmError::invalid_parameter(
-                        "build_countersign_reply_envelope: local device_id not base32(32)",
-                    )
-                })?;
+        let local_device_bytes = crate::util::text_id::decode_base32_crockford(device_id.trim())
+            .filter(|b| b.len() == 32)
+            .ok_or_else(|| {
+                DsmError::invalid_parameter(
+                    "build_countersign_reply_envelope: local device_id not base32(32)",
+                )
+            })?;
 
         // The stored bytes must be the receipt this reply is for.
         let full = dsm::types::receipt_types::StitchedReceiptV2::from_canonical_protobuf(
@@ -1291,16 +1184,6 @@ impl B0xSDK {
             ek_pk_b: b.ek_pk_b,
             b_parent_tip: b_pair.0.to_vec(),
             b_child_tip: b_pair.1.to_vec(),
-            // 3.5b PR4: the post-admission RELEASE's content address — the
-            // sender fetches the exact bytes re-hash-verified and finalizes
-            // only on them. The reply is only deliverable once ECON_ADMITTED
-            // promoted it, so a delta without a release is not an acceptance
-            // the sender may act on.
-            recipient_economic_release_addr: if release_bytes.is_empty() {
-                Vec::new()
-            } else {
-                dsm::economic::release::recipient_economic_release_addr(release_bytes).to_vec()
-            },
         }
         .encode_to_vec();
         // Content address of the delta itself, role-separated (op_id, as the
@@ -1416,7 +1299,6 @@ impl B0xSDK {
         commitment: &[u8; 32],
         full_countersigned_receipt_bytes: &[u8],
         b_pair: ([u8; 32], [u8; 32]),
-        release_bytes: &[u8],
     ) -> Result<String, DsmError> {
         let routing_key = crate::sdk::spool_write::counterparty_inbox_address(
             sender_device_id,
@@ -1430,7 +1312,6 @@ impl B0xSDK {
             commitment,
             full_countersigned_receipt_bytes,
             b_pair,
-            release_bytes,
         )?;
         self.post_reply_envelope(&routing_key, sender_device_id, &built)
             .await
@@ -1744,44 +1625,46 @@ impl B0xSDK {
         evidence_submission_id: &str,
         evidence_digest: &[u8; 32],
         full_receipt_bytes: &[u8],
+        adjacency_addrs: &[[u8; 32]],
     ) -> Result<BuiltEnvelope, DsmError> {
         // The artifact must be self-consistent before it is frozen.
         let recomputed =
             dsm::crypto::spool_address::ArtifactRole::EvidenceA.content_digest(full_receipt_bytes);
         if &recomputed != evidence_digest {
             return Err(DsmError::internal(
-                "build_evidence_envelope: digest does not match full_receipt_bytes",
+                "evidence_envelope_of: digest does not match full_receipt_bytes",
                 None::<std::io::Error>,
             ));
         }
 
         let self_device_bytes = crate::util::text_id::decode_base32_crockford(device_id)
             .ok_or_else(|| {
-                DsmError::invalid_parameter("build_evidence_envelope: device_id must be base32")
+                DsmError::invalid_parameter("evidence_envelope_of: device_id must be base32")
             })?;
         let recipient_bytes = crate::util::text_id::decode_base32_crockford(recipient_device_id)
             .ok_or_else(|| {
-                DsmError::invalid_parameter("build_evidence_envelope: recipient must be base32")
+                DsmError::invalid_parameter("evidence_envelope_of: recipient must be base32")
             })?;
         let genesis_bytes = crate::util::text_id::decode_base32_crockford(recipient_genesis_hash)
             .ok_or_else(|| {
-            DsmError::invalid_parameter("build_evidence_envelope: recipient genesis must be base32")
+            DsmError::invalid_parameter("evidence_envelope_of: recipient genesis must be base32")
         })?;
         let msg_id_bytes = crate::util::text_id::decode_base32_crockford(evidence_submission_id)
             .ok_or_else(|| {
                 DsmError::invalid_parameter(
-                    "build_evidence_envelope: evidence submission id must be base32",
+                    "evidence_envelope_of: evidence submission id must be base32",
                 )
             })?;
         if msg_id_bytes.len() != 16 {
             return Err(DsmError::invalid_parameter(format!(
-                "build_evidence_envelope: message id must be 16 bytes, got {}",
+                "evidence_envelope_of: message id must be 16 bytes, got {}",
                 msg_id_bytes.len()
             )));
         }
 
         let body = dsm::types::proto::ReceiptEvidenceA {
             full_receipt_bytes: full_receipt_bytes.to_vec(),
+            adjacency_addrs: adjacency_addrs.iter().map(|a| a.to_vec()).collect(),
         };
         let mut body_bytes = Vec::with_capacity(body.encoded_len());
         body.encode(&mut body_bytes).map_err(|e| {
@@ -1836,7 +1719,7 @@ impl B0xSDK {
         if buf.len() >= MAX_B0X_ENVELOPE_BYTES {
             return Err(DsmError::internal(
                 format!(
-                    "build_evidence_envelope: artifact is {} bytes, at or over the storage \
+                    "evidence_envelope_of: artifact is {} bytes, at or over the storage \
                      node's {MAX_B0X_ENVELOPE_BYTES}-byte envelope cap; it could never be \
                      accepted. Split the evidence rather than raising the cap (ADR 0003).",
                     buf.len()
@@ -1846,7 +1729,7 @@ impl B0xSDK {
         }
 
         info!(
-            "build_evidence_envelope: {} bytes ({}% of cap)",
+            "evidence_envelope_of: {} bytes ({}% of cap)",
             buf.len(),
             100 * buf.len() / MAX_B0X_ENVELOPE_BYTES
         );
@@ -1856,25 +1739,6 @@ impl B0xSDK {
             message_id_b32: evidence_submission_id.to_string(),
             to_device_id_bytes: recipient_bytes,
         })
-    }
-
-    /// [`Self::evidence_envelope_of`] for this device.
-    pub(crate) fn build_evidence_envelope(
-        &self,
-        recipient_device_id: &str,
-        recipient_genesis_hash: &str,
-        evidence_submission_id: &str,
-        evidence_digest: &[u8; 32],
-        full_receipt_bytes: &[u8],
-    ) -> Result<BuiltEnvelope, DsmError> {
-        Self::evidence_envelope_of(
-            &self.device_id,
-            recipient_device_id,
-            recipient_genesis_hash,
-            evidence_submission_id,
-            evidence_digest,
-            full_receipt_bytes,
-        )
     }
 
     /// The transfer envelope `device_id` sends for `params`: the one builder
@@ -2164,8 +2028,7 @@ impl B0xSDK {
     ) -> Result<FrozenSendDelivery, DsmError> {
         let route = outbox.routing_address.as_str();
         // Only initial-send artifacts ride the transfer's route. A received
-        // countersign delta or the finality certificate (own route, own
-        // sweep) reaching this primitive is a caller bug — refuse, never
+        // countersign delta reaching this primitive is a caller bug — refuse, never
         // relocate it under a route the node would silently dedup.
         for artifact in artifacts {
             if !crate::storage::client_db::is_initial_send_artifact(artifact.role) {
@@ -2844,20 +2707,6 @@ impl B0xSDK {
                     body,
                     copy_key,
                 });
-                continue;
-            }
-            if let Some(body) = Self::decode_relationship_finalized(&env) {
-                info!(
-                    "📬 finality checkpoint message_id={} ({}B body)",
-                    text_id::encode_base32_crockford(&env.message_id),
-                    body.len()
-                );
-                self.pending_relationship_finalized
-                    .push(RelationshipFinalizedMessage {
-                        message_id: text_id::encode_base32_crockford(&env.message_id),
-                        body,
-                        copy_key,
-                    });
                 continue;
             }
             if let Some(evidence) = Self::decode_receipt_evidence_a(&env) {
@@ -3622,15 +3471,16 @@ mod tests {
         // A receipt larger than the cap on its own.
         let oversized = vec![0xAB; MAX_B0X_ENVELOPE_BYTES + 1];
         let digest = dsm::crypto::spool_address::ArtifactRole::EvidenceA.content_digest(&oversized);
-        let err = sdk
-            .build_evidence_envelope(
-                &crate::util::text_id::encode_base32_crockford(&[0x44u8; 32]),
-                &crate::util::text_id::encode_base32_crockford(&[0x55u8; 32]),
-                &crate::util::text_id::encode_base32_crockford(&[0xEFu8; 16]),
-                &digest,
-                &oversized,
-            )
-            .expect_err("an over-cap artifact must not be constructible");
+        let err = B0xSDK::evidence_envelope_of(
+            &sdk.device_id,
+            &crate::util::text_id::encode_base32_crockford(&[0x44u8; 32]),
+            &crate::util::text_id::encode_base32_crockford(&[0x55u8; 32]),
+            &crate::util::text_id::encode_base32_crockford(&[0xEFu8; 16]),
+            &digest,
+            &oversized,
+            &[],
+        )
+        .expect_err("an over-cap artifact must not be constructible");
         assert!(
             format!("{err:?}").contains("envelope cap"),
             "expected the budget refusal, got: {err:?}"
@@ -3649,15 +3499,16 @@ mod tests {
 
         let receipt = production_sized_receipt_a();
         let wrong_digest = [0x00u8; 32];
-        let err = sdk
-            .build_evidence_envelope(
-                &crate::util::text_id::encode_base32_crockford(&[0x44u8; 32]),
-                &crate::util::text_id::encode_base32_crockford(&[0x55u8; 32]),
-                &crate::util::text_id::encode_base32_crockford(&[0xEFu8; 16]),
-                &wrong_digest,
-                &receipt,
-            )
-            .expect_err("a mismatched digest must be refused");
+        let err = B0xSDK::evidence_envelope_of(
+            &sdk.device_id,
+            &crate::util::text_id::encode_base32_crockford(&[0x44u8; 32]),
+            &crate::util::text_id::encode_base32_crockford(&[0x55u8; 32]),
+            &crate::util::text_id::encode_base32_crockford(&[0xEFu8; 16]),
+            &wrong_digest,
+            &receipt,
+            &[],
+        )
+        .expect_err("a mismatched digest must be refused");
         assert!(
             format!("{err:?}").contains("does not match"),
             "expected the self-consistency refusal, got: {err:?}"
@@ -3674,15 +3525,16 @@ mod tests {
 
         let receipt = production_sized_receipt_a();
         let digest = dsm::crypto::spool_address::ArtifactRole::EvidenceA.content_digest(&receipt);
-        let built = sdk
-            .build_evidence_envelope(
-                &crate::util::text_id::encode_base32_crockford(&[0x44u8; 32]),
-                &crate::util::text_id::encode_base32_crockford(&[0x55u8; 32]),
-                &crate::util::text_id::encode_base32_crockford(&[0xEFu8; 16]),
-                &digest,
-                &receipt,
-            )
-            .expect("evidence envelope");
+        let built = B0xSDK::evidence_envelope_of(
+            &sdk.device_id,
+            &crate::util::text_id::encode_base32_crockford(&[0x44u8; 32]),
+            &crate::util::text_id::encode_base32_crockford(&[0x55u8; 32]),
+            &crate::util::text_id::encode_base32_crockford(&[0xEFu8; 16]),
+            &digest,
+            &receipt,
+            &[],
+        )
+        .expect("evidence envelope");
         report_budget("ADR0003 A-side evidence (built)", built.bytes.len());
         assert!(built.bytes.len() < NODE_MAX_ENVELOPE_BYTES);
 
@@ -3736,12 +3588,14 @@ mod tests {
         let sdk = B0xSDK::new(device_b32, core, fleet.endpoints()).expect("B0xSDK");
         let receipt = production_sized_receipt_a();
         let build = || {
-            sdk.build_evidence_envelope(
+            B0xSDK::evidence_envelope_of(
+                &sdk.device_id,
                 &crate::util::text_id::encode_base32_crockford(&[0x44u8; 32]),
                 &crate::util::text_id::encode_base32_crockford(&[0x55u8; 32]),
                 &crate::util::text_id::encode_base32_crockford(&[0xEFu8; 16]),
                 &d1,
                 &receipt,
+                &[],
             )
             .expect("evidence envelope")
             .bytes
@@ -3834,7 +3688,6 @@ mod tests {
                 &commitment_of(&full),
                 &full,
                 TEST_B_PAIR,
-                &[],
             )
             .expect("real delta builder");
         report_budget("ADR0003 B-side countersign", built.bytes.len());
@@ -3899,7 +3752,6 @@ mod tests {
                 &commitment_of(&full),
                 &full,
                 TEST_B_PAIR,
-                &[],
             )
             .expect("build");
         let env = dsm::types::proto::Envelope::decode(&*built.bytes).expect("Envelope");
@@ -3924,10 +3776,10 @@ mod tests {
         let sdk = test_reply_sdk();
         let c = commitment_of(&full);
         let one = sdk
-            .build_countersign_reply_envelope(&[0x77; 32], &[0x22; 32], &c, &full, TEST_B_PAIR, &[])
+            .build_countersign_reply_envelope(&[0x77; 32], &[0x22; 32], &c, &full, TEST_B_PAIR)
             .expect("one");
         let two = sdk
-            .build_countersign_reply_envelope(&[0x77; 32], &[0x22; 32], &c, &full, TEST_B_PAIR, &[])
+            .build_countersign_reply_envelope(&[0x77; 32], &[0x22; 32], &c, &full, TEST_B_PAIR)
             .expect("two");
         assert_eq!(one.bytes, two.bytes);
         assert_eq!(one.message_id_b32, two.message_id_b32);
@@ -3949,7 +3801,6 @@ mod tests {
                 &commitment_of(&a_only),
                 &a_only,
                 TEST_B_PAIR,
-                &[],
             )
             .expect_err("A-only");
         assert!(
@@ -3966,7 +3817,6 @@ mod tests {
                 &[0x99; 32],
                 &full,
                 TEST_B_PAIR,
-                &[],
             )
             .expect_err("wrong commitment");
         assert!(
@@ -3994,13 +3844,12 @@ mod tests {
                 &commitment_of(&fat),
                 &fat,
                 TEST_B_PAIR,
-                &[],
             )
             .expect_err("over cap");
         assert!(err.to_string().contains("envelope cap"), "{err}");
 
         // Positive control in the same shape.
-        sdk.build_countersign_reply_envelope(&[0x77; 32], &[0x22; 32], &c, &full, TEST_B_PAIR, &[])
+        sdk.build_countersign_reply_envelope(&[0x77; 32], &[0x22; 32], &c, &full, TEST_B_PAIR)
             .expect("the production shape builds");
     }
 

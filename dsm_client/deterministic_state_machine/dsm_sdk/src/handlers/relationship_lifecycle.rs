@@ -217,6 +217,22 @@ impl AppRouterImpl {
             return Err("ParentConsumed: the relationship tip moved before the step".to_string());
         }
 
+        // A step of the other side's came first in the relationship's order and
+        // has not been read here: a payment, already final at its sender. A
+        // relationship takes nothing once it is ending, so it is not ended
+        // over that payment.
+        if step == StepToMake::Terminate
+            && !client_db::relationship_slots::open_step_parents(&counterparty)
+                .map_err(|e| format!("the steps still to read: {e}"))?
+                .is_empty()
+        {
+            return Err(
+                "a payment from this contact came first and is still arriving; end the \
+                 relationship once it is here"
+                    .to_string(),
+            );
+        }
+
         // The operation: an establishment names the counterparty and the
         // tip it is made from; a termination names the two devices.
         let (op, state_while_pending) = match step {
@@ -241,6 +257,28 @@ impl AppRouterImpl {
                 .map_err(|e| format!("self-verifying the step's signature: {e}"))?;
         if !self_verified {
             return Err("the step's signature does not verify".to_string());
+        }
+
+        // A TERMINATE can cross a payment, so it takes its place in the
+        // relationship's order before it is made. An ESTABLISH has one maker
+        // and nothing moves before it: nothing can come first.
+        if step == StepToMake::Terminate {
+            let entropy = self
+                .core_sdk
+                .device_head()
+                .ok_or_else(|| "no device head".to_string())?
+                .derive_transition_entropy(&rel_key, &op);
+            let child =
+                crate::sdk::relationship_slot::reached(&chain_tip_arr, &signing_bytes, &entropy)
+                    .map_err(|e| format!("the tip the step reaches: {e}"))?;
+            crate::sdk::relationship_slot::take_for_step(
+                &spool_set,
+                &counterparty,
+                &chain_tip_arr,
+                &child,
+            )
+            .await
+            .map_err(|e| e.to_string())?;
         }
 
         let to_device_id_str = crate::util::text_id::encode_base32_crockford(&counterparty);
@@ -347,12 +385,27 @@ impl AppRouterImpl {
             crate::sdk::b0x_sdk::seal_for(&counterparty, &submission_id, &envelope_bytes)?;
             let evidence_submission_id =
                 dsm::crypto::spool_address::artifact_submission_id(&evidence_digest);
-            let evidence_envelope = builder.build_evidence_envelope(
+            // The acceptances this step opens with, named by address as a
+            // payment names them: the step's key chains to the newest, and
+            // after an ending no payment follows that could carry them.
+            let from_b32 = crate::util::text_id::encode_base32_crockford(&from_device_id);
+            let adjacency: Vec<[u8; 32]> = crate::sdk::payment_adjacency::owed_to(
+                &counterparty,
+                &from_b32,
+                &local_genesis,
+                &chain_tip_arr,
+            )?
+            .iter()
+            .map(|a| a.addr)
+            .collect();
+            let evidence_envelope = crate::sdk::b0x_sdk::B0xSDK::evidence_envelope_of(
+                &from_b32,
                 &to_device_id_str,
                 &counterparty_genesis_b32,
                 &evidence_submission_id,
                 &evidence_digest,
                 &receipt_commit_bytes,
+                &adjacency,
             )?;
             crate::sdk::b0x_sdk::seal_for(
                 &counterparty,
@@ -478,26 +531,39 @@ impl AppRouterImpl {
         )
         .map_err(|e| format!("spool client: {e}"))?;
         let retry = crate::sdk::b0x_sdk::B0xRetryConfig::default();
-        match b0x
-            .deliver_frozen_logical_send(&outbox, &extra_artifacts, &retry)
-            .await
-        {
-            Ok(_) => {
-                if let Err(e) = client_db::advance_sender_outbox_status_if(
-                    &outbox.relationship_key,
-                    &outbox.canonical_parent,
-                    &outbox.proposal_nonce,
-                    &[client_db::OUTBOX_SUBMITTING],
-                    client_db::OUTBOX_SUBMITTED,
-                ) {
-                    log::error!("[relationship.step] delivered, but not recorded submitted: {e}");
+        let mut opened_with = Vec::new();
+        let delivery =
+            match crate::sdk::payment_adjacency::publish_for(&outbox, &extra_artifacts).await {
+                Ok(published) => {
+                    opened_with = published;
+                    b0x.deliver_frozen_logical_send(&outbox, &extra_artifacts, &retry)
+                        .await
                 }
+                Err(e) => Err(e),
+            };
+        match delivery {
+            Ok(_) => {
+                crate::sdk::payment_adjacency::mark_delivered(&opened_with);
                 if let Err(e) = client_db::mark_sender_proposal_submitted_if_proposed(
                     &proposal.relationship_key,
                     &proposal.canonical_parent,
                     &submission_id,
                 ) {
                     log::error!("[relationship.step] proposal message-id bind failed: {e}");
+                }
+                // Final at its sender once the quorum holds it, as a payment
+                // is; the relationship's lifecycle still moves on the other
+                // device's countersign.
+                match client_db::finalize_on_delivery_atomically(&outbox) {
+                    Ok(client_db::DeliveryFinality::Finalized) => {
+                        log::info!("[relationship.step] delivered to the peer's inbox: final")
+                    }
+                    Ok(client_db::DeliveryFinality::AlreadyFinal) => {
+                        log::info!("[relationship.step] delivered; already final")
+                    }
+                    Err(e) => log::error!(
+                        "[relationship.step] delivered, but not finalized (the sweep retries): {e}"
+                    ),
                 }
                 // The write-key offer an ESTABLISH froze goes with it; one not
                 // delivered now stays owed for the next sync.
@@ -547,15 +613,6 @@ impl AppRouterImpl {
         let sender_b32 = crate::util::text_id::encode_base32_crockford(&sender);
         let rel_key =
             dsm::core::bilateral_transaction_manager::compute_smt_key(&sender, &self_device);
-        let awaits_certificate = client_db::relationship_awaits_peer_finalization(&rel_key)
-            .map_err(|e| format!("barrier read failed: {e}"))?;
-        if awaits_certificate {
-            return Err(
-                "held: a prior acceptance on this relationship awaits the peer's finality \
-                 certificate"
-                    .to_string(),
-            );
-        }
         let (ak_pk, ak_sk) = self
             .wallet
             .ak_keypair_for_cert_chain()
@@ -594,6 +651,7 @@ impl AppRouterImpl {
 
         let rel_lock = rr::relationship_lock(&rel_key);
         let _rel_guard = rel_lock.lock_owned().await;
+        let projection_parent = self.staged_step_parent(&v.pair, &sender).await?;
 
         let (_, stored) = accept_bound_pair(v, |v| {
             let signed_parent = v.receipt.parent_tip;
@@ -605,23 +663,12 @@ impl AppRouterImpl {
                 &transition_entropy,
             )
             .map_err(|e| format!("the signed step's C_pre: {e}"))?;
-            let projection_parent: [u8; 32] = client_db::get_contact_chain_tip(&sender)
-                .map_err(|e| format!("the sender's relationship tip is unreadable: {e}"))?
-                .ok_or_else(|| "the sender is not a contact".to_string())?;
-            let projection_target: [u8; 32] = {
-                let sigma_sym = dsm::core::bilateral_transaction_manager::compute_precommit(
-                    &projection_parent,
-                    &v.canonical_operation_bytes,
-                    &transition_entropy,
-                )
-                .map_err(|e| format!("the projected step's C_pre: {e}"))?;
-                dsm::core::bilateral_transaction_manager::compute_successor_tip(
-                    &projection_parent,
-                    &v.canonical_operation_bytes,
-                    &transition_entropy,
-                    &sigma_sym,
-                )
-            };
+            let projection_target = crate::sdk::relationship_slot::reached(
+                &projection_parent,
+                &v.canonical_operation_bytes,
+                &transition_entropy,
+            )
+            .map_err(|e| format!("the tip the step reaches: {e}"))?;
             // Applying the other side's ESTABLISH opens the instance at the
             // tip it reaches: this device's own write key for it is offered
             // from here, frozen with the apply (DSM Amendment A34).
@@ -688,7 +735,7 @@ impl AppRouterImpl {
                                 rel_key,
                                 signed_parent,
                                 (projection_parent, projection_target),
-                                None,
+                                rr::AcceptedStep::RelationshipStep,
                             ),
                         )
                         .map_err(|e| internal("acceptance journal insert", e))?;

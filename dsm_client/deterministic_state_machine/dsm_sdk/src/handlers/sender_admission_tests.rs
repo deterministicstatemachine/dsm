@@ -1123,20 +1123,17 @@ async fn a_transfer_its_policy_refuses_is_refused_before_the_senders_register_is
         "the pair binds"
     );
 
+    let tip_at_b = p.b.tip_with(&p.a);
     for node in &p.nodes.nodes {
         node.forget_requests();
     }
     let synced = p.b.sync().await;
-    for node in &p.nodes.nodes {
-        for request in node.requests() {
-            assert!(
-                !request.starts_with("GET /api/v2/cell/"),
-                "{} was asked for a cell while B refused a transfer it holds the policy for: \
-                 {request}",
-                node.member_id
-            );
-        }
-    }
+    assert_eq!(
+        p.cells_read_besides_slots(&[tip_at_b, p.b.tip_with(&p.a)]),
+        Vec::<String>::new(),
+        "a member was asked for a cell while B refused a transfer it holds the policy for"
+    );
+    p.b.enter();
     assert!(
         synced
             .errors
@@ -1362,20 +1359,17 @@ async fn a_transfer_on_a_fork_of_the_senders_chain_is_refused_before_the_senders
         "the pair binds: {pairs:?}"
     );
 
+    let tip_at_b = p.b.tip_with(&p.a);
     for node in &p.nodes.nodes {
         node.forget_requests();
     }
     let synced = p.b.sync().await;
-    for node in &p.nodes.nodes {
-        for request in node.requests() {
-            assert!(
-                !request.starts_with("GET /api/v2/cell/"),
-                "{} was asked for a cell while B refused a fork of the head it pinned: \
-                 {request}",
-                node.member_id
-            );
-        }
-    }
+    assert_eq!(
+        p.cells_read_besides_slots(&[tip_at_b, p.b.tip_with(&p.a)]),
+        Vec::<String>::new(),
+        "a member was asked for a cell while B refused a fork of the head it pinned"
+    );
+    p.b.enter();
     assert!(
         synced
             .errors
@@ -1754,11 +1748,11 @@ async fn a_finish_validates_only_the_successor_evidence_its_admission_froze() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_stale_resume_returns_the_admitted_outcome_and_leaves_a_newer_admission_alone() {
-    let mut p = Pair::boot(100, 0).await;
+    let p = Pair::boot(100, 0).await;
     let down = economic_fixtures::members_to_break_quorum();
 
     // An admission held at position 2, then finished by a resume.
-    p.nodes.take_down(&down).await;
+    p.nodes.refuse_all_cell_writes(&down).await;
     let first = p.a.send(&p.b, 10).await;
     let said = crate::test_support::two_device::committed_send_message(&first);
     assert!(
@@ -1773,7 +1767,7 @@ async fn a_stale_resume_returns_the_admitted_outcome_and_leaves_a_newer_admissio
         .pending_economic_admission()
         .cloned()
         .expect("the first admission rides the head");
-    p.nodes.bring_up(&down).await;
+    p.nodes.take_all_cell_writes(&down).await;
     let first = resume_pending_admission(&core, NETWORK, stale.clone())
         .await
         .expect("the resume finishes the held admission");
@@ -1802,7 +1796,7 @@ async fn a_stale_resume_returns_the_admitted_outcome_and_leaves_a_newer_admissio
     assert!(released.success, "{:?}", released.errors);
 
     // A NEWER admission held at position 3.
-    p.nodes.take_down(&down).await;
+    p.nodes.refuse_all_cell_writes(&down).await;
     let held_again = p.a.send(&p.b, 5).await;
     let msg = crate::test_support::two_device::committed_send_message(&held_again);
     assert!(
@@ -1840,7 +1834,7 @@ async fn a_stale_resume_returns_the_admitted_outcome_and_leaves_a_newer_admissio
         2,
         "the admitted coordinate did not move"
     );
-    p.nodes.bring_up(&down).await;
+    p.nodes.take_all_cell_writes(&down).await;
 }
 
 /// Correction A end to end, under DSM Amendment A45 (owner, 2026-12-07): a
@@ -1857,10 +1851,10 @@ async fn a_failed_finish_holds_the_outbox_and_resume_completes_the_same_admissio
     let rel = p.a.rel_key_with(&p.b);
     let spooled_before = fleet_spool_count(&p).await;
 
-    // Losing n − q + 1 members makes evidence publication impossible, so
+    // With n − q + 1 members taking no register entry, no position links, so
     // finish_admission dies AFTER the staged commit.
     let down = economic_fixtures::members_to_break_quorum();
-    p.nodes.take_down(&down).await;
+    p.nodes.refuse_all_cell_writes(&down).await;
     let held = p.a.send(&p.b, 10).await;
     let msg = crate::test_support::two_device::committed_send_message(&held);
     assert!(
@@ -1893,6 +1887,7 @@ async fn a_failed_finish_holds_the_outbox_and_resume_completes_the_same_admissio
 
     // THE RACE (correction A's control): run the resubmit sweep in the held
     // window — it must not see the row, so nothing reaches any node.
+    p.nodes.take_down(&down).await;
     let swept = p.a.sync().await;
     assert_incomplete(&swept);
     assert_eq!(
@@ -1912,6 +1907,7 @@ async fn a_failed_finish_holds_the_outbox_and_resume_completes_the_same_admissio
     // Recovery: the fleet serves again; finish the SAME admission from frozen
     // state.
     p.nodes.bring_up(&down).await;
+    p.nodes.take_all_cell_writes(&down).await;
     resume_pending_admission(&core, NETWORK, pending.clone())
         .await
         .expect("resume completes the same admission");
@@ -2002,7 +1998,7 @@ async fn a_staged_payment_survives_a_failed_resume_and_a_restart_and_is_finalize
     let rel = p.a.rel_key_with(&p.b);
     let spooled_before = fleet_spool_count(&p).await;
     let down = economic_fixtures::members_to_break_quorum();
-    p.nodes.take_down(&down).await;
+    p.nodes.refuse_all_cell_writes(&down).await;
     let held = p.a.send(&p.b, 10).await;
     let msg = crate::test_support::two_device::committed_send_message(&held);
     assert!(
@@ -2127,7 +2123,7 @@ async fn a_staged_payment_survives_a_failed_resume_and_a_restart_and_is_finalize
 
     // The position is final once the fleet serves: the resume installs the
     // candidate once, debits once and writes the send deliverable.
-    p.nodes.bring_up(&down).await;
+    p.nodes.take_all_cell_writes(&down).await;
     p.a.enter();
     let core = p.a.router().core_sdk.clone();
     resume_pending_admission(&core, NETWORK, pending.clone())
@@ -2305,14 +2301,14 @@ async fn a_creation_built_on_a_predecessor_the_device_no_longer_stands_on_is_ref
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_staged_payment_lets_no_concurrent_send_overspend_or_admit_twice() {
-    let mut p = Pair::boot(100, 0).await;
+    let p = Pair::boot(100, 0).await;
     let rel = p.a.rel_key_with(&p.b);
     let full = economic_fixtures::whole_era(100);
     let sixty = economic_fixtures::whole_era(60);
     let thirty = economic_fixtures::whole_era(30);
     let spooled_before = fleet_spool_count(&p).await;
     let down = economic_fixtures::members_to_break_quorum();
-    p.nodes.take_down(&down).await;
+    p.nodes.refuse_all_cell_writes(&down).await;
 
     let first = p.a.send(&p.b, sixty).await;
     let msg = crate::test_support::two_device::committed_send_message(&first);
@@ -2345,7 +2341,7 @@ async fn a_staged_payment_lets_no_concurrent_send_overspend_or_admit_twice() {
 
     // The fleet serves: the next send finishes the staged admission first,
     // then finds 40.00, not 100.00, to pay 60.00 from.
-    p.nodes.bring_up(&down).await;
+    p.nodes.take_all_cell_writes(&down).await;
     let third = p.a.send(&p.b, sixty).await;
     assert!(!third.success, "60.00 cannot be paid from the 40.00 left");
     assert_admitted(
