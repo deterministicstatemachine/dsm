@@ -246,6 +246,29 @@ pub fn forget_admitted(files: &store::Files, position: u64) {
     held(&ADMITTED).remove(&(files.db.clone(), position));
 }
 
+/// Starts the prover thread of the device whose store is `files`, unless it runs. The thread compiles the economic
+/// program before its first job, so the device's first payment does not wait for that.
+pub fn start(files: &store::Files) -> Result<(), String> {
+    prover_of(&mut held(&QUEUES), &files.db).map(drop)
+}
+
+/// The way in to the prover thread of the store at `db`, which is started the first time.
+fn prover_of(
+    queues: &mut BTreeMap<PathBuf, mpsc::Sender<Job>>,
+    db: &std::path::Path,
+) -> Result<mpsc::Sender<Job>, String> {
+    if let Some(send) = queues.get(db) {
+        return Ok(send.clone());
+    }
+    let (send, receive) = mpsc::channel::<Job>();
+    std::thread::Builder::new()
+        .name("econ-prover".into())
+        .spawn(move || run_queue(receive))
+        .map_err(|e| format!("the econ-prover thread: {e}"))?;
+    queues.insert(db.to_path_buf(), send.clone());
+    Ok(send)
+}
+
 /// Hands `job` to its device's prover thread, starting the thread the first time.
 pub fn enqueue(job: Job) -> Result<(), String> {
     let key = (job.store.db.clone(), job.position);
@@ -254,18 +277,7 @@ pub fn enqueue(job: Job) -> Result<(), String> {
         return Ok(());
     }
     let mut queues = held(&QUEUES);
-    let send = match queues.get(&job.store.db) {
-        Some(send) => send.clone(),
-        None => {
-            let (send, receive) = mpsc::channel::<Job>();
-            std::thread::Builder::new()
-                .name("econ-prover".into())
-                .spawn(move || run_queue(receive))
-                .map_err(|e| format!("the econ-prover thread: {e}"))?;
-            queues.insert(job.store.db.clone(), send.clone());
-            send
-        }
-    };
+    let send = prover_of(&mut queues, &job.store.db)?;
     RUNNABLE.fetch_add(1, Ordering::SeqCst);
     let db = job.store.db.clone();
     if let Err(e) = send.send(job) {
