@@ -1119,6 +1119,9 @@ async fn an_escrow_over_a_token_whose_policy_forbids_transfer_is_refused_before_
     let notx = create_non_transferable_token(&p.a, "NOTX").await;
     let (pa, pb, pr) = (party(&p.a).await, party(&p.b).await, party(&r).await);
     let before = (balance(&p.a, &notx), admitted_position(&p.a));
+    // The proof of NOTX's creation goes out on its own thread.
+    crate::test_support::two_device::carries_settled().await;
+    p.a.enter();
     let rows = rows_on_the_nodes(&p).await;
     let made = invoke(
         &p.a,

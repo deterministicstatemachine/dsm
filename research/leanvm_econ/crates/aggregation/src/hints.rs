@@ -76,6 +76,13 @@ thread_local! {
     pub(super) static STATES: std::cell::Cell<Option<claims::EconomicStatement>> = const { std::cell::Cell::new(None) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The child the next first trade in a vault this thread aggregates says is the carry of the vault's creation, and
+    /// the creation's digest it says that carry gives, whatever is there: what a prover that made the vault up hints.
+    pub(super) static CREATED_BY: std::cell::Cell<Option<(usize, [u8; 32])>> = const { std::cell::Cell::new(None) };
+}
+
 /// The `hint_witness` streams of a run: each a name and its entries, in the order the guest pops them.
 #[derive(Default)]
 pub(super) struct Hints(pub(super) Vec<(String, Vec<Vec<F128>>)>);

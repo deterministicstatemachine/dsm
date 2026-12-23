@@ -75,6 +75,33 @@ fn second_source(first: &str) -> String {
             "            vs_out = vs_outs * GEN ** (VS_CELLS * at)\n".to_string(),
             "            vs_out = vs_outs * GEN ** (VS_OUT * at)\n".to_string(),
         ),
+        // Each step's vault's creation, two cells a slot (guests/econ_origin.py): from the trade whose chain the step
+        // extends, or, where the chain starts, from the creation's own carry.
+        (
+            "    vs_outs = HeapBuf(VS_SLOTS * VS_OUT)\n".to_string(),
+            "    vs_outs = HeapBuf(VS_SLOTS * VS_OUT)\n    vs_org = HeapBuf(2 * VS_SLOTS)\n".to_string(),
+        ),
+        (
+            "                own[GEN ** 15] = child_pi[pi * GEN]\n".to_string(),
+            "                own[GEN ** 15] = child_pi[pi * GEN]\n                \
+             or_extended(child_vaults * xc ** VS_ALL * GEN ** EC_OFF, xs, vs_org * GEN ** (2 * at))\n"
+                .to_string(),
+        ),
+        (
+            "                own[GEN ** 15] = vs_out[GEN ** 3]\n".to_string(),
+            "                own[GEN ** 15] = vs_out[GEN ** 3]\n                \
+             xo = hint_witness(\"or_from\")\n                \
+             assert n_children_g != 1\n                \
+             assert log(xo) < log(n_children_g)\n                \
+             or_creation(child_vaults * xo ** VS_ALL * GEN ** EC_OFF, vs_out[GEN ** 2], vs_out[GEN ** 3], vs_org * GEN ** (2 * at))\n"
+                .to_string(),
+        ),
+        (
+            "            for i in unroll(0, VS_CELLS):\n                own[GEN ** i] = 0\n".to_string(),
+            "            for i in unroll(0, VS_CELLS):\n                own[GEN ** i] = 0\n            \
+             vs_org[GEN ** (2 * at)] = 0\n            vs_org[GEN ** (2 * at + 1)] = 0\n"
+                .to_string(),
+        ),
     ]);
     let mut source = vault_step::econ_trade_program::with_exports(first);
     let mut patches: Vec<(String, String)> = patches.collect();
@@ -191,7 +218,8 @@ const BOUND_PAD: &str = "    dbg_pad = StackBuf(5)
 ///   the carry (kind 3) owing nothing. The cells, two a digest after the mark and the position: 2 network, 4 genesis,
 ///   6 device, 8 root before, 10 root, 12 claim before, 14 proof before, 16 operation, 18 witness, 20 the step's
 ///   terms (its statement), 22 manifest, 24 authority fact, 26 parent, 28 proof (the step's statement digest), 30
-///   claim, 32 owed (zero), 34 history (the root after its own position's leaf is written), 36 zero;
+///   claim, 32 owed (zero), 34 history (the root after its own position's leaf is written), 36 origin (a creation's
+///   vault's genesis root, a trade's vaults' creations, else zero: guests/econ_origin.py);
 /// - a reserve step (`ec_rstep`, research build): release n read whole in the trace (both its signatures, the
 ///   faucet claimant's, verified there, where they first occur), extending the child that is RC_{n-1} owing nothing,
 ///   or R_0 at n = 1. It states RC_n (kind 8, `claims::EconomicKind::Reserve`; `vault_step::reserve`) owing nothing.
@@ -222,7 +250,7 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
             rs_step(child_vaults, n_children_g, child_pi, own_econ, VS_ALL, EC_OFF)
         else:
             if ec_resolve == 1:
-                ec_resolved(child_vaults, n_children_g, child_pi, own_econ, vs_outs, vs_on[0], vs_on[1], VS_ALL, EC_OFF)
+                ec_resolved(child_vaults, n_children_g, child_pi, own_econ, vs_outs, vs_on[0], vs_on[1], vs_org, VS_ALL, EC_OFF)
             else:
                 for i in unroll(0, EC_CELLS):
                     own_econ[GEN ** i] = 0
@@ -250,7 +278,8 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
 /// nothing.
 const TRANSITION_DEFS: &str = r#"
 def ec_transition(cv, ncg, cpi, own, stride: Const, off: Const):
-    eo = HeapBuf(29)
+    eo = HeapBuf(31)
+    og = StackBuf(2)
     tc = hint_witness("ec_create")
     assert tc * tc == tc
     tf = hint_witness("ec_sofi")
@@ -261,10 +290,17 @@ def ec_transition(cv, ncg, cpi, own, stride: Const, off: Const):
     assert (tc + tf) * td == 0
     if tc == 1:
         es_create(eo)
+        og[0] = 0
+        og[1] = 0
     else:
         if tf == 1:
+            # The genesis root of the vault it creates; a setup's zeros.
             es_sofi(eo)
+            og[0] = eo[GEN ** 29]
+            og[1] = eo[GEN ** 30]
         else:
+            og[0] = 0
+            og[1] = 0
             if td == 1:
                 es_debit(eo)
             else:
@@ -288,8 +324,10 @@ def ec_transition(cv, ncg, cpi, own, stride: Const, off: Const):
         ps[GEN ** i] = 0
     ps[GEN ** 32] = eo[GEN ** 10]
     ps[GEN ** 33] = eo[GEN ** 11]
-    for i in unroll(36, 40):
-        ps[GEN ** i] = 0
+    ps[GEN ** 36] = og[0]
+    ps[GEN ** 37] = og[1]
+    ps[GEN ** 38] = 0
+    ps[GEN ** 39] = 0
     act = eo[GEN ** 24]
     if act == 1:
         # The register's first step, from the activation root: its claim before Core's activation parent, which its
@@ -373,13 +411,13 @@ def ec_transition(cv, ncg, cpi, own, stride: Const, off: Const):
 /// (`tr_trade`, guests/econ_trade.py), Void without one. What Core establishes when the position is current is not
 /// read: F's signature, the verdicts and route facts selecting the outcome, finality.
 const RESOLVED_DEFS: &str = r#"
-def ec_resolved(cv, ncg, cpi, own, vx, real, two, stride: Const, off: Const):
+def ec_resolved(cv, ncg, cpi, own, vx, real, two, org, stride: Const, off: Const):
     xc = hint_witness("ec_extends")
     assert ncg != 1
     assert log(xc) < log(ncg)
     pv = cv * xc ** stride * GEN ** off
     pi = xc * xc
-    rv_resolved(pv, cpi[pi], cpi[pi * GEN], own, vx, real, two)
+    rv_resolved(pv, cpi[pi], cpi[pi * GEN], own, vx, real, two, org)
     return
 "#;
 

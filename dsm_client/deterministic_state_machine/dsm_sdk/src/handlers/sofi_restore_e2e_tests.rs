@@ -75,6 +75,31 @@ async fn a_wallet_restored_after_a_realized_trade_holds_both_tokens_and_trades_o
     head_agrees_with_admitted_root(&restored, &[m.era, m.tkn]);
 }
 
+/// The first payment of a wallet restored right after its trade stands on that
+/// trade: its proof goes out with the trade's finalization, its vault's
+/// creation and that creation's finalization, none of which the restored
+/// device ever kept, and the payee accepts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_wallet_restored_after_a_realized_trade_pays_from_it() {
+    let p = Pair::boot(500, 200).await;
+    let m = open_market(&p).await;
+    let q = realized_through(&p.b, "sofi.trade", trade(&p.b, &m, 10)).await;
+    back_up(&p.b, 1).await;
+    let mut restored = p.b.on_a_new_device("B-restored");
+    let answer = restore(&test_mnemonic(p.b.seed)).await;
+    assert!(answer.success, "the restore: {:?}", answer.error_message);
+    restored.start(&p.fleet);
+    assert_eq!(admitted_position(&restored), q, "the register's head");
+
+    let before = p.a.era_balance();
+    let sent = restored.send(&p.a, 5).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    let synced = p.a.sync().await;
+    assert!(synced.errors.is_empty(), "{:?}", synced.errors);
+    assert_eq!(p.a.era_balance(), before + 5, "A accepted the payment");
+}
+
 /// The same trade with no backup on the nodes: the register alone brings B
 /// back at the realized position with both tokens (DSM Amendment A49: this
 /// device's own economic head, through its carry; a vault's head is the

@@ -612,7 +612,8 @@ fn create_schema(conn: &Connection) -> Result<()> {
         ) WITHOUT ROWID;
         -- SoFi Amendment S43: each vault genesis this device accepted, kept
         -- with the owner's creation the walk of the owner's lineage
-        -- validated and the token policy bytes acceptance read. A later
+        -- validated, the finalization made for its claim, and the token
+        -- policy bytes acceptance read. A later
         -- operation re-accepts it from these bytes; the owner's lineage is
         -- not walked again and the genesis locator is not scanned.
         CREATE TABLE IF NOT EXISTS sofi_vault_genesis(
@@ -621,7 +622,10 @@ fn create_schema(conn: &Connection) -> Result<()> {
             owner_genesis   BLOB NOT NULL CHECK (length(owner_genesis) = 32),
             owner_device_id BLOB NOT NULL CHECK (length(owner_device_id) = 32),
             create_position INTEGER NOT NULL CHECK (create_position >= 0),
-            owner_operation BLOB NOT NULL
+            owner_claim     BLOB NOT NULL CHECK (length(owner_claim) = 32),
+            owner_root_prev BLOB NOT NULL CHECK (length(owner_root_prev) = 32),
+            owner_operation BLOB NOT NULL,
+            finalization    BLOB NOT NULL
         ) WITHOUT ROWID;
         CREATE TABLE IF NOT EXISTS sofi_vault_genesis_policy(
             vault_id      BLOB NOT NULL CHECK (length(vault_id) = 32),

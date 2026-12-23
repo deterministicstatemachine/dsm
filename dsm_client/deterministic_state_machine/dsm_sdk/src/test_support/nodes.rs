@@ -738,7 +738,7 @@ impl NodeSet {
     }
 
     /// Restart each named member: the same node on the same database and
-    /// address.
+    /// address. What its process kept of its closed cycles went with it.
     pub async fn bring_up(&mut self, member_ids: &[String]) {
         for member_id in member_ids {
             let node = self.node_mut(member_id);
@@ -747,6 +747,9 @@ impl NodeSet {
                 Ok(listener) => listener,
                 Err(e) => panic!("rebind node address: {e}"),
             };
+            let mut restarted = AppState::clone(&node.state);
+            restarted.committed = Arc::new(db::CommittedCells::default());
+            node.state = Arc::new(restarted);
             node.serving = Some(serve(
                 listener,
                 node.tls.clone(),

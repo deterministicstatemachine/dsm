@@ -39,6 +39,7 @@ use econ_aggregation::{
 };
 use econ_isa::Prover as _;
 use econ_prover::StableProver;
+use econ_vault_step::econ_origin::{trade_digest, Origins};
 use econ_vault_step::econ_resolved_program::Resolved;
 use econ_vault_step::econ_trade_program::Trade;
 use econ_vault_step::reference::StepWitness;
@@ -62,8 +63,8 @@ type D32 = [u8; 32];
 pub const RECORD_VERSION: u16 = 3;
 
 /// The encoding version of a trade's proof ([`ExerciseProof`]): 2 since the
-/// proof is the trader's position too.
-pub const PROOF_VERSION: u16 = 2;
+/// proof is the trader's position too; 3 since it names its vaults' creations.
+pub const PROOF_VERSION: u16 = 3;
 
 /// A trade proves at most one step in each vault of its route, and one proof
 /// states a chain for each.
@@ -89,6 +90,10 @@ pub struct ExerciseProof {
     pub claims: Vec<u8>,
     /// The proof (`AggregateProof::to_bytes`).
     pub proof: Vec<u8>,
+    /// The creation of each vault, in the claims' order of chains, zeros where
+    /// there is no second (`econ_vault_step::econ_origin`): what the claims'
+    /// digest of them opens to, which a later trade's proof needs.
+    pub origins: Origins,
 }
 
 /// One trade's record of a vault: its tree after the trade. The proof of
@@ -264,6 +269,7 @@ struct VerifiedProof {
     commitment: D32,
     claims: Vec<u8>,
     proof: Vec<u8>,
+    origins: Origins,
 }
 
 /// A record Core verified: the vault at `generation`, its whole tree, and
@@ -275,6 +281,7 @@ pub struct ProvenVaultHead {
     root: D32,
     r_prev: D32,
     tree: VaultTree,
+    created: D32,
     attempt: u64,
     parent_commitment: D32,
     proof: Arc<VerifiedProof>,
@@ -326,6 +333,7 @@ pub struct CheckedRecord {
     parent_link: Option<(D32, u64)>,
     parent_commitment: D32,
     op_digest: D32,
+    created: D32,
     proof: Arc<VerifiedProof>,
 }
 
@@ -390,11 +398,15 @@ impl CheckedRecord {
         &self.op_digest
     }
     /// This record as `vault_id`'s head, its chain starting at
-    /// `genesis_root`, the root of the genesis this verifier accepted.
+    /// `genesis_root` and descending from the creation `created` names: the
+    /// root and the creation of the genesis this verifier accepted. A chain
+    /// over another claim of the owner's for the same vault is refused, as
+    /// nothing says that claim was registered.
     pub fn proven_from(
         self,
         vault_id: &D32,
         genesis_root: &D32,
+        created: &D32,
     ) -> Result<ProvenVaultHead, ProofRefused> {
         if self.header.vault_id != *vault_id {
             return Err(ProofRefused::OtherVault);
@@ -404,17 +416,56 @@ impl CheckedRecord {
                 "the chain does not start at the accepted genesis",
             ));
         }
+        if self.created != *created {
+            return Err(ProofRefused::ClaimsDisagree(
+                "the chain does not descend from the accepted creation",
+            ));
+        }
         Ok(ProvenVaultHead {
             vault_id: self.header.vault_id,
             generation: self.header.generation,
             root: self.header.root,
             r_prev: self.header.parent_root,
             tree: self.tree,
+            created: self.created,
             attempt: self.attempt,
             parent_commitment: self.parent_commitment,
             proof: self.proof,
         })
     }
+}
+
+/// `record` as the carry of the creation of `genesis`: it verifies as the
+/// owner's at that position, and states the claim, the root before and the
+/// genesis root acceptance bound; or why it is not.
+pub fn creation_carry(
+    record: Vec<u8>,
+    genesis: &super::lineage::AcceptedVaultGenesis,
+) -> Result<Vec<u8>, ProofRefused> {
+    let creation = genesis.creation();
+    let carried = payer_carry::verified_carry(
+        &record,
+        &creation.genesis,
+        &creation.device,
+        creation.position,
+    )
+    .map_err(ProofRefused::Position)?;
+    let stated = (
+        carried.register_set,
+        carried.claim,
+        carried.root_prev,
+        carried.origin,
+    );
+    let accepted = (
+        creation.network,
+        creation.claim,
+        creation.root_prev,
+        *genesis.genesis_root(),
+    );
+    if stated != accepted {
+        return Err(ProofRefused::ClaimsDisagree("the accepted creation"));
+    }
+    Ok(record)
 }
 
 /// The vault's tree at its accepted genesis: the state leaf alone (SoFi
@@ -562,12 +613,15 @@ impl ProofRecord {
 
 impl ExerciseProof {
     /// The proof's canonical bytes: the version, the claims and the proof,
-    /// each length-prefixed (u32, big-endian).
+    /// each length-prefixed (u32, big-endian), then the two creations.
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.proof.len() + self.claims.len() + 16);
+        let mut out = Vec::with_capacity(self.proof.len() + self.claims.len() + 80);
         out.extend(PROOF_VERSION.to_be_bytes());
         push_bytes(&mut out, &self.claims);
         push_bytes(&mut out, &self.proof);
+        for origin in &self.origins {
+            out.extend(origin);
+        }
         out
     }
 
@@ -582,10 +636,15 @@ impl ExerciseProof {
         }
         let claims = r.bytes()?.to_vec();
         let proof = r.bytes()?.to_vec();
+        let origins = [r.array()?, r.array()?];
         if !r.0.is_empty() {
             return Err(ProofRefused::Encoding("trailing bytes after the proof"));
         }
-        Ok(Self { claims, proof })
+        Ok(Self {
+            claims,
+            proof,
+            origins,
+        })
     }
 }
 
@@ -647,6 +706,8 @@ struct Stated {
     parent_link: Option<(D32, u64)>,
     parent_commitment: D32,
     op_digest: D32,
+    /// Which of the proof's chains the record is of.
+    chain: usize,
 }
 
 /// What one trade's proof establishes, checked: the record of each vault the
@@ -693,6 +754,10 @@ pub fn check_records(records: &[Vec<u8>], proof: &[u8]) -> Result<CheckedTrade, 
         }
     }
     let position = payer_carry::stated_carry(&stated_claims).map_err(ProofRefused::Position)?;
+    let named = stated_claims.economic.map(|s| s.origin);
+    if named != Some(trade_digest(&carried.origins)) {
+        return Err(ProofRefused::ClaimsDisagree("the vaults' creations"));
+    }
     let stated = records
         .iter()
         .map(|bytes| stated_by(bytes, &claims.vaults))
@@ -716,6 +781,7 @@ pub fn check_records(records: &[Vec<u8>], proof: &[u8]) -> Result<CheckedTrade, 
         commitment: aggregate.commitment_economic(&stated_claims),
         claims: carried.claims,
         proof: carried.proof,
+        origins: carried.origins,
     });
     let records = stated
         .into_iter()
@@ -728,6 +794,7 @@ pub fn check_records(records: &[Vec<u8>], proof: &[u8]) -> Result<CheckedTrade, 
             parent_link: record.parent_link,
             parent_commitment: record.parent_commitment,
             op_digest: record.op_digest,
+            created: carried.origins[record.chain],
             proof: Arc::clone(&verified),
         })
         .collect();
@@ -739,9 +806,10 @@ pub fn check_records(records: &[Vec<u8>], proof: &[u8]) -> Result<CheckedTrade, 
 fn stated_by(bytes: &[u8], chains: &[VaultChain]) -> Result<Stated, ProofRefused> {
     let record = ProofRecord::decode(bytes)?;
     let vault_id = &record.vault_id;
-    let chain = chains
+    let (at, chain) = chains
         .iter()
-        .find(|chain| chain.vault_id == *vault_id)
+        .enumerate()
+        .find(|(_, chain)| chain.vault_id == *vault_id)
         .ok_or(ProofRefused::ClaimsDisagree("vault"))?;
     // The header the record names, and the header the claims state: the
     // cell key recomputed here from the record's parent root and attempt,
@@ -802,6 +870,7 @@ fn stated_by(bytes: &[u8], chains: &[VaultChain]) -> Result<Stated, ProofRefused
         parent_link: record.parent_link,
         parent_commitment: chain.parent,
         op_digest: chain.op_digest,
+        chain: at,
     })
 }
 
@@ -966,9 +1035,10 @@ impl Settled {
 }
 
 /// The proofs a trade's proof extends, each once: one proof may be the
-/// trader's parent and a vault's chain, or the chain of both its vaults.
+/// trader's parent and a vault's chain, or the chain of both its vaults, or the
+/// trader's parent and the creation of a vault it made.
 #[derive(Default)]
-struct Extended(Vec<(D32, EconomicClaims, AggregateProof)>);
+struct Extended(Vec<(D32, EconomicClaims, AggregateProof)>, Vec<Origins>);
 
 impl Extended {
     fn take(&mut self, claims: EconomicClaims, proof: AggregateProof) {
@@ -983,13 +1053,14 @@ impl Extended {
 /// makes.
 type Step<'a> = (&'a LegParent, &'a VaultPostState);
 
-/// The record a leg's step makes, in its canonical bytes, and the step's
-/// witness; the vault's own proof, when the step is past its genesis, is
-/// taken into `extended`.
-fn step_of(
-    (parent, post): Step<'_>,
-    extended: &mut Extended,
-) -> Result<(Vec<u8>, (StepWitness, D32)), ProveRefused> {
+/// What a leg's step makes: its record, in its canonical bytes, its witness and
+/// root before, and the creation its vault's chain descends from.
+type Made = (Vec<u8>, (StepWitness, D32), D32);
+
+/// [`Made`] of one leg. The proof its vault's step is proven over, the vault's
+/// own past its genesis and the creation's carry at it, is taken into
+/// `extended`.
+fn step_of((parent, post): Step<'_>, extended: &mut Extended) -> Result<Made, ProveRefused> {
     let witness = post.proof_witness().ok_or(ProveRefused::NotAProvableStep)?;
     let attempt = match post.step() {
         crate::shared_lineage::BundleStep::Vault { attempt, .. } => *attempt,
@@ -997,13 +1068,22 @@ fn step_of(
             return Err(ProveRefused::NotAProvableStep)
         }
     };
-    let (tree, parent_link) = match parent {
-        // The first step's chain starts at its own parent: the genesis.
-        LegParent::Genesis(tree) => {
+    let (tree, parent_link, created) = match parent {
+        // The first step's chain starts at its own parent, the genesis, and is
+        // proven over the carry of the vault's creation.
+        LegParent::Genesis(vault) => {
             if post.pre_generation() != 0 {
                 return Err(ProveRefused::NotTheParent);
             }
-            (&**tree, None)
+            let (claims, proof) = payer_carry::decode_carry_record(&vault.carry)
+                .map_err(|e| ProveRefused::Prover(format!("the vault's creation: {e}")))?;
+            let created = claims
+                .economic
+                .filter(|s| s.origin == *post.pre_root())
+                .map(|s| econ_aggregation::creation_of(&s).digest())
+                .ok_or(ProveRefused::NotTheParent)?;
+            extended.take(claims, proof);
+            (&vault.tree, None, created)
         }
         LegParent::Proven(head) => {
             if head.vault_id != *post.vault_id()
@@ -1017,7 +1097,8 @@ fn step_of(
             let proof = AggregateProof::from_bytes_of(GuestVersion::V2, &head.proof.proof)
                 .ok_or_else(|| ProveRefused::Prover("the previous proof does not decode".into()))?;
             extended.take(claims, proof);
-            (head.tree(), Some((head.r_prev, head.attempt)))
+            extended.1.push(head.proof.origins);
+            (head.tree(), Some((head.r_prev, head.attempt)), head.created)
         }
     };
     if tree.tree.root() != *post.pre_root() || tree.state.generation != post.pre_generation() {
@@ -1048,16 +1129,24 @@ fn step_of(
         parent_link,
     }
     .encode();
-    Ok((record, (witness.clone(), *post.pre_root())))
+    Ok((record, (witness.clone(), *post.pre_root()), created))
+}
+
+/// A vault no trade has stepped yet: its tree at its accepted genesis
+/// ([`genesis_tree`]), and the owner's carry of its creation
+/// ([`creation_carry`]), which the first trade's proof is made over.
+#[derive(Debug, Clone)]
+pub struct GenesisVault {
+    pub tree: VaultTree,
+    pub carry: Vec<u8>,
 }
 
 /// Where a leg's proof starts from: the vault at the leg's parent root, as
 /// the trader holds it.
 #[derive(Debug, Clone)]
 pub enum LegParent {
-    /// The parent root is the vault's accepted genesis root: its tree there
-    /// ([`genesis_tree`]).
-    Genesis(Box<VaultTree>),
+    /// The parent root is the vault's accepted genesis root.
+    Genesis(Box<GenesisVault>),
     /// The parent root is the root of a record Core verified from the
     /// accepted genesis.
     Proven(Box<ProvenVaultHead>),
@@ -1132,22 +1221,21 @@ impl LegSteps {
         let mut records = Vec::with_capacity(self.steps.len());
         let mut made = Vec::with_capacity(self.steps.len());
         for (vault, post) in &self.steps {
-            let (record, step) = step_of((vault, post), &mut extended)?;
+            let (record, step, created) = step_of((vault, post), &mut extended)?;
             records.push(record);
-            made.push((*post.vault_id(), step));
+            made.push((*post.vault_id(), step, created));
         }
         // The proof takes the steps in the settlement's own order of vaults.
-        let steps = self
-            .settled
-            .hops
-            .iter()
-            .map(|vault_id| {
-                made.iter()
-                    .find(|(made_of, _)| made_of == vault_id)
-                    .map(|(_, step)| step.clone())
-                    .ok_or(ProveRefused::NotAProvableStep)
-            })
-            .collect::<Result<Vec<(StepWitness, D32)>, ProveRefused>>()?;
+        let mut steps: Vec<(StepWitness, D32)> = Vec::with_capacity(made.len());
+        let mut origins = Origins::default();
+        for (vault_id, origin) in self.settled.hops.iter().zip(&mut origins) {
+            let (_, step, created) = made
+                .iter()
+                .find(|(made_of, _, _)| made_of == vault_id)
+                .ok_or(ProveRefused::NotAProvableStep)?;
+            steps.push(step.clone());
+            *origin = *created;
+        }
         if steps.len() != made.len() {
             return Err(ProveRefused::NotAProvableStep);
         }
@@ -1167,6 +1255,7 @@ impl LegSteps {
                 }),
             },
             history: parent.history.clone(),
+            opened: extended.1,
         };
         INIT.call_once(StableProver::init);
         let (claims, proof, _) = econ_aggregation::aggregate_economic_work::<StableProver>(
@@ -1180,6 +1269,7 @@ impl LegSteps {
             proof: ExerciseProof {
                 claims: claims.to_bytes(),
                 proof: proof.to_bytes(),
+                origins,
             }
             .encode(),
         })
@@ -1195,7 +1285,7 @@ mod tests {
     use super::*;
     use crate::sofi::exercise::fixtures::{exercise_by, Built};
     use econ_aggregation::EconomicStatement;
-    use crate::sofi::proven_trader_tests::{market, Market, Pays};
+    use crate::sofi::proven_trader_tests::{market, trader, Market, Pays};
 
     /// `bytes` checked as the one record `proof` is the proof of.
     fn check_record(bytes: &[u8], proof: &ExerciseProof) -> Result<CheckedRecord, ProofRefused> {
@@ -1212,7 +1302,7 @@ mod tests {
         vault_id: &D32,
         genesis_root: &D32,
     ) -> Result<ProvenVaultHead, ProofRefused> {
-        check_record(bytes, proof)?.proven_from(vault_id, genesis_root)
+        check_record(bytes, proof)?.proven_from(vault_id, genesis_root, &trader().created(vault_id))
     }
 
     /// A trade through `route` by the trader at `at`: its claims, its proof,
@@ -1320,6 +1410,7 @@ mod tests {
             ExerciseProof {
                 claims: claims.to_bytes(),
                 proof: proof.proof.clone(),
+                origins: proof.origins,
             }
         };
         let renamed = with_chains(vec![VaultChain {
@@ -1366,6 +1457,7 @@ mod tests {
             let changed = ExerciseProof {
                 claims: claims.to_bytes(),
                 proof: proof.proof.clone(),
+                origins: proof.origins,
             };
             check_record(&record.encode(), &changed).expect_err("refused")
         };
@@ -1389,6 +1481,34 @@ mod tests {
             }),
             ProofRefused::Position(payer_carry::CarryRefusal::OwesFacts)
         );
+
+        // The creation the chain descends from is the proof's too: a record
+        // naming another is refused before the proof is looked at, claims
+        // naming another do not verify, and a reader that accepted another
+        // creation of the same vault takes no head from it.
+        assert_eq!(
+            proof.origins,
+            [trader().created(&vault_id), Origins::default()[1]]
+        );
+        let mut elsewhere = proof.clone();
+        elsewhere.origins[0][0] ^= 1;
+        assert_eq!(
+            check_record(&record.encode(), &elsewhere),
+            Err(ProofRefused::ClaimsDisagree("the vaults' creations"))
+        );
+        let mut claims = stated.clone();
+        claims.economic.as_mut().expect("the position").origin = trade_digest(&elsewhere.origins);
+        elsewhere.claims = claims.to_bytes();
+        assert_eq!(
+            check_record(&record.encode(), &elsewhere),
+            Err(ProofRefused::ProofInvalid)
+        );
+        assert!(matches!(
+            check_record(&record.encode(), &proof)
+                .expect("the honest record")
+                .proven_from(&vault_id, &start, &elsewhere.origins[0]),
+            Err(ProofRefused::ClaimsDisagree(..))
+        ));
 
         let refused = |changed: &ProofRecord, start: &D32| {
             verify_record(&changed.encode(), &proof, &vault_id, start).expect_err("refused")
@@ -1427,8 +1547,8 @@ mod tests {
         changed.leaves.reverse();
         assert!(matches!(refused(&changed, &start), ProofRefused::Tree(..)));
         // A parent state that is not the one at the parent root, a parent
-        // leaf that is not the tree's, no parent leaf where the tree held
-        // one, and a touched key that is no leaf.
+        // leaf where the tree held none, no parent leaf where the tree held
+        // one (the vault's next trade), and a touched key that is no leaf.
         let mut changed = record.clone();
         let at = changed.parent_state.len() - 1;
         changed.parent_state[at] ^= 1;
@@ -1442,10 +1562,15 @@ mod tests {
             refused(&changed, &start),
             ProofRefused::Parent(..)
         ));
-        let mut changed = record.clone();
-        changed.parent_relationship = None;
+        let first = trades(market(), &[(0, Pays::First)], 1_000);
+        let second = trades(&first.after, &[(0, Pays::First)], 100);
+        let mut changed = second.records[0].clone();
+        verify_record(&changed.encode(), &second.carried, &vault_id, &start)
+            .expect("the honest second record");
+        assert!(changed.parent_relationship.take().is_some());
         assert!(matches!(
-            refused(&changed, &start),
+            verify_record(&changed.encode(), &second.carried, &vault_id, &start)
+                .expect_err("refused"),
             ProofRefused::Parent(..)
         ));
         let mut changed = record.clone();
@@ -1456,7 +1581,10 @@ mod tests {
         ));
         // Another vault's record.
         assert_eq!(
-            verify_record(&record.encode(), &proof, &[0xAB; 32], &start).expect_err("refused"),
+            check_record(&record.encode(), &proof)
+                .expect("the honest record")
+                .proven_from(&[0xAB; 32], &start, &trader().created(&vault_id))
+                .expect_err("refused"),
             ProofRefused::OtherVault
         );
         // A trailing byte on the record or on the proof, and a proof with
@@ -1650,6 +1778,7 @@ mod tests {
         let proof = ExerciseProof {
             claims: vec![6; 7],
             proof: vec![7; 9],
+            origins: [[8; 32], [9; 32]],
         };
         assert_eq!(ExerciseProof::decode(&proof.encode()), Ok(proof.clone()));
         let mut bytes = proof.encode();

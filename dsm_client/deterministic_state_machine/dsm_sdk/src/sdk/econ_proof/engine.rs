@@ -51,7 +51,7 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// then from 82188860... for a Realized position's proof opening its trade and proving the trade's vault steps with it
 /// (SoFi Amendment S48): a proof of a Realized outcome is the trade's own, and there is no other.
 pub const ECON_PROGRAM_IV: &str =
-    "dffd40fdaec638f5377782f618a16ffb6344679a70d69b37009e44ced47aaa5c";
+    "d4bf889b7fb4db18f16ad691ee1d7f94016c75cc9a6a5ee204b3cc948c9db1f5";
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -422,6 +422,7 @@ pub fn prove_void(
     let w = econ_aggregation::EconomicResolved {
         resolved,
         history: history.to_vec(),
+        opened: Vec::new(),
     };
     rec.stage("void", || {
         work(std::slice::from_ref(parent), EconomicWork::Resolved(&w))

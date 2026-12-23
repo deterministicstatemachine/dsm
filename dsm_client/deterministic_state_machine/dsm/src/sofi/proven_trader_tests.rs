@@ -7,10 +7,12 @@
 //! over the one before it.
 //!
 //! - 1: it claims the faucet;
-//! - 2: it creates [`tokens`]' first token, whose whole supply it holds;
-//! - 3, 4, 5: its setups with the three vaults a fixture route can walk.
+//! - 2 to 5: it creates the tokens its vaults trade;
+//! - 6, 7, 8: it creates the three vaults a fixture route can walk, funding
+//!   them with all it holds of every token but the first;
+//! - 9, 10, 11: its setups with them.
 //!
-//! [`swap_fixture_n`] is then its swap at 6, `P` at [`POSITION`].
+//! [`swap_fixture_n`] is then its swap at 12, `P` at [`POSITION`].
 
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
@@ -28,17 +30,18 @@ use prost::Message as _;
 
 use super::derive;
 use super::validation::fixtures as constants;
-use super::validation::fixtures::{Fixture, AMOUNT_IN, FEE_BPS, P_CREATE, RESERVE_A, RESERVE_B};
+use super::validation::fixtures::{Fixture, AMOUNT_IN, FEE_BPS, RESERVE_A, RESERVE_B};
 use super::validation::{Evidence, SetupLineage, VaultLeafPre};
 use super::resolve::ExerciseObjects;
 use super::vault_proof::{
-    check_records, LegParent, LegRecords, ProvenVaultHead, ProveRefused, TraderParent, TraderSide,
+    check_records, GenesisVault, LegParent, LegRecords, ProvenVaultHead, ProveRefused,
+    TraderParent, TraderSide,
 };
 use super::wire::{
     CoreEntry, DlvCore, ParentClaimRef, PreEClosureIndex, PrecommitLeg, SettlementBody,
     SettlementPreimage, SofiSetupBody, SwapHop, TraderCore, TraderFulfillmentBody,
-    TraderPreBalance, TraderPrecommitBody, TraderRelationshipLeaf, ValidationRef,
-    VaultRelationshipLeaf, VaultStateLeaf, VAULT_STATUS_ACTIVE,
+    TraderPreBalance, TraderPrecommitBody, TraderRelationshipLeaf, ValidationRef, VaultCreation,
+    VaultGenesisPreimage, VaultRelationshipLeaf, VaultStateLeaf, VAULT_STATUS_ACTIVE,
 };
 use crate::ccb::genesis::sigalg::SPHINCS_PLUS_SPX256F as ALG;
 use crate::ccb::{
@@ -82,13 +85,13 @@ type Proven = (EconomicClaims, AggregateProof);
 
 const NETWORK: &[u8] = b"dsm-testnet";
 const SEED: u8 = 0xD7;
-/// The whole supply of the token the trader creates, and holds.
+/// What the trader holds of its first token once its vaults are funded.
 const SUPPLY: u64 = 1_000_000_000;
 /// The vaults the trader has a setup with: as many as a fixture route walks.
 const VAULTS: usize = 3;
 
 /// `P`'s position: the register's last proven one.
-pub(crate) const POSITION: u64 = 5;
+pub(crate) const POSITION: u64 = 11;
 
 /// The trader: its identity and what its register holds at [`POSITION`].
 pub(crate) struct Trader {
@@ -109,7 +112,18 @@ pub(crate) struct Trader {
     carry: Option<Proven>,
     history: Fixed,
     tokens: Vec<(D32, Vec<u8>)>,
+    vaults: Vec<Created>,
     setups: Vec<Setup>,
+}
+
+/// A vault the trader created: its state at generation zero, and the carry of
+/// its creation as it is published.
+struct Created {
+    vault_id: D32,
+    state: VaultStateLeaf,
+    carry: Vec<u8>,
+    /// The creation's digest (`econ_vault_step::econ_origin`).
+    digest: D32,
 }
 
 /// One setup of the trader's: with which vault, from which position.
@@ -130,10 +144,19 @@ enum What<'a> {
         reserve: Box<Proven>,
     },
     /// The creation of the token of `policy`.
-    Creation {
-        policy: &'a [u8],
-    },
-    Setup,
+    Creation { policy: &'a [u8] },
+    /// A setup, or the creation of a vault.
+    Sofi,
+}
+
+/// Token `i`'s supply: what the vaults trading it are funded with, and
+/// [`SUPPLY`] more of the first.
+fn supply_of(i: usize) -> u64 {
+    match i {
+        0 => SUPPLY + RESERVE_A,
+        last if last == VAULTS => RESERVE_B,
+        _ => RESERVE_B + RESERVE_A,
+    }
 }
 
 /// The register set of the network every step names.
@@ -150,7 +173,12 @@ pub(crate) fn trader() -> &'static Trader {
         StableProver::init();
         let mut t = Trader::from_seed(SEED);
         t.claims_the_faucet();
-        t.creates_its_token();
+        for i in 0..=VAULTS {
+            t.creates_its_token(i);
+        }
+        for j in 0..VAULTS {
+            t.creates_its_vault(j);
+        }
         for j in 0..VAULTS {
             t.sets_up(j);
         }
@@ -236,19 +264,27 @@ impl Trader {
         )
         .expect("the directory entry")
         .encode();
-        let mut tokens: Vec<(u8, (D32, Vec<u8>))> = (0..=VAULTS as u8)
-            .map(|i| {
-                let bytes = constants::token_policy_bytes_of(
-                    &genesis.g,
-                    &genesis.devid,
-                    &genesis.ak_public,
-                    i,
-                    crate::economic::token_policy::POLICY_FLAG_TRANSFERABLE,
-                );
-                (i, constants::committed(bytes))
-            })
-            .collect();
-        tokens.sort_by_key(|(_, (commit, _))| *commit);
+        // Vault `j` trades token `j` for token `j + 1`, in ascending commit
+        // order as its market policy requires. A commit covers the token's
+        // supply, so each token is the ticker whose commit comes next.
+        let mut tokens: Vec<(D32, Vec<u8>)> = Vec::new();
+        for i in 0..=VAULTS {
+            let next = (0..100u8)
+                .map(|ticker| {
+                    constants::committed(constants::token_policy_bytes_of(
+                        &genesis.g,
+                        &genesis.devid,
+                        &genesis.ak_public,
+                        ticker,
+                        crate::economic::token_policy::POLICY_FLAG_TRANSFERABLE,
+                        supply_of(i),
+                    ))
+                })
+                .filter(|(commit, _)| tokens.last().is_none_or(|(before, _)| before < commit))
+                .min_by_key(|(commit, _)| *commit)
+                .expect("a ticker whose commit comes next");
+            tokens.push(next);
+        }
         Self {
             genesis: genesis.g,
             device_id: genesis.devid,
@@ -265,7 +301,8 @@ impl Trader {
             claim: None,
             carry: None,
             history: Fixed::default(),
-            tokens: tokens.into_iter().map(|(_, token)| token).collect(),
+            tokens,
+            vaults: Vec::new(),
             setups: Vec::new(),
         }
     }
@@ -305,8 +342,15 @@ impl Trader {
         .expect("the operation's write set");
         assert_eq!(built.pre_root, self.root);
         for mutation in &built.mutations {
-            if let Some(EconomicLeafState::Balance(after)) = &mutation.post_state {
-                self.balances.insert(after.policy_commit, after.amount);
+            match (&mutation.pre_state, &mutation.post_state) {
+                (_, Some(EconomicLeafState::Balance(after))) => {
+                    self.balances.insert(after.policy_commit, after.amount);
+                }
+                // A balance spent whole leaves no leaf.
+                (Some(EconomicLeafState::Balance(before)), None) => {
+                    self.balances.remove(&before.policy_commit);
+                }
+                _ => {}
             }
         }
         let witness = EconomicTransitionWitness::new(
@@ -373,8 +417,8 @@ impl Trader {
                     EconomicStepKind::Create(step, &witness_bytes),
                 )
             }
-            What::Setup => {
-                let step = econ::sofi_step(&inputs).expect("the setup's step");
+            What::Sofi => {
+                let step = econ::sofi_step(&inputs).expect("the SoFi step");
                 (
                     Owed::of_sofi(&step),
                     EconomicStepKind::Sofi(step, &witness_bytes),
@@ -465,13 +509,14 @@ impl Trader {
         );
     }
 
-    fn creates_its_token(&mut self) {
-        let (commit, policy) = self.tokens[0].clone();
+    /// Token `i`, created at [`supply_of`] it.
+    fn creates_its_token(&mut self, i: usize) {
+        let (commit, policy) = self.tokens[i].clone();
         let created =
             crate::economic::token_policy::parse_token_policy(&policy).expect("the token's policy");
         let unsigned = Operation::CreateToken {
             token_id: created.ticker.as_bytes().to_vec(),
-            initial_supply: Balance::amount(SUPPLY),
+            initial_supply: Balance::amount(supply_of(i)),
             policy_commit: commit,
             fee_amount: crate::core::token::TOKEN_CREATION_FEE_ERA,
             name: created.alias,
@@ -494,14 +539,73 @@ impl Trader {
         );
     }
 
-    /// The vault `j` of the fixture routes: the trader's own.
-    fn vault_id(&self, j: usize) -> D32 {
-        derive::vault_id(&self.genesis, &self.device_id, P_CREATE + j as u64)
+    /// The vault `j` of the fixture routes, trading token `j` and token
+    /// `j + 1`: the trader's own, created at its next position.
+    fn creates_its_vault(&mut self, j: usize) {
+        let pair = self.pair(j);
+        let (market, fee, release) = constants::policies_over(pair);
+        let state = VaultStateLeaf {
+            owner_genesis: self.genesis,
+            owner_device_id: self.device_id,
+            create_position: self.position + 1,
+            market_policy: constants::policy_addr(class::MARKET_POLICY, &market.encode()),
+            fee_policy: constants::policy_addr(class::FEE_POLICY, &fee.encode()),
+            release_policy: constants::policy_addr(class::RELEASE_POLICY, &release.encode()),
+            storage_set_id: storage_set_id(),
+            generation: 0,
+            reserve_a: RESERVE_A,
+            reserve_b: RESERVE_B,
+            status: VAULT_STATUS_ACTIVE,
+        };
+        let preimage = VaultGenesisPreimage {
+            owner_genesis: self.genesis,
+            owner_device_id: self.device_id,
+            create_position: self.position + 1,
+            state: state.clone(),
+        };
+        let vault_id = preimage.vault_id();
+        let creation = VaultCreation {
+            vault_id,
+            genesis_root: super::lineage::genesis_root(&vault_id, &state).expect("R_0"),
+            amount_a: RESERVE_A,
+            amount_b: RESERVE_B,
+        };
+        let build = |signature: Vec<u8>| Operation::SofiVaultCreate {
+            genesis_preimage: preimage.encode().expect("the genesis preimage"),
+            creation: creation.encode(),
+            market_policy_preimage: market.encode(),
+            funding_a_policy_commit: pair.0,
+            funding_b_policy_commit: pair.1,
+            funding_policies: vec![self.tokens[j].1.clone(), self.tokens[j + 1].1.clone()],
+            signature,
+        };
+        let signature = sphincs_sign(&self.sk, &build(Vec::new()).signing_bytes())
+            .expect("the creation's signature");
+        let operation = build(signature);
+        self.step(&operation, CreditSourceFacts::None, What::Sofi);
+        let (claims, proof) = self.carry.as_ref().expect("the creation is proven");
+        let stated = claims.economic.expect("the creation's carry");
+        assert_eq!(stated.origin, creation.genesis_root);
+        self.vaults.push(Created {
+            vault_id,
+            state,
+            carry: carry_record(&claims.to_bytes(), &proof.to_bytes()),
+            digest: econ_aggregation::creation_of(&stated).digest(),
+        });
+    }
+
+    /// The digest of the creation of the trader's vault `vault_id`.
+    pub(crate) fn created(&self, vault_id: &D32) -> D32 {
+        self.vaults
+            .iter()
+            .find(|vault| vault.vault_id == *vault_id)
+            .expect("one of the trader's vaults")
+            .digest
     }
 
     fn sets_up(&mut self, j: usize) {
         let (g, d, p) = (self.genesis, self.device_id, self.position);
-        let vault_id = self.vault_id(j);
+        let vault_id = self.vaults[j].vault_id;
         let base = derive::relationship_leaf_genesis(&derive::setup_id(&g, &d, p, &vault_id));
         let leaf = EconomicLeafState::Relationship(TraderRelationshipLeaf {
             vault_id,
@@ -531,7 +635,7 @@ impl Trader {
             setup_body: body.encode(),
             signature: self.signs(&derive::setup_signing_digest(&body)),
         };
-        self.step(&operation, CreditSourceFacts::None, What::Setup);
+        self.step(&operation, CreditSourceFacts::None, What::Sofi);
         self.setups.push(Setup {
             vault_id,
             body,
@@ -574,21 +678,23 @@ impl VaultAt {
         }
     }
 
-    /// The vault's leaves: key, value and body.
+    /// The vault's leaves: key, value and body. The trader's relationship leaf
+    /// is there from its first trade in the vault on.
     fn rows(&self, t: &Trader, vault_id: &D32) -> Vec<(D32, D32, Vec<u8>)> {
-        let relationship = self.relationship(t);
-        vec![
-            (
-                derive::vault_state_key(vault_id),
-                derive::vault_state_leaf_value(&self.state).expect("a state leaf"),
-                self.state.encode().expect("a state leaf"),
-            ),
-            (
+        let mut rows = vec![(
+            derive::vault_state_key(vault_id),
+            derive::vault_state_leaf_value(&self.state).expect("a state leaf"),
+            self.state.encode().expect("a state leaf"),
+        )];
+        if self.head.is_some() {
+            let relationship = self.relationship(t);
+            rows.push((
                 derive::relationship_key(&t.genesis, &t.device_id, vault_id),
                 derive::vault_relationship_leaf_value(&relationship),
                 relationship.encode(),
-            ),
-        ]
+            ));
+        }
+        rows
     }
 
     fn tree(&self, t: &Trader, vault_id: &D32) -> EconomicSmt {
@@ -645,23 +751,10 @@ pub(crate) fn swap_fixture_n(hops: usize) -> Fixture {
 }
 
 impl Trader {
-    /// Vault `j` at its first generation, trading token `j` and token `j + 1`.
+    /// Vault `j` as its creation left it.
     fn vault_at_genesis(&self, j: usize) -> VaultAt {
-        let (market, fee, release) = constants::policies_over(self.pair(j));
         VaultAt {
-            state: VaultStateLeaf {
-                owner_genesis: self.genesis,
-                owner_device_id: self.device_id,
-                create_position: P_CREATE + j as u64,
-                market_policy: constants::policy_addr(class::MARKET_POLICY, &market.encode()),
-                fee_policy: constants::policy_addr(class::FEE_POLICY, &fee.encode()),
-                release_policy: constants::policy_addr(class::RELEASE_POLICY, &release.encode()),
-                storage_set_id: storage_set_id(),
-                generation: 0,
-                reserve_a: RESERVE_A,
-                reserve_b: RESERVE_B,
-                status: VAULT_STATUS_ACTIVE,
-            },
+            state: self.vaults[j].state.clone(),
             base: self.setups[j].base,
             head: None,
         }
@@ -891,7 +984,10 @@ impl Market {
                     vault_id,
                     derive::relationship_key(&t.genesis, &t.device_id, &vault_id),
                 ),
-                VaultLeafPre::Relationship(at.relationship(t)),
+                match at.head {
+                    Some(_) => VaultLeafPre::Relationship(at.relationship(t)),
+                    None => VaultLeafPre::Absent,
+                },
             );
             let envelope = super::publication::Publication::Setup {
                 body: &setup.body,
@@ -944,10 +1040,11 @@ impl Market {
             let at = &self.vaults[j];
             Some(match &at.head {
                 Some(head) => LegParent::Proven(Box::new(head.clone())),
-                None => LegParent::Genesis(Box::new(
-                    super::frontier::vault_tree_at(vault_id, root, &at.rows(t, vault_id))
+                None => LegParent::Genesis(Box::new(GenesisVault {
+                    tree: super::frontier::vault_tree_at(vault_id, root, &at.rows(t, vault_id))
                         .expect("the vault's tree"),
-                )),
+                    carry: t.vaults[j].carry.clone(),
+                })),
             })
         };
         super::vault_proof::leg_steps(&f.precommit, fulfillment, &f.preimage, &f.evidence, &parent)?
@@ -1008,7 +1105,7 @@ impl Market {
                 .expect("one of the trader's vaults");
             let start = *record.chain_start();
             let head = record
-                .proven_from(&vault_id, &start)
+                .proven_from(&vault_id, &start, &t.created(&vault_id))
                 .expect("the vault's head");
             let key = derive::relationship_key(&t.genesis, &t.device_id, &vault_id);
             next.vaults[j] = VaultAt {

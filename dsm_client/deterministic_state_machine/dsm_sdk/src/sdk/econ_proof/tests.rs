@@ -1629,6 +1629,7 @@ mod sofi_trade {
         row: &str,
         history: &[[u8; 32]],
         children: &[super::Node],
+        opened: &[econ_vault_step::econ_origin::Origins],
     ) -> Result<super::Node, econ_aggregation::AggregateError> {
         let trade = trade_row(f, row);
         let w = econ_aggregation::EconomicResolved {
@@ -1638,6 +1639,7 @@ mod sofi_trade {
                 trade: Some(trade.trade()),
             },
             history: history.to_vec(),
+            opened: opened.to_vec(),
         };
         let (claims, proof, _) = econ_aggregation::aggregate_economic_work::<
             econ_prover::StableProver,
@@ -1656,7 +1658,8 @@ mod sofi_trade {
 /// vaults' proofs; a void one's is [`engine::prove_void`]'s. Each is this device's native post-state
 /// (`check_own_carry`: the root and claim entry Core admitted), and the payment's carry is the one Core accepts
 /// (`verified_carry`, `bind_to_debit`). Refused: r3 over b3's carry (not its parent), r1 claimed void (a carry of the
-/// parent's root where Core installed the realize root), r3 under another `C_q`.
+/// parent's root where Core installed the realize root), r3 under another `C_q`. A vault's first trade is proven over
+/// its owner's creation carry too: register A's a3 (the market) and a4 (the escrow), register C's k3 (m1's second).
 #[test]
 fn a_resolved_sofi_position_is_one_proof_and_the_register_goes_on_from_it() {
     use dsm::economic::payer_carry::{bind_to_debit, verified_carry};
@@ -1673,7 +1676,7 @@ fn a_resolved_sofi_position_is_one_proof_and_the_register_goes_on_from_it() {
         history::next(w, &history::entry_of(&carried_statement(k))).expect("the next witness")
     };
 
-    // Register B up to b3: RC_1 and RC_2, b1 from RC_2, then the two setups.
+    // Register B up to b3: RC_1 and RC_2 (RC_3 is register C's), b1 from RC_2, then the two setups.
     let mut rec = Recorder::new("register b".into());
     let rc1 =
         engine::extend_reserve(None, f["a1_release"], &history::first(), &mut rec).expect("RC_1");
@@ -1683,6 +1686,54 @@ fn a_resolved_sofi_position_is_one_proof_and_the_register_goes_on_from_it() {
     )
     .expect("leaf 2");
     let rc2 = engine::extend_reserve(Some(&rc1), f["b1_release"], &s2, &mut rec).expect("RC_2");
+    let s3 =
+        history::next(&s2, &engine::reserve_carry_of(&rc2).expect("RC_2").entry()).expect("leaf 3");
+    let rc3 = engine::extend_reserve(Some(&rc2), rf["k1_release"], &s3, &mut rec).expect("RC_3");
+    // The owners' creations: each register from its faucet claim to its vault.
+    let mut created = |fields: &std::collections::BTreeMap<&'static str, &'static [u8]>,
+                       release: &str,
+                       reserve: &Node,
+                       rows: [&'static str; 3]|
+     -> Vec<Node> {
+        let [first, token, vault] = rows.map(|r| token_row(fields, r));
+        let first = engine::prove_faucet(
+            &first,
+            fields[release],
+            reserve,
+            None,
+            &history::first(),
+            &mut rec,
+        )
+        .expect("the owner's faucet claim");
+        let mut witness = next(&history::first(), &first);
+        let token = engine::prove_create(
+            &token,
+            fields[format!("{}_policy", rows[1]).as_str()],
+            Some(&first),
+            &witness,
+            &mut rec,
+        )
+        .expect("the owner's token");
+        witness = next(&witness, &token);
+        let vault = engine::prove_sofi(&vault, Some(&token), &witness, &mut rec).expect("a vault");
+        witness = next(&witness, &vault);
+        match rows[2] {
+            "a3" => {
+                let escrow =
+                    engine::prove_sofi(&token_row(fields, "a4"), Some(&vault), &witness, &mut rec)
+                        .expect("the escrow vault");
+                vec![vault, escrow]
+            }
+            _ => vec![vault],
+        }
+    };
+    let of_a = created(&f, "a1_release", &rc1, ["a1", "a2", "a3"]);
+    let of_c = created(&rf, "k1_release", &rc3, ["k1", "k2", "k3"]);
+    let (market, escrow, second) = (&of_a[0], &of_a[1], &of_c[0]);
+    let opened = [econ_vault_step::econ_origin::Origins::from([
+        econ_aggregation::creation_of(&carried_statement(market)).digest(),
+        econ_vault_step::econ_origin::Origins::default()[1],
+    ])];
     let b = ["b1", "b2", "b3"].map(|r| token_row(&f, r));
     let b1 = engine::prove_faucet(
         &b[0],
@@ -1759,10 +1810,26 @@ fn a_resolved_sofi_position_is_one_proof_and_the_register_goes_on_from_it() {
             }
             realized => {
                 let mut children = vec![parent.clone()];
-                if realized == "m1" {
-                    children.extend(first_vault.clone());
-                }
-                sofi_trade::proven(&rf, realized, &witness, &children).expect("the trade's proof")
+                let opened = match realized {
+                    "r1" => {
+                        sofi_trade::proven(&rf, realized, &witness, &children, &[])
+                            .expect_err("the vault's first trade without its creation");
+                        children.push(market.clone());
+                        &[][..]
+                    }
+                    "r4" => {
+                        children.push(escrow.clone());
+                        &[][..]
+                    }
+                    "m1" => {
+                        children.extend(first_vault.clone());
+                        children.push(second.clone());
+                        &opened[..]
+                    }
+                    _ => &opened[..],
+                };
+                sofi_trade::proven(&rf, realized, &witness, &children, opened)
+                    .expect("the trade's proof")
             }
         };
         if !["d7", "b4"].contains(&row) {

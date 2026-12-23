@@ -767,6 +767,16 @@ impl SofiReads for LiveSofiReads<'_> {
             .map_err(|e| ReadFailure(format!("keep vault genesis: {e}")))
     }
 
+    fn carries(
+        &self,
+        genesis: &D32,
+        device_id: &D32,
+        position: u64,
+    ) -> Result<Vec<Vec<u8>>, ReadFailure> {
+        PeerEvidenceFetcher::payer_carries(&self.peer_resolver(), genesis, device_id, position)
+            .map_err(|e| ReadFailure(format!("the published carries at {position}: {e}")))
+    }
+
     fn vault_state_at(
         &self,
         vault_id: &D32,

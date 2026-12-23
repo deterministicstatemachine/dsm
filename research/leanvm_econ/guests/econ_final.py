@@ -708,9 +708,9 @@ def ef_carry_of(step, sd0, sd1, carry, act):
     h0, h1 = hx_fixed(he, step[GEN ** 34], step[GEN ** 35])
     carry[GEN ** 34] = h0
     carry[GEN ** 35] = h1
-    # ---- cells 36-37: unused (zero) since the carry no longer holds EK keys.
-    carry[GEN ** 36] = 0
-    carry[GEN ** 37] = 0
+    # ---- cells 36-37: the step's, the genesis root of the vault it creates (zero for every other step).
+    carry[GEN ** 36] = step[GEN ** 36]
+    carry[GEN ** 37] = step[GEN ** 37]
     return ow0, ow1
 
 

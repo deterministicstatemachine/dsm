@@ -128,6 +128,22 @@ chain before it is a proven chain and the trade took the vault's cell. The proof
 goes on from its vault's chain proof, or from its genesis root). It does not establish the second, that the trade landed:
 that is finality, read from the vault's cells when the position is current.
 
+## The creation a trade's vault descends from (`VaultCreation.lean`)
+
+Before: IV `dffd40fd…aa5c`, main at 413a05832. After: IV `d4bf889b…b1f5`, SoFi Amendment S49 and DSM Amendment A53.
+
+| What | Source | Model |
+|---|---|---|
+| Before: a vault's chain starts at any generation-0 state its prover states | `guest.rs` (`vs_chained == 0`), `guests/vault_step.py` 1, at 413a05832 | `Rule.today`; `today_pays_from_a_made_up_vault` |
+| After: the owner's creation step states the vault's genesis root in its carry (cells 36-37) | `guests/econ_sofi.py` (`es_sofi`); `econ_sofi_program.rs` | `hcreate` |
+| After: a vault's first step takes that carry as a child: a carry, owing nothing, stating this step's root before | `guests/econ_origin.py` (`or_creation`); `guest.rs` (`or_from`) | `Rule.proofOnly`, `Rule.full` |
+| After: a later step takes the creation from the trade's proof it extends, by the digest that trade's carry states | `guests/econ_origin.py` (`or_extended`, `or_trade`) | the chain's own start, inherited along `Chain` |
+| A proof cannot say its creation's claim is final | none: members sign nothing | `proof_only_pays_from_an_unlanded_creation` |
+| After: Core requires each creation's claim final at its root cell, from what the payer includes | `peer_lineage.rs` (`includes_its_trades_finalization`), `payer_carry.rs` (`StandsOnTrade::proven_creations`), `register.rs` (`finalized_claim`) | `Rule.full`; `full_rule_valid`, `full_refuses_both` |
+
+`hstep`, `hcreate` and `hauth` are its named hypotheses, each per step (see the module's header). The digests are the ideal
+hashes of the rows above.
+
 ## Results
-See `Theorems.lean`, `Transition.lean` and `TradeBinding.lean`. Axioms: Lean's own `propext`, `Quot.sound`,
+See `Theorems.lean`, `Transition.lean`, `TradeBinding.lean` and `VaultCreation.lean`. Axioms: Lean's own `propext`, `Quot.sound`,
 `Classical.choice` only (`Axioms.lean`).

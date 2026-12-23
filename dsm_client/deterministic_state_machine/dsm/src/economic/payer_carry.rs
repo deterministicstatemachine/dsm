@@ -48,8 +48,10 @@
 //! the trade's own proof, the one its vaults' records are of
 //! (`sofi::vault_proof`): there is one engine and one program.
 
-use econ_aggregation::{AggregateProof, EconomicClaims, EconomicKind, GuestVersion};
+use econ_aggregation::{AggregateProof, EconomicClaims, EconomicKind, EconomicStatement, GuestVersion};
 use econ_vault_step as vs;
+pub use econ_vault_step::econ_origin::Creation;
+use econ_vault_step::econ_origin::{trade_digest, Origins};
 
 /// A carry record's leading bytes, what it is and its layout's version; the
 /// carry follows, length-prefixed.
@@ -87,9 +89,11 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// `E` opened once, the settlement and the trader's write set held to the
 /// vault steps proven beside them, the balances before covering the trade,
 /// and P's realize root the root that write set gives. A position with no
-/// vault step is Void.
+/// vault step is Void; then from dffd40fd... for a vault's first trade being
+/// proven over the carry of the vault's creation, and every trade's position
+/// naming its vaults' creations.
 pub const ECON_PROGRAM_IV: &str =
-    "dffd40fdaec638f5377782f618a16ffb6344679a70d69b37009e44ced47aaa5c";
+    "d4bf889b7fb4db18f16ad691ee1d7f94016c75cc9a6a5ee204b3cc948c9db1f5";
 /// Why a payer's carry is refused. Each is a refusal: the step is not
 /// accepted through that carry, and nothing accepts it without one.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +160,10 @@ pub enum CarryRefusal {
     /// The step stands on what a SoFi trade paid, and the trade's finalization
     /// at the vaults' cells is not included, or is not that trade's.
     TradeNotFinalized { position: u64 },
+    /// The step stands on what a SoFi trade paid, and that a vault of the
+    /// trade was created is not shown: the trade's proof names other creations
+    /// than the included ones, or one is not final at its owner's cell.
+    VaultNotCreated { position: u64 },
     /// The carry does not continue the state this check proved of the payer.
     NotTheProvedHead(String),
     /// Every candidate under the payer's locator was refused, each for its
@@ -236,6 +244,11 @@ impl core::fmt::Display for CarryRefusal {
                 "the step stands on the trade at position {position}, and no finalization of \
                  that trade at its vaults' cells is included"
             ),
+            Self::VaultNotCreated { position } => write!(
+                f,
+                "the step stands on the trade at position {position}, and its vaults' creations \
+                 are not shown final"
+            ),
             Self::NotTheProvedHead(why) => {
                 write!(
                     f,
@@ -305,48 +318,179 @@ fn take<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
 
 /// What a payer includes with its carry past the register's first position: the
 /// claim its step stands on and, where that claim is a SoFi trade whose result
-/// the step stands on, the finalization made for the trade at each vault's
-/// cell, in `P`'s leg order.
+/// the step stands on, what shows the trade.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StandsOn {
     pub claim: Vec<u8>,
+    pub trade: Option<StandsOnTrade>,
+}
+
+/// What shows the trade a step stands on: that its vaults' cells took it, and
+/// that its vaults were created.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandsOnTrade {
+    /// The finalization made for the trade at each vault's cell, in `P`'s leg
+    /// order.
     pub finalization: Vec<Vec<crate::route_chain::ChainSlot>>,
+    /// The trade's step statement, which the carry names by its digest and
+    /// which names the vaults' creations.
+    pub step: EconomicStatement,
+    /// Each vault's creation, in the trade's hops' order.
+    pub creations: Vec<CreatedVault>,
+}
+
+/// A vault's creation as its owner's register holds it, and the finalization
+/// made for the claim there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CreatedVault {
+    pub creation: Creation,
+    pub finalization: Vec<crate::route_chain::ChainSlot>,
+}
+
+/// A trade's vaults' creations in the order its proof names them, from the same
+/// creations in any order; `None` when the step names others.
+pub fn in_proven_order(
+    step: &EconomicStatement,
+    mut creations: Vec<CreatedVault>,
+) -> Option<Vec<CreatedVault>> {
+    let named = |vaults: &[CreatedVault]| origins_of(vaults).map(|o| trade_digest(&o));
+    if named(&creations) != Some(step.origin) {
+        creations.reverse();
+    }
+    (named(&creations) == Some(step.origin)).then_some(creations)
+}
+
+/// The creations' digests as a trade's proof names them; `None` for more
+/// vaults than a proof steps, or none.
+fn origins_of(creations: &[CreatedVault]) -> Option<Origins> {
+    let mut origins = Origins::default();
+    if creations.is_empty() || creations.len() > TRADE_VAULTS {
+        return None;
+    }
+    for (slot, vault) in origins.iter_mut().zip(creations) {
+        *slot = vault.creation.digest();
+    }
+    Some(origins)
+}
+
+/// The most vaults one trade's proof steps.
+const TRADE_VAULTS: usize = econ_aggregation::VAULT_SLOTS;
+
+impl StandsOnTrade {
+    /// The creations the trade's proof was made over, where the ones included
+    /// are those: the step is the one `carried` names, and it names these.
+    pub fn proven_creations(&self, carried: &CarriedState) -> Option<&[CreatedVault]> {
+        let origins = origins_of(&self.creations)?;
+        (econ_aggregation::stated_digest(&self.step) == carried.proof_prev
+            && self.step.origin == trade_digest(&origins))
+        .then_some(self.creations.as_slice())
+    }
+}
+
+/// One four-byte big-endian length-prefixed field.
+fn field(bytes: &[u8]) -> Vec<u8> {
+    [&(bytes.len() as u32).to_be_bytes()[..], bytes].concat()
+}
+
+/// A completion proof's slots, each length-prefixed.
+pub fn encode_slots(slots: &[crate::route_chain::ChainSlot]) -> Vec<u8> {
+    use prost::Message;
+    slots
+        .iter()
+        .flat_map(|slot| field(&slot.to_proto().encode_to_vec()))
+        .collect()
+}
+
+/// What [`encode_slots`] encoded.
+pub fn decode_slots(mut bytes: &[u8]) -> Option<Vec<crate::route_chain::ChainSlot>> {
+    use prost::Message;
+    let mut slots = Vec::new();
+    while !bytes.is_empty() {
+        let Ok(slot) = crate::types::proto::ChainSlotV1::decode(take(&mut bytes)?) else {
+            return None;
+        };
+        slots.push(crate::route_chain::ChainSlot::from_proto(&slot)?);
+    }
+    Some(slots)
+}
+
+/// A creation's canonical bytes: its six fields, fixed-width.
+pub fn encode_creation(c: &Creation) -> Vec<u8> {
+    [
+        &c.network[..],
+        &c.genesis,
+        &c.device,
+        &c.position.to_be_bytes(),
+        &c.claim,
+        &c.root_prev,
+    ]
+    .concat()
+}
+
+fn decode_creation(bytes: &[u8]) -> Option<Creation> {
+    let (network, rest) = bytes.split_first_chunk::<32>()?;
+    let (genesis, rest) = rest.split_first_chunk::<32>()?;
+    let (device, rest) = rest.split_first_chunk::<32>()?;
+    let (position, rest) = rest.split_first_chunk::<8>()?;
+    let (claim, rest) = rest.split_first_chunk::<32>()?;
+    let (root_prev, rest) = rest.split_first_chunk::<32>()?;
+    rest.is_empty().then_some(Creation {
+        network: *network,
+        genesis: *genesis,
+        device: *device,
+        position: u64::from_be_bytes(*position),
+        claim: *claim,
+        root_prev: *root_prev,
+    })
 }
 
 impl StandsOn {
     fn encode(&self) -> Vec<u8> {
-        use prost::Message;
-        let field = |bytes: &[u8]| [&(bytes.len() as u32).to_be_bytes()[..], bytes].concat();
-        let cells = self.finalization.iter().map(|slots| {
-            let slots = slots
+        let mut out = field(&self.claim);
+        if let Some(trade) = &self.trade {
+            let cells: Vec<u8> = trade
+                .finalization
                 .iter()
-                .map(|slot| field(&slot.to_proto().encode_to_vec()));
-            field(&slots.collect::<Vec<_>>().concat())
-        });
-        std::iter::once(field(&self.claim))
-            .chain(cells)
-            .collect::<Vec<_>>()
-            .concat()
+                .flat_map(|slots| field(&encode_slots(slots)))
+                .collect();
+            out.extend(field(&cells));
+            out.extend(field(&trade.step.to_bytes()));
+            for vault in &trade.creations {
+                out.extend(field(&encode_creation(&vault.creation)));
+                out.extend(field(&encode_slots(&vault.finalization)));
+            }
+        }
+        out
     }
 
     fn decode(mut rest: &[u8]) -> Option<Self> {
-        use prost::Message;
         let claim = take(&mut rest)?.to_vec();
+        if rest.is_empty() {
+            return Some(Self { claim, trade: None });
+        }
+        let mut cells = take(&mut rest)?;
         let mut finalization = Vec::new();
+        while !cells.is_empty() {
+            finalization.push(decode_slots(take(&mut cells)?)?);
+        }
+        let Ok(step) = take(&mut rest)?.try_into() else {
+            return None;
+        };
+        let step = EconomicStatement::from_bytes(step)?;
+        let mut creations = Vec::new();
         while !rest.is_empty() {
-            let mut cell = take(&mut rest)?;
-            let mut slots = Vec::new();
-            while !cell.is_empty() {
-                let Ok(slot) = crate::types::proto::ChainSlotV1::decode(take(&mut cell)?) else {
-                    return None;
-                };
-                slots.push(crate::route_chain::ChainSlot::from_proto(&slot)?);
-            }
-            finalization.push(slots);
+            creations.push(CreatedVault {
+                creation: decode_creation(take(&mut rest)?)?,
+                finalization: decode_slots(take(&mut rest)?)?,
+            });
         }
         Some(Self {
             claim,
-            finalization,
+            trade: Some(StandsOnTrade {
+                finalization,
+                step,
+                creations,
+            }),
         })
     }
 
@@ -410,7 +554,6 @@ pub fn decode_carry_record(bytes: &[u8]) -> Result<(EconomicClaims, AggregatePro
 /// The carry record of `claims` and `proof`, each in its canonical bytes: what
 /// [`decode_carry_record`] decodes.
 pub fn carry_record(claims: &[u8], proof: &[u8]) -> Vec<u8> {
-    let field = |bytes: &[u8]| [&(bytes.len() as u32).to_be_bytes()[..], bytes].concat();
     let node = [field(claims), field(proof)].concat();
     [CARRY_RECORD_MAGIC, &field(&node)].concat()
 }
@@ -430,6 +573,8 @@ pub struct CarriedState {
     /// The entry digest (`storage_cell::entry_digest`) of the claim accepted
     /// at the position before.
     pub claim_prev: D32,
+    /// The digest of the step statement of the position before.
+    pub proof_prev: D32,
     /// The entry digest of the claim accepted at `position`.
     pub claim: D32,
     /// The step's terms, which a payee's credit opens as its source fact.
@@ -441,6 +586,10 @@ pub struct CarriedState {
     /// The carry's authority fact (the statement's authority, cell 24 of the
     /// conditional carry that extends it).
     pub authority: D32,
+    /// Where vaults came from: the genesis root of the vault the step creates,
+    /// or the digest of a trade's vaults' creations
+    /// (`econ_vault_step::econ_origin`); zeros for every other step.
+    pub origin: D32,
 }
 
 fn all_zero(d: &D32) -> bool {
@@ -498,10 +647,12 @@ pub(crate) fn stated_carry(claims: &EconomicClaims) -> Result<CarriedState, Carr
         root_prev: s.root_prev,
         root: s.root,
         claim_prev: s.claim_prev,
+        proof_prev: s.proof_prev,
         claim: s.claim,
         terms: s.anchors,
         history: s.history,
         authority: s.authority,
+        origin: s.origin,
     })
 }
 
@@ -990,10 +1141,12 @@ mod sofi_step_tests {
             root_prev,
             root: d32(field(f, row, "root")),
             claim_prev: [0x0C; 32],
+            proof_prev: [0x0B; 32],
             claim: crate::storage_cell::entry_digest(d.claim),
             terms: vs::econ_sofi_program::sofi_statement(&step, &root_prev),
             history: [0x0F; 32],
             authority: [0x10; 32],
+            origin: vs::econ_sofi_program::origin(&step),
         }
     }
 
@@ -1168,10 +1321,12 @@ mod sofi_step_tests {
                 root_prev: d32(field(&f, row, "root_prev")),
                 root: d32(field(&f, row, "root")),
                 claim_prev: [0x0C; 32],
+                proof_prev: [0x0B; 32],
                 claim: crate::storage_cell::entry_digest(d.claim),
                 terms: [0x0E; 32],
                 history: [0x0F; 32],
                 authority: [0x10; 32],
+                origin: [0x11; 32],
             };
             refused.push((row, bind_to_sofi_step(&c, &d)));
         }

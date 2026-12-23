@@ -44,7 +44,7 @@ pub fn statement(c: &Carry) -> EconomicStatement {
         claim: d[14],
         owed: d[15],
         history: d[16],
-        keys: d[17],
+        origin: d[17],
     }
 }
 

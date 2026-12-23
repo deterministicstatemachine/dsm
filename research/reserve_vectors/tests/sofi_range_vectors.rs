@@ -518,6 +518,23 @@ impl OfflineRecords for NothingKept {
 struct NoConditional;
 
 impl ConditionalPositionResolver for NoConditional {
+    fn finalized_at(
+        &self,
+        leg: &dsm::sofi::wire::PrecommitLeg,
+        attempt: u64,
+        _included: &[dsm::route_chain::ChainSlot],
+    ) -> Result<Option<[u8; 32]>, PeerLineageFailure> {
+        Err(incomplete(&format!("no vault's cell in this store: attempt {attempt} at {:?}", leg.vault_id)))
+    }
+
+    fn created_at(
+        &self,
+        creation: &dsm::economic::payer_carry::Creation,
+        _included: &[dsm::route_chain::ChainSlot],
+    ) -> Result<Option<[u8; 32]>, PeerLineageFailure> {
+        Err(incomplete(&format!("no owner's cell in this store: position {}", creation.position)))
+    }
+
     fn resolve(
         &self,
         _previous: &ValidatedEconomicRoot,
@@ -2643,24 +2660,24 @@ struct ResolvedWorld<'a> {
 /// Register C (seed 0xC3): its faucet claim, its token U (burn | transferable, supply 100,000) and its market vault
 /// of ERA and U (500 ERA, 20,000 U, a 50 bps fee), each step accepted by Core. The vault and U; the vault's objects
 /// and U's policy are put on `shelf`.
-fn second_market(world: &mut World, shelf: &mut Shelf) -> Result<(VaultSide, Token), String> {
+fn second_market(world: &mut World, shelf: &mut Shelf, rows: &mut Book) -> Result<(VaultSide, Token), String> {
     const FEE_BPS: u32 = 50;
-    fn accepted(world: &World, c: &Trader, step: &Admitted, what: &str) -> Result<(), String> {
+    let mut accepted = |world: &World, c: &Trader, step: &Admitted, row: &str, kind: &str, extra: &[(&str, &[u8])]| {
         match core_verdict(world, &c.id, step.position, &step.root).as_str() {
-            "accepted" => Ok(()),
-            verdict => Err(format!("C's {what}: Core gives {verdict}")),
+            "accepted" => rows.row(row, kind, &c.id, step, "accepted", extra),
+            verdict => Err(format!("{row}, C's {kind}: Core gives {verdict}")),
         }
-    }
+    };
     let mut c = Trader::new(ident(0xC3)?);
     let claim = next_faucet_claim(world)?;
     let step = c.claims_the_faucet(world, &claim, &Substrate::plain())?;
-    accepted(world, &c, &step, "faucet claim")?;
+    accepted(world, &c, &step, "k1", "faucet", &[])?;
     let policy = Spec::plain(&c.id, POLICY_FLAG_BURN | POLICY_FLAG_TRANSFERABLE, "UTK", 100_000).policy()?;
     let u = Token::of(policy);
     world.policies.insert(u.commit, u.policy.clone());
     let op = c.id.signs(&create("UTK", 100_000, u.commit, dsm::core::token::TOKEN_CREATION_FEE_ERA))?;
     let step = c.admit_op(world, &op, CreditSourceFacts::GenesisRelease, &Substrate::plain())?;
-    accepted(world, &c, &step, "token")?;
+    accepted(world, &c, &step, "k2", "create", &[("policy", &u.policy), ("policy_commit", &u.commit)])?;
     let ((token_a, amount_a), (token_b, amount_b)) = ordered((era(), 500), (u.commit, 20_000));
     let market = market_policy(token_a, token_b)?;
     let address = policy_object_address(class::MARKET_POLICY, &market).ok_or("no market address")?;
@@ -2678,7 +2695,14 @@ fn second_market(world: &mut World, shelf: &mut Shelf) -> Result<(VaultSide, Tok
         vec![u.policy.clone()],
     )?)?;
     let step = c.admit_op(world, &op, CreditSourceFacts::None, &Substrate::plain())?;
-    accepted(world, &c, &step, "market vault")?;
+    accepted(
+        world,
+        &c,
+        &step,
+        "k3",
+        "vault",
+        &[("vault_id", &genesis.vault_id), ("genesis_root", &genesis.root)],
+    )?;
     shelf.market_objects(&market, FEE_BPS)?;
     shelf.token_policies.insert(u.commit, u.policy.clone());
     Ok((VaultSide::at_genesis(&genesis, Terms::Market { token_a, token_b, fee_bps: FEE_BPS })?, u))
@@ -2694,8 +2718,9 @@ fn second_market(world: &mut World, shelf: &mut Shelf) -> Result<(VaultSide, Tok
 /// - `r3`: a void position at 6 (10 ERA for T at generation 2, attempt 0), its parent r2's conditional claim: the
 ///   lineage stays at r2's root and the vault at generation 2.
 /// - `d7`: a payment of 100 T to A at 7, after the void position.
-/// - `b4`: B's setup with register C's market vault of ERA and U at 8, over d7's claim ([`second_market`]); its
-///   fields are a `sofi_range.bin` setup row's.
+/// - `k1`, `k2`, `k3`: register C's faucet claim, its token U and its market vault of ERA and U ([`second_market`]);
+///   their fields are a `sofi_range.bin` faucet, creation and vault row's.
+/// - `b4`: B's setup with that vault at 8, over d7's claim; its fields are a `sofi_range.bin` setup row's.
 /// - `r4`: a realized release of A's ERA escrow vault (1,000 ERA, outcome "yes", B the recipient) at 9, its parent
 ///   b4's single-root claim.
 /// - `m1`: a realized chain of two legs at 10: 200 T for ERA in A's market vault (generation 2, attempt 1: r3's
@@ -2782,7 +2807,9 @@ fn resolved_book(
     names.push("d7");
 
     // b4: B's relationship with C's market vault, over d7's claim.
-    let (second, u) = second_market(world, &mut shelf)?;
+    let mut rows = Book::default();
+    let (second, u) = second_market(world, &mut shelf, &mut rows)?;
+    names.extend(["k1", "k2", "k3"]);
     let setup = b.setup(&second.id, &d7_claim)?;
     let op = b.setup_op(&setup.body, &setup.body)?;
     let step = b.admit_op(world, &op, CreditSourceFacts::None, &Substrate::plain())?;
@@ -2792,7 +2819,6 @@ fn resolved_book(
         return Err(format!("b4: Core gives {verdict}"));
     }
     let second_leg = Leg::of(&b.id, &setup, &op, &step, &d7_claim)?;
-    let mut rows = Book::default();
     rows.row("b4", "setup", &b.id, &step, &verdict, &[("vault_id", &second.id)])?;
     out.extend(rows.out);
     names.push("b4");

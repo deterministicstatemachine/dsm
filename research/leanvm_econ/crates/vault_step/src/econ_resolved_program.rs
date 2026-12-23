@@ -19,6 +19,7 @@
 use crate::econ::{TAG_CELL_ENTRY, TAG_ROOT_CLAIM_ENVELOPE};
 use crate::econ_trade_program::{self as tr, Place, Refusals, Trade};
 use crate::econ_final_program::{Slot, digest_at, slot, slot_digest};
+use crate::econ_origin::{self as origin, Origins};
 use crate::program::{Witness, cell, cells, digits_u128, literal};
 use crate::reference::{D32, StepWitness, h};
 use crate::successor_stream::Hash;
@@ -202,7 +203,7 @@ pub fn resolved(r: &Resolved<'_>, parent: &Slot, position_prev: u64) -> Result<O
 }
 
 /// The step slot (kind 2) of the position and the carry (kind 3) it states, from the parent carry's slot, its
-/// statement digest and the siblings of `q` under the parent's history.
+/// statement digest, the siblings of `q` under the parent's history and its vaults' creations (none for a void one).
 #[derive(Clone)]
 pub struct Stated {
     pub step: Slot,
@@ -210,14 +211,22 @@ pub struct Stated {
     pub outcome: Outcome,
 }
 
-pub fn stated(parent: &Slot, parent_digest: &D32, position_prev: u64, outcome: &Outcome, siblings: &[D32]) -> Stated {
+pub fn stated(
+    parent: &Slot,
+    parent_digest: &D32,
+    position_prev: u64,
+    outcome: &Outcome,
+    siblings: &[D32],
+    origins: Option<&Origins>,
+) -> Stated {
+    let created = origins.map_or([0; 32], origin::trade_digest);
     let q = position_prev + 1;
     let z = [0u8; 32];
     let at = |i: usize| digest_at(parent, i);
     let step = slot(
         2,
         q,
-        &[at(2), at(4), at(6), at(10), outcome.root, at(30), at(28), outcome.external_commitment, z, at(24), z, z, *parent_digest, z, z, z, at(34), z],
+        &[at(2), at(4), at(6), at(10), outcome.root, at(30), at(28), outcome.external_commitment, z, at(24), z, z, *parent_digest, z, z, z, z, created],
     );
     let entry = crate::history::Entry { network: at(2), genesis: at(4), device: at(6), position: q, claim: outcome.claim, root: outcome.root };
     let history = crate::history::fold(crate::history::leaf(&entry), q, siblings);
@@ -242,10 +251,24 @@ pub fn stated(parent: &Slot, parent_digest: &D32, position_prev: u64, outcome: &
             outcome.claim,
             z,
             history,
-            z,
+            created,
         ],
     );
     Stated { step, carry, outcome: *outcome }
+}
+
+/// The step slot of the resolved position whose carry is `carry`: the carry names its digest as its proof, and so does
+/// the next step as its proof before.
+pub fn step_of(carry: &Slot) -> Slot {
+    let at = |i: usize| digest_at(carry, i);
+    let z = [0u8; 32];
+    let mut step = slot(
+        2,
+        0,
+        &[at(2), at(4), at(6), at(8), at(10), at(12), at(14), at(16), z, at(24), z, z, at(26), z, z, z, z, at(36)],
+    );
+    step[1] = carry[1];
+    step
 }
 
 fn bytes_cells(b: &[u8], n: usize) -> Vec<F128> {
@@ -261,15 +284,16 @@ fn bytes_cells(b: &[u8], n: usize) -> Vec<F128> {
 }
 
 /// The program's hint streams, in the order it pops them, for the position over the parent carry `parent` at
-/// `position_prev` (the node pushes `ec_extends` before them), and what it states. Refused as [`resolved`] refuses.
+/// `position_prev` (the node pushes `ec_extends` before them), its vaults' creations `origins`, and what it states. Refused as [`resolved`] refuses.
 pub fn hints(
     r: &Resolved<'_>,
     parent: &Slot,
     parent_digest: &D32,
     position_prev: u64,
     siblings: &[D32],
+    origins: &Origins,
 ) -> Result<(HintStreams, Stated), String> {
-    let (streams, stated, no) = hints_of_refused(r, parent, parent_digest, position_prev, siblings)?;
+    let (streams, stated, no) = hints_of_refused(r, parent, parent_digest, position_prev, siblings, origins)?;
     no.none()?;
     Ok((streams, stated))
 }
@@ -285,6 +309,7 @@ pub fn hints_of_refused(
     parent_digest: &D32,
     position_prev: u64,
     siblings: &[D32],
+    origins: &Origins,
 ) -> Result<(HintStreams, Stated, Refusals), String> {
     let mut no = Refusals::default();
     let mut pa = parent_of(parent)?;
@@ -316,14 +341,16 @@ pub fn hints_of_refused(
         }
     }
     let out = order.into_iter().map(|n| (n, streams.remove(n).expect("a stream"))).collect();
-    Ok((out, stated(parent, parent_digest, position_prev, &outcome, siblings), no))
+    let created = r.trade.is_some().then_some(origins);
+    Ok((out, stated(parent, parent_digest, position_prev, &outcome, siblings, created), no))
 }
 
 /// The program's constants (without its placeholders) and its functions, the trade's with them, for the node program.
 pub fn parts() -> (String, String) {
     let (head, defs) = SOURCE.split_once("# ---- body ----").expect("the resolved program's body");
     let (trade_head, trade_defs) = tr::parts();
-    (format!("{head}\n{trade_head}"), format!("{trade_defs}\n{defs}"))
+    let (origin_head, origin_defs) = origin::parts();
+    (format!("{head}\n{trade_head}\n{origin_head}"), format!("{trade_defs}\n{origin_defs}\n{defs}"))
 }
 
 fn cell_list(c: &[F128]) -> String {
@@ -355,6 +382,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
         ("RV_ENV_COND_PLACEHOLDER".to_string(), env_cell(ENV_COND)),
     ]);
     p.extend(tr::placeholders());
+    p.extend(origin::placeholders());
     p
 }
 
@@ -374,10 +402,11 @@ pub fn source() -> String {
     format!(
         "{head}\n{vault_defs}\n{rv_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB\n    \
          sx_tab_fill0(tabs)\n    sx_tab_fill123(tabs)\n    pv = HeapBuf(38)\n    hint_witness(pv[0:38], \"rv_parent\")\n    \
-         pd = HeapBuf(2)\n    hint_witness(pd[0:2], \"rv_parent_digest\")\n    own = HeapBuf(40)\n    \
+         pd = HeapBuf(2)\n    hint_witness(pd[0:2], \"rv_parent_digest\")\n    own = HeapBuf(40)\n    org = HeapBuf(4)\n    \
          on = StackBuf(2)\n    hint_witness(on, \"vs_on\")\n    vx = HeapBuf(2 * VS_OUT)\n    \
          for i in unroll(0, 2):\n        if on[i] == 1:\n            vs_step(vx * GEN ** (VS_OUT * i), 0)\n    \
-         rv_resolved(pv, pd[1], pd[GEN], own, vx, on[0], on[1])\n    own[GEN ** 38] = 0\n    own[GEN ** 39] = 0\n    sd = ef_chunk(own, 0, GEN ** 10, 32, 10)\n    pub = GEN ** 0\n    \
+         hint_witness(org[0:4], \"rv_origins\")\n    \
+         rv_resolved(pv, pd[1], pd[GEN], own, vx, on[0], on[1], org)\n    own[GEN ** 38] = 0\n    own[GEN ** 39] = 0\n    sd = ef_chunk(own, 0, GEN ** 10, 32, 10)\n    pub = GEN ** 0\n    \
          pub[1] = sd[0]\n    pub[GEN] = sd[1]\n    return\n"
     )
 }
@@ -401,8 +430,10 @@ pub fn standalone(
     stated: &Stated,
     parent: &Slot,
     parent_digest: &D32,
+    origins: &Origins,
 ) -> (Witness, [F128; 2]) {
     let mut all = vec![("rv_parent", vec![parent.to_vec()]), ("rv_parent_digest", vec![cells(parent_digest).to_vec()])];
+    all.push(("rv_origins", vec![origin::origins_cells(origins)]));
     all.push(("vs_on", vec![(0..2).map(|i| F128::from(u128::from(i < steps.len()))).collect()]));
     all.extend(streams);
     let mut all: Witness = all.into_iter().map(|(k, v)| (k.to_string(), v)).collect();

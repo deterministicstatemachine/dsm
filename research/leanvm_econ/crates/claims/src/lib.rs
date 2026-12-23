@@ -110,9 +110,9 @@ pub struct EconomicStatement {
     /// the root with this position's leaf written. A receiver that kept an earlier head checks it is an ancestor of
     /// this one against it, without walking the positions between.
     pub history: [u8; 32],
-    /// Unused, zero in every statement the second program makes: the narrowed carry checks no acceptance bundle, so it
-    /// holds no EK keys. Kept so the statement's layout (18 digests) is unchanged.
-    pub keys: [u8; 32],
+    /// Where vaults came from (`vault_step::econ_origin`): in the owner's creation step, the genesis root of the vault
+    /// it creates; in a trade's position, the digest of its vaults' creations; zero in every other statement.
+    pub origin: [u8; 32],
 }
 
 /// A step, its claim not yet registered, or a carry, the step with the claim registered for it; or a reserve-lineage
@@ -127,7 +127,7 @@ pub enum EconomicKind {
     /// step_{g-1}, `claim_prev` and `proof_prev` release g's recipient genesis and device, `operation` its operation
     /// digest, `witness` its recipient position (a value), `anchors` and `manifest` its claimant key, `authority` the
     /// authority fact of its entry, `parent` the statement digest of the RC_{g-1} proof it extends, `owed` (zero
-    /// once discharged), `history`; `proof`, `claim` and `keys` zero.
+    /// once discharged), `history`; `proof`, `claim` and `origin` zero.
     Reserve,
 }
 
@@ -318,7 +318,7 @@ impl EconomicStatement {
             &self.claim,
             &self.owed,
             &self.history,
-            &self.keys,
+            &self.origin,
         ]
     }
 
@@ -355,7 +355,7 @@ impl EconomicStatement {
             claim: d32(14),
             owed: d32(15),
             history: d32(16),
-            keys: d32(17),
+            origin: d32(17),
             position: u64::from_le_bytes(bytes[1 + 18 * 32..].try_into().expect("8 bytes")),
         })
     }
@@ -423,7 +423,7 @@ mod tests {
             &mut chain.claim,
             &mut chain.owed,
             &mut chain.history,
-            &mut chain.keys,
+            &mut chain.origin,
         ] {
             *field = [fill; 32];
             fill += 1;
