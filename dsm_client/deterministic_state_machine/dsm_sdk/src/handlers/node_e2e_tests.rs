@@ -6368,6 +6368,82 @@ async fn one_order_fills_through_two_vaults_of_the_same_pair() {
     }
 }
 
+/// A trade whose vault moves under it goes on from the head it moved to. B
+/// reads the vault's header; A's swap then consumes the head it names, before
+/// B drafts. B's walk finds that head consumed and drafts at the one A's swap
+/// left, and every later stage of B's trade takes the vault from there, though
+/// the header it read first names the head before: its proof is made, its
+/// exercise is written and its position resolves Realized in the same trade.
+/// MUTATION CONTROL: `chain_past_withheld_pairs` not keeping the consuming
+/// exercise leaves B's proof without the vault at its leg's parent: the
+/// position stays unresolved, `RetriesExhausted`: red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_trade_whose_vault_moved_after_its_header_was_read_is_carried_out() {
+    use crate::sdk::sofi_flow::{draft_trade, exercise_draft, PositionState};
+    let p = Pair::boot(500, 200).await;
+    let m = open_market(&p).await;
+    set_up(&p.a, &m.vault_id).await;
+    realized_trade(&p, &m, 10).await;
+    let set = canonical_set(NETWORK).expect("the pinned set");
+    let era_before = balance(&p.b, &m.era);
+
+    p.b.enter();
+    let accepted = dsm::sofi::resolve::AcceptedGeneses::default();
+    let kept = crate::sdk::sofi_reads::KeptReadings::default();
+    let read_first = {
+        let standing =
+            crate::sdk::sofi_flow::standing(&p.b.router().core_sdk).expect("B's standing");
+        let verifying = standing
+            .context_kept(&set, &accepted, &kept)
+            .expect("a verifier");
+        let chain = verifying
+            .verifier()
+            .chain(&m.vault_id)
+            .expect("B reads the vault");
+        chain.head().expect("its head").1
+    };
+
+    let moved = invoke(&p.a, "sofi.trade", args(&trade_request(&p, &m, 5))).await;
+    let (_, state) = position_of(&moved, "sofi.trade");
+    assert_eq!(state, generated::SofiPositionState::Realized as i32);
+    crate::test_support::two_device::carries_settled().await;
+
+    p.b.enter();
+    let core = &p.b.router().core_sdk;
+    let standing = crate::sdk::sofi_flow::standing(core).expect("B's standing");
+    let verifying = standing
+        .context_kept(&set, &accepted, &kept)
+        .expect("a verifier");
+    let intent = crate::sdk::sofi_flow::TradeIntent {
+        vault_ids: vec![m.vault_id],
+        token_in_policy_commit: m.era,
+        token_out_policy_commit: m.tkn,
+        amount_in: 10,
+        min_amount_out: 1,
+    };
+    let draft = draft_trade(core, &set, &intent, &standing, &verifying.verifier())
+        .await
+        .expect("a draft");
+    assert_ne!(
+        draft.precommit().legs()[0].parent_root,
+        read_first,
+        "B drafts at the head A's swap left"
+    );
+    let outcome = exercise_draft(
+        core,
+        &set,
+        &verifying,
+        draft,
+        &accepted,
+        &crate::sdk::vault_proof_io::PositionTurn::take().await,
+    )
+    .await
+    .expect("the trade runs");
+    assert_eq!(outcome.state, PositionState::Realized);
+    assert_eq!(balance(&p.b, &m.era), era_before - 10);
+}
+
 /// A trade reads its vault's open head cell once for each walk that needs
 /// it. B, set up with nothing, trades one hop through A's vault: the check
 /// before the setup walks the vault, the trade walks it and finds its live

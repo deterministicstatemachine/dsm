@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The acceptances a payment opens with, attached by reference.
 //!
 //! Owner, 2026-12-21: "Attach by reference. … Reference the existing

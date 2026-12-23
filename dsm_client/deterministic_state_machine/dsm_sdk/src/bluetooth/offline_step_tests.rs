@@ -1811,68 +1811,74 @@ fn pending_era() -> u64 {
     .expect("the payments received offline")
 }
 
-/// What `device`'s wallet shows held pending: its answer to
-/// `wallet.pendingOffline`.
-async fn pending_offline_shown(
-    device: &OfflineDevice,
-) -> Vec<dsm::types::proto::PendingOfflineReceiptView> {
-    device.device.enter();
-    let res = crate::bridge::AppRouter::query(
-        device.device.router(),
-        crate::bridge::AppQuery {
-            path: "wallet.pendingOffline".to_string(),
-            params: Vec::new(),
-        },
-    )
-    .await;
-    assert!(
-        res.success,
-        "wallet.pendingOffline: {:?}",
-        res.error_message
-    );
-    match crate::handlers::response_helpers::decode_local_envelope(&res.data)
-        .expect("wallet.pendingOffline answers locally")
-        .payload
-    {
-        Some(dsm::types::proto::envelope::Payload::PendingOfflineValueResponse(r)) => r.receipts,
-        other => panic!("expected PendingOfflineValueResponse, got {other:?}"),
-    }
-}
+// Off with the end-to-end test below, which alone reads it.
+//
+// /// What `device`'s wallet shows held pending: its answer to
+// /// `wallet.pendingOffline`.
+// async fn pending_offline_shown(
+//     device: &OfflineDevice,
+// ) -> Vec<dsm::types::proto::PendingOfflineReceiptView> {
+//     device.device.enter();
+//     let res = crate::bridge::AppRouter::query(
+//         device.device.router(),
+//         crate::bridge::AppQuery {
+//             path: "wallet.pendingOffline".to_string(),
+//             params: Vec::new(),
+//         },
+//     )
+//     .await;
+//     assert!(
+//         res.success,
+//         "wallet.pendingOffline: {:?}",
+//         res.error_message
+//     );
+//     match crate::handlers::response_helpers::decode_local_envelope(&res.data)
+//         .expect("wallet.pendingOffline answers locally")
+//         .payload
+//     {
+//         Some(dsm::types::proto::envelope::Payload::PendingOfflineValueResponse(r)) => r.receipts,
+//         other => panic!("expected PendingOfflineValueResponse, got {other:?}"),
+//     }
+// }
 
-/// `device`'s ERA row as `balance.list` answers it.
-async fn era_row_shown(device: &OfflineDevice) -> dsm::types::proto::BalanceGetResponse {
-    device.device.enter();
-    let res = crate::bridge::AppRouter::query(
-        device.device.router(),
-        crate::bridge::AppQuery {
-            path: "balance.list".to_string(),
-            params: Vec::new(),
-        },
-    )
-    .await;
-    assert!(res.success, "balance.list: {:?}", res.error_message);
-    let rows = match crate::handlers::response_helpers::decode_local_envelope(&res.data)
-        .expect("balance.list answers locally")
-        .payload
-    {
-        Some(dsm::types::proto::envelope::Payload::BalancesListResponse(b)) => b.balances,
-        other => panic!("expected BalancesListResponse, got {other:?}"),
-    };
-    rows.into_iter()
-        .find(|r| r.token_id.eq_ignore_ascii_case("ERA"))
-        .expect("ERA is listed")
-}
+// Off with the end-to-end test below, which alone reads it.
+//
+// /// `device`'s ERA row as `balance.list` answers it.
+// async fn era_row_shown(device: &OfflineDevice) -> dsm::types::proto::BalanceGetResponse {
+//     device.device.enter();
+//     let res = crate::bridge::AppRouter::query(
+//         device.device.router(),
+//         crate::bridge::AppQuery {
+//             path: "balance.list".to_string(),
+//             params: Vec::new(),
+//         },
+//     )
+//     .await;
+//     assert!(res.success, "balance.list: {:?}", res.error_message);
+//     let rows = match crate::handlers::response_helpers::decode_local_envelope(&res.data)
+//         .expect("balance.list answers locally")
+//         .payload
+//     {
+//         Some(dsm::types::proto::envelope::Payload::BalancesListResponse(b)) => b.balances,
+//         other => panic!("expected BalancesListResponse, got {other:?}"),
+//     };
+//     rows.into_iter()
+//         .find(|r| r.token_id.eq_ignore_ascii_case("ERA"))
+//         .expect("ERA is listed")
+// }
 
-/// The alias the entered device's contacts hold for `peer`.
-fn alias_of(device: &OfflineDevice, peer: &OfflineDevice) -> String {
-    device.device.enter();
-    crate::storage::client_db::get_all_contacts()
-        .expect("the contacts")
-        .into_iter()
-        .find(|c| c.device_id == peer.device.device_id)
-        .expect("the peer is a contact")
-        .alias
-}
+// Off with the end-to-end test below, which alone reads it.
+//
+// /// The alias the entered device's contacts hold for `peer`.
+// fn alias_of(device: &OfflineDevice, peer: &OfflineDevice) -> String {
+//     device.device.enter();
+//     crate::storage::client_db::get_all_contacts()
+//         .expect("the contacts")
+//         .into_iter()
+//         .find(|c| c.device_id == peer.device.device_id)
+//         .expect("the peer is a contact")
+//         .alias
+// }
 
 /// The spends A's anchor released that no boundary of A's online history has
 /// exposed yet.
@@ -2415,169 +2421,174 @@ async fn a_rejected_bearer_transfer_spends_no_counter_step_and_frees_the_relatio
     assert_committed_on_both(&a, &b, &next);
 }
 
-/// End to end (owner, 2026-11-07: an offline payment needs a board on both sides, the money
-/// received lands in the receiver's own offline balance, and it moves online only by the receiver's
-/// own unload). A loads 20 ERA into its offline account; B validates A's online history through the
-/// load. A pays B 7, then 3 more before A goes online again — the second payment carries A's chain
-/// of spends from the account B recorded (SA-116). B's board commits each receive, and B holds the
-/// 10 in its offline account's received amount, shown as waiting, in neither its online balance nor
-/// its loaded allocation. With A never back online, B's one unload action writes A's steps it was
-/// carried to A's origin cells and moves each payment online by an admitted transition of its own,
-/// once — each proved from A's cells (DSM Amendment A39). A comes back later and unloads what
-/// is left; nothing is counted twice. A second unload of B's moves nothing more. B then spends the
-/// result online, and A takes it.
-/// MUTATION CONTROL: `wallet.pendingOffline` answering from the settled rows
-/// too, or `balance.list` adding the value held received to `available`, turns
-/// this red.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn an_offline_payment_runs_end_to_end_load_spend_receive_unload_and_spend_online() {
-    use crate::economic_fixtures::whole_era;
-
-    let (pair, a, b, appliance, _) = bearer_pair().await;
-    let era_before = era_row_shown(&b).await;
-    let first = bearer_payment_over_ble(&a, &b, &bearer_transfer(&b, whole_era(7))).await;
-    assert_committed_on_both(&a, &b, &first);
-    let second = bearer_payment_over_ble(&a, &b, &bearer_transfer(&b, whole_era(3))).await;
-    assert_committed_on_both(&a, &b, &second);
-    assert_eq!(unexposed_spends(&a, &appliance), 2, "A's two spends wait");
-
-    b.device.enter();
-    assert_eq!(
-        pending_era(),
-        whole_era(10),
-        "B holds both payments, waiting for their unload"
-    );
-    let era = crate::policy::resolve_policy_commit_strict(b"ERA").expect("ERA");
-    let b_bundle = appliance.receiver.pin().bundle;
-    let received_held = |what: &str| {
-        b.device.enter();
-        b.device
-            .router()
-            .core_sdk
-            .device_head()
-            .expect("B's head")
-            .offline_account(&b_bundle)
-            .map(|account| account.received(&era))
-            .expect(what)
-    };
-    assert_eq!(
-        received_held("received"),
-        Some(whole_era(10)),
-        "both payments are in what B's offline account holds received"
-    );
-    let payer = alias_of(&b, &a);
-    let shown = pending_offline_shown(&b).await;
-    assert_eq!(
-        shown
-            .iter()
-            .map(|r| (
-                r.ticker.as_str(),
-                r.base_units,
-                r.display_amount.as_str(),
-                r.payer.as_str()
-            ))
-            .collect::<Vec<_>>(),
-        [
-            ("ERA", whole_era(7), "7.00", payer.as_str()),
-            ("ERA", whole_era(3), "3.00", payer.as_str()),
-        ],
-        "B's wallet shows each payment waiting"
-    );
-    assert!(
-        shown
-            .iter()
-            .all(|r| r.asset == dsm::core::token::token_state_manager::era_policy_commit()),
-        "each names ERA's policy commit"
-    );
-    let era_held = era_row_shown(&b).await;
-    assert_eq!(
-        era_held.available, era_before.available,
-        "the value received is not in the balance"
-    );
-    assert_eq!(
-        era_held
-            .offline_allocation
-            .map(|allocation| allocation.base_units),
-        Some(0),
-        "nor in the loaded allocation: B's board, which stated its bundle at the receive, holds \
-         nothing loaded"
-    );
-    assert_eq!(pair.b.era_balance(), 0, "B is credited nothing online");
-    let refused = pair.b.send(&pair.a, whole_era(1)).await;
-    assert!(
-        !refused.success,
-        "B spent online what it received offline before it was unloaded"
-    );
-    // A is not back online. B's unload writes A's steps it was carried to A's origin cells and
-    // settles both payments from the cells alone (DSM Amendment A39).
-    let moved = unload_received(&b).await;
-    assert_eq!(
-        (moved.moved, moved.waiting),
-        (2, 0),
-        "B's unload moved both payments online without A: {}",
-        moved.message
-    );
-    assert_eq!(
-        unexposed_spends(&a, &appliance),
-        2,
-        "A has not been back online: its spends are still its own to carry"
-    );
-    b.device.enter();
-    assert_eq!(pending_era(), 0, "nothing received is waiting");
-    assert_eq!(
-        pending_offline_shown(&b).await,
-        Vec::new(),
-        "a payment unloaded is shown waiting no more"
-    );
-    assert_eq!(
-        received_held("unloaded"),
-        Some(0),
-        "the unload took both payments out of what B's account holds received"
-    );
-    assert_eq!(
-        pair.b.era_balance(),
-        whole_era(10),
-        "B's online balance holds what it was paid offline"
-    );
-
-    // A comes back later and unloads what is left: its boundary carries both spends, which its
-    // cells already hold. Nothing is counted twice: 90 online on A, 10 on B, of the 100 funded.
-    a.device.enter();
-    a.device
-        .offline_boundary("wallet.unloadOffline", "10.00")
-        .await
-        .expect("the unload");
-    assert_eq!(
-        unexposed_spends(&a, &appliance),
-        0,
-        "the unload carried A's spends online"
-    );
-    assert_eq!(
-        pair.a.era_balance(),
-        whole_era(90),
-        "A's online balance: 100 funded, 20 loaded, 10 unloaded"
-    );
-    pair.b.sync().await;
-    b.device.enter();
-    let again = unload_received(&b).await;
-    assert_eq!((again.moved, again.waiting), (0, 0), "{}", again.message);
-    assert_eq!(
-        pair.b.era_balance(),
-        whole_era(10),
-        "a second unload moves nothing again"
-    );
-
-    let sent = pair.b.send(&pair.a, whole_era(10)).await;
-    assert!(sent.success, "B spends online: {:?}", sent.error_message);
-    assert_eq!(pair.b.era_balance(), 0, "B's online send debited");
-    let synced = pair.a.sync().await;
-    assert_eq!(
-        pair.a.era_balance(),
-        whole_era(100),
-        "A received B's online payment: {synced:?}"
-    );
-}
+// Off since 2026-12-22 (owner: "leave the offline off the path for right,
+// just at this moment"): an offline step has no proof yet, so no receiver
+// takes what its wallet does online after it (DSM Amendment A47). The code
+// is kept as it was, to come back with that proof.
+//
+// /// End to end (owner, 2026-11-07: an offline payment needs a board on both sides, the money
+// /// received lands in the receiver's own offline balance, and it moves online only by the receiver's
+// /// own unload). A loads 20 ERA into its offline account; B validates A's online history through the
+// /// load. A pays B 7, then 3 more before A goes online again — the second payment carries A's chain
+// /// of spends from the account B recorded (SA-116). B's board commits each receive, and B holds the
+// /// 10 in its offline account's received amount, shown as waiting, in neither its online balance nor
+// /// its loaded allocation. With A never back online, B's one unload action writes A's steps it was
+// /// carried to A's origin cells and moves each payment online by an admitted transition of its own,
+// /// once — each proved from A's cells (DSM Amendment A39). A comes back later and unloads what
+// /// is left; nothing is counted twice. A second unload of B's moves nothing more. B then spends the
+// /// result online, and A takes it.
+// /// MUTATION CONTROL: `wallet.pendingOffline` answering from the settled rows
+// /// too, or `balance.list` adding the value held received to `available`, turns
+// /// this red.
+// #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// #[serial]
+// async fn an_offline_payment_runs_end_to_end_load_spend_receive_unload_and_spend_online() {
+//     use crate::economic_fixtures::whole_era;
+//
+//     let (pair, a, b, appliance, _) = bearer_pair().await;
+//     let era_before = era_row_shown(&b).await;
+//     let first = bearer_payment_over_ble(&a, &b, &bearer_transfer(&b, whole_era(7))).await;
+//     assert_committed_on_both(&a, &b, &first);
+//     let second = bearer_payment_over_ble(&a, &b, &bearer_transfer(&b, whole_era(3))).await;
+//     assert_committed_on_both(&a, &b, &second);
+//     assert_eq!(unexposed_spends(&a, &appliance), 2, "A's two spends wait");
+//
+//     b.device.enter();
+//     assert_eq!(
+//         pending_era(),
+//         whole_era(10),
+//         "B holds both payments, waiting for their unload"
+//     );
+//     let era = crate::policy::resolve_policy_commit_strict(b"ERA").expect("ERA");
+//     let b_bundle = appliance.receiver.pin().bundle;
+//     let received_held = |what: &str| {
+//         b.device.enter();
+//         b.device
+//             .router()
+//             .core_sdk
+//             .device_head()
+//             .expect("B's head")
+//             .offline_account(&b_bundle)
+//             .map(|account| account.received(&era))
+//             .expect(what)
+//     };
+//     assert_eq!(
+//         received_held("received"),
+//         Some(whole_era(10)),
+//         "both payments are in what B's offline account holds received"
+//     );
+//     let payer = alias_of(&b, &a);
+//     let shown = pending_offline_shown(&b).await;
+//     assert_eq!(
+//         shown
+//             .iter()
+//             .map(|r| (
+//                 r.ticker.as_str(),
+//                 r.base_units,
+//                 r.display_amount.as_str(),
+//                 r.payer.as_str()
+//             ))
+//             .collect::<Vec<_>>(),
+//         [
+//             ("ERA", whole_era(7), "7.00", payer.as_str()),
+//             ("ERA", whole_era(3), "3.00", payer.as_str()),
+//         ],
+//         "B's wallet shows each payment waiting"
+//     );
+//     assert!(
+//         shown
+//             .iter()
+//             .all(|r| r.asset == dsm::core::token::token_state_manager::era_policy_commit()),
+//         "each names ERA's policy commit"
+//     );
+//     let era_held = era_row_shown(&b).await;
+//     assert_eq!(
+//         era_held.available, era_before.available,
+//         "the value received is not in the balance"
+//     );
+//     assert_eq!(
+//         era_held
+//             .offline_allocation
+//             .map(|allocation| allocation.base_units),
+//         Some(0),
+//         "nor in the loaded allocation: B's board, which stated its bundle at the receive, holds \
+//          nothing loaded"
+//     );
+//     assert_eq!(pair.b.era_balance(), 0, "B is credited nothing online");
+//     let refused = pair.b.send(&pair.a, whole_era(1)).await;
+//     assert!(
+//         !refused.success,
+//         "B spent online what it received offline before it was unloaded"
+//     );
+//     // A is not back online. B's unload writes A's steps it was carried to A's origin cells and
+//     // settles both payments from the cells alone (DSM Amendment A39).
+//     let moved = unload_received(&b).await;
+//     assert_eq!(
+//         (moved.moved, moved.waiting),
+//         (2, 0),
+//         "B's unload moved both payments online without A: {}",
+//         moved.message
+//     );
+//     assert_eq!(
+//         unexposed_spends(&a, &appliance),
+//         2,
+//         "A has not been back online: its spends are still its own to carry"
+//     );
+//     b.device.enter();
+//     assert_eq!(pending_era(), 0, "nothing received is waiting");
+//     assert_eq!(
+//         pending_offline_shown(&b).await,
+//         Vec::new(),
+//         "a payment unloaded is shown waiting no more"
+//     );
+//     assert_eq!(
+//         received_held("unloaded"),
+//         Some(0),
+//         "the unload took both payments out of what B's account holds received"
+//     );
+//     assert_eq!(
+//         pair.b.era_balance(),
+//         whole_era(10),
+//         "B's online balance holds what it was paid offline"
+//     );
+//
+//     // A comes back later and unloads what is left: its boundary carries both spends, which its
+//     // cells already hold. Nothing is counted twice: 90 online on A, 10 on B, of the 100 funded.
+//     a.device.enter();
+//     a.device
+//         .offline_boundary("wallet.unloadOffline", "10.00")
+//         .await
+//         .expect("the unload");
+//     assert_eq!(
+//         unexposed_spends(&a, &appliance),
+//         0,
+//         "the unload carried A's spends online"
+//     );
+//     assert_eq!(
+//         pair.a.era_balance(),
+//         whole_era(90),
+//         "A's online balance: 100 funded, 20 loaded, 10 unloaded"
+//     );
+//     pair.b.sync().await;
+//     b.device.enter();
+//     let again = unload_received(&b).await;
+//     assert_eq!((again.moved, again.waiting), (0, 0), "{}", again.message);
+//     assert_eq!(
+//         pair.b.era_balance(),
+//         whole_era(10),
+//         "a second unload moves nothing again"
+//     );
+//
+//     let sent = pair.b.send(&pair.a, whole_era(10)).await;
+//     assert!(sent.success, "B spends online: {:?}", sent.error_message);
+//     assert_eq!(pair.b.era_balance(), 0, "B's online send debited");
+//     let synced = pair.a.sync().await;
+//     assert_eq!(
+//         pair.a.era_balance(),
+//         whole_era(100),
+//         "A received B's online payment: {synced:?}"
+//     );
+// }
 
 /// `wallet.unloadReceived` on `device`: Rust's answer.
 async fn unload_received(device: &OfflineDevice) -> dsm::types::proto::UnloadReceivedResponse {
@@ -3227,44 +3238,49 @@ async fn a_receiver_that_rejected_answers_the_prepare_again_with_its_rejection()
         .is_empty());
 }
 
-/// Online after offline, on one relationship. Chain tips are per-device
-/// values: each device's next online step is signed under the relationship
-/// leaf its offline step ended at, and its peer pins that leaf from the step's
-/// verified receipts — the sender's confirm at the receiver's commit, the
-/// receiver's acknowledgment at the sender's. After an offline step from A to
-/// B, A's online send to B is taken by B, and B's back to A by A.
-/// MUTATION CONTROL: the receiver not moving its pin of the sender's head at
-/// its commit (`peer_pin_receiver`), or the sender not moving its pin of the
-/// receiver's head on the acknowledgment (`peer_pin_sender_ack`), leaves that
-/// device refusing its peer's online send and turns this red.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn online_sends_after_an_offline_step_are_taken_in_both_directions() {
-    use crate::economic_fixtures::whole_era;
-
-    let (pair, a, b, _appliance, _payment) = loaded_pair(100, 100).await;
-    let (a_before, b_before) = (pair.a.era_balance(), pair.b.era_balance());
-    let step = offline_step(&a, &b, marked(&b, 1)).await;
-    assert_committed_on_both(&a, &b, &step);
-
-    let sent = pair.a.send(&pair.b, whole_era(1)).await;
-    assert!(sent.success, "A sends online: {:?}", sent.error_message);
-    let synced = pair.b.sync().await;
-    assert_eq!(
-        pair.b.era_balance(),
-        b_before + whole_era(1),
-        "B took A's online send: {synced:?}"
-    );
-    pair.a.sync().await;
-    let sent = pair.b.send(&pair.a, whole_era(2)).await;
-    assert!(sent.success, "B sends online: {:?}", sent.error_message);
-    let synced = pair.a.sync().await;
-    assert_eq!(
-        pair.a.era_balance(),
-        a_before - whole_era(1) + whole_era(2),
-        "A took B's online send: {synced:?}"
-    );
-}
+// Off since 2026-12-22 (owner: "leave the offline off the path for right,
+// just at this moment"): an offline step has no proof yet, so no receiver
+// takes what its wallet does online after it (DSM Amendment A47). The code
+// is kept as it was, to come back with that proof.
+//
+// /// Online after offline, on one relationship. Chain tips are per-device
+// /// values: each device's next online step is signed under the relationship
+// /// leaf its offline step ended at, and its peer pins that leaf from the step's
+// /// verified receipts — the sender's confirm at the receiver's commit, the
+// /// receiver's acknowledgment at the sender's. After an offline step from A to
+// /// B, A's online send to B is taken by B, and B's back to A by A.
+// /// MUTATION CONTROL: the receiver not moving its pin of the sender's head at
+// /// its commit (`peer_pin_receiver`), or the sender not moving its pin of the
+// /// receiver's head on the acknowledgment (`peer_pin_sender_ack`), leaves that
+// /// device refusing its peer's online send and turns this red.
+// #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// #[serial]
+// async fn online_sends_after_an_offline_step_are_taken_in_both_directions() {
+//     use crate::economic_fixtures::whole_era;
+//
+//     let (pair, a, b, _appliance, _payment) = loaded_pair(100, 100).await;
+//     let (a_before, b_before) = (pair.a.era_balance(), pair.b.era_balance());
+//     let step = offline_step(&a, &b, marked(&b, 1)).await;
+//     assert_committed_on_both(&a, &b, &step);
+//
+//     let sent = pair.a.send(&pair.b, whole_era(1)).await;
+//     assert!(sent.success, "A sends online: {:?}", sent.error_message);
+//     let synced = pair.b.sync().await;
+//     assert_eq!(
+//         pair.b.era_balance(),
+//         b_before + whole_era(1),
+//         "B took A's online send: {synced:?}"
+//     );
+//     pair.a.sync().await;
+//     let sent = pair.b.send(&pair.a, whole_era(2)).await;
+//     assert!(sent.success, "B sends online: {:?}", sent.error_message);
+//     let synced = pair.a.sync().await;
+//     assert_eq!(
+//         pair.a.era_balance(),
+//         a_before - whole_era(1) + whole_era(2),
+//         "A took B's online send: {synced:?}"
+//     );
+// }
 
 /// SA-114. A proposal its receiver never saw, delivered after the
 /// relationship moved past the tip it was made on, is refused as stale and

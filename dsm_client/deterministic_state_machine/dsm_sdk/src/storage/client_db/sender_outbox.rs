@@ -1070,17 +1070,17 @@ mod tests {
             .optional()?)
     }
 
-    fn rec(nonce: u8) -> SenderOutboxRecord {
+    fn rec(which: u8) -> SenderOutboxRecord {
         SenderOutboxRecord {
             relationship_key: [0x11u8; 32],
             canonical_parent: [0x22u8; 32],
-            proposal_nonce: [nonce; 32],
+            proposal_nonce: [which; 32],
             canonical_child: [0x33u8; 32],
-            commitment: [0x44u8 ^ nonce; 32],
+            commitment: [0x44u8 ^ which; 32],
             projection_parent: [0xAAu8; 32],
             projection_target: [0xBBu8; 32],
             routing_address: "ROUTE".to_string(),
-            submission_id: dsm::crypto::spool_address::submission_id(&[0x44u8 ^ nonce; 32]),
+            submission_id: dsm::crypto::spool_address::submission_id(&[0x44u8 ^ which; 32]),
             envelope_bytes: vec![0xEEu8; 64],
             local_expected_prev: None,
             is_first_ek_step: true,
@@ -1105,6 +1105,16 @@ mod tests {
             content_digest: ArtifactRole::CountersignB.content_digest(&body),
             routing_address: None,
         }
+    }
+
+    /// The countersign deltas kept for `r`'s proposal. Its evidence half stays
+    /// beside them from the send on.
+    fn countersigns_of(r: &SenderOutboxRecord) -> Vec<SenderOutboxArtifact> {
+        load_sender_outbox_artifacts(&r.relationship_key, &r.canonical_parent, &r.proposal_nonce)
+            .expect("artifacts")
+            .into_iter()
+            .filter(|kept| kept.role == ArtifactRole::CountersignB)
+            .collect()
     }
 
     fn with_conn<T>(f: impl FnOnce(&Connection) -> T) -> T {
@@ -1527,12 +1537,7 @@ mod tests {
                 "pass {pass}: counterparty head advanced to the recipient's ek_pk_b"
             );
             assert_eq!(
-                load_sender_outbox_artifacts(
-                    &r.relationship_key,
-                    &r.canonical_parent,
-                    &r.proposal_nonce,
-                )
-                .expect("artifacts"),
+                countersigns_of(&r),
                 vec![artifact.clone()],
                 "pass {pass}: the countersign delta is kept once"
             );
@@ -1576,13 +1581,7 @@ mod tests {
             "the EK head CAS ROLLED BACK with the refused pin"
         );
         assert!(
-            load_sender_outbox_artifacts(
-                &r.relationship_key,
-                &r.canonical_parent,
-                &r.proposal_nonce,
-            )
-            .expect("artifacts")
-            .is_empty(),
+            countersigns_of(&r).is_empty(),
             "the countersign delta is NOT kept when its record aborts"
         );
     }

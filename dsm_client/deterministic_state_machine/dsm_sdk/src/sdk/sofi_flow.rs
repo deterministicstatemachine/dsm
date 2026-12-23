@@ -2351,12 +2351,18 @@ pub(crate) async fn chain_past_withheld_pairs(
             }
             // The head the chain named was consumed while it was walked:
             // the chain stands at the record the consuming exercise carries.
+            // The header as this operation read it names the head that was
+            // consumed: the exercise is kept as its newest entry, for the
+            // operation's later contexts to find the vault at.
             Walked::Consumed(attempt) => {
                 let past = match verifier
                     .chain_past(vault_id, &head, attempt)
                     .map_err(verifier_error)?
                 {
-                    Some(past) => past,
+                    Some(past) => {
+                        keep_consuming_operation(verifier, vault_id, &head, attempt)?;
+                        past
+                    }
                     None => verifier.chain(vault_id).map_err(verifier_error)?,
                 };
                 chains.insert(*vault_id, past);
@@ -2369,6 +2375,41 @@ pub(crate) async fn chain_past_withheld_pairs(
     Err(refuse(
         "every nearby attempt key is held by an exercise whose withheld pair was registered",
     ))
+}
+
+/// Keep the exercise final at `vault_id`'s key `attempt` of `head` as the
+/// newest entry of the vault's header for the rest of the operation
+/// ([`LiveSofiReads::keep_newer_operation`]).
+fn keep_consuming_operation(
+    verifier: &Verifier<'_, LiveSofiReads<'_>>,
+    vault_id: &D32,
+    head: &D32,
+    attempt: u64,
+) -> Result<(), DsmError> {
+    let VaultGenesis::Accepted(genesis) =
+        verifier.vault_genesis(vault_id).map_err(verifier_error)?
+    else {
+        return Err(refuse("the vault's genesis is not accepted"));
+    };
+    let cell = dsm::sofi::exercise::HeaderCell::new(
+        vault_id,
+        genesis.genesis_root(),
+        verifier.members,
+        &verifier.set_id,
+    )
+    .map_err(|e| refuse(format!("the vault's header cell: {e:?}")))?;
+    let read = verifier
+        .read_attempt_cell(vault_id, head, attempt)
+        .map_err(verifier_error)?
+        .map_err(|missing| {
+            refuse(format!(
+                "the reads do not decide attempt {attempt}: {missing:?}"
+            ))
+        })?;
+    let operation = read
+        .exercise()
+        .ok_or_else(|| refuse(format!("attempt {attempt} holds no exercise")))?;
+    verifier.reads.keep_newer_operation(&cell, operation)
 }
 
 /// `V°` of one vault: its state mutation to `post_state`, and this trader's

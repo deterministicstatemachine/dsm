@@ -1313,6 +1313,86 @@ async fn deliver_each_once(p: &Pair, relay: &ForwardRelay) {
     }
 }
 
+/// A payment asked for before the application's write grant reaches the wallet
+/// waits for the grant: it is not answered as failed, nothing is paid, and the
+/// first sync once the grant is held carries it out.
+/// MUTATION CONTROL: `payment_waits` not asking whether the grant is held
+/// answers the request as failed: red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_payment_asked_for_before_the_write_grant_arrives_waits_for_it() {
+    use crate::storage::client_db;
+    let p = Pair::boot(500, 200).await;
+    let wild = create_token(&p.a, "WILD", 1_000_000).await;
+    let relay = ForwardRelay::start().await;
+    let made = offer(&p.a, &relay, &wild).await;
+    let session = connect(&p, &relay, &made.code).await;
+    let sent = p.a.send_token(&p.b, "WILD", 20).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    settle(&p).await;
+
+    // The wallet as it stands between connecting and its next sync: its
+    // write key offered, the application's grant not read yet.
+    p.b.enter();
+    let own = client_db::own_write_authorization(&p.a.device_id)
+        .expect("the wallet's row")
+        .expect("the wallet offered its write key");
+    let grant = own.grant.expect("the application's grant");
+    client_db::get_connection()
+        .expect("the wallet's database")
+        .lock()
+        .expect("its connection")
+        .execute(
+            "UPDATE relationship_write_authorization SET grant_id = NULL, grant_wire = NULL \
+             WHERE counterparty_device_id = ?1 AND direction = 'outbound'",
+            rusqlite::params![p.a.device_id.as_slice()],
+        )
+        .expect("the grant set aside");
+
+    let held = balance(&p.b, &wild);
+    let asked = request(
+        &p.a,
+        &relay,
+        &session,
+        generated::connect_app_request_intent_v1::Kind::Pay(generated::ConnectPayV1 {
+            policy_commit: wild.to_vec(),
+            amount: 1,
+            memo: "before the grant".into(),
+        }),
+    )
+    .await;
+    let synced = sync_and_deliver(&p, &relay).await;
+    assert!(
+        synced.sessions[0]
+            .last_error
+            .contains("write grant is not held yet"),
+        "{}",
+        synced.sessions[0].last_error
+    );
+    let waiting = status(&p.a, &session, asked).await;
+    assert_eq!(
+        generated::ConnectOutcome::try_from(waiting.outcome),
+        Ok(generated::ConnectOutcome::Unspecified),
+        "{}",
+        waiting.reason
+    );
+    assert_eq!(balance(&p.b, &wild), held, "nothing is paid yet");
+
+    p.b.enter();
+    client_db::record_grant_received(&p.a.device_id, &own.relationship_instance_id, &grant)
+        .expect("the grant read");
+    sync_clean(&p, &relay).await;
+    carried_out(&p.b, &session, asked).await;
+    assert_eq!(balance(&p.b, &wild), held - 1);
+    let paid = status(&p.a, &session, asked).await;
+    assert_eq!(
+        fact(&paid),
+        generated::ConnectFact::Paid,
+        "{}",
+        paid.fact_detail
+    );
+}
+
 /// A payment the player approves while an earlier payment of the wallet's to
 /// the application is not delivered yet is not lost: the approval is kept,
 /// the request stays on the phone marked approved, and the first sync after

@@ -383,6 +383,27 @@ impl<'a> LiveSofiReads<'a> {
         self.once.keep_live_attempt(vault_id, parent_root, attempt)
     }
 
+    /// Keep `operation`, the exercise final at the key of the head this
+    /// operation read from `cell`, as the vault's newest entry there: the
+    /// header points at it once its pointer is written, and until then the
+    /// reading this operation keeps names the head it consumed. Every later
+    /// context of the operation then takes the vault from it. A header this
+    /// operation has not read is read when it is asked for.
+    pub(crate) fn keep_newer_operation(
+        &self,
+        cell: &dsm::sofi::exercise::HeaderCell,
+        operation: &dsm::sofi::exercise::RecognizedExercise,
+    ) -> Result<(), DsmError> {
+        let of = cell_id(cell.routed());
+        let mut headers = self.once.headers.lock().map_err(|e| {
+            DsmError::storage(format!("the readings kept: {e}"), None::<std::io::Error>)
+        })?;
+        for (_, read) in headers.iter_mut().filter(|((id, _), _)| *id == of) {
+            read.operations.push(operation.clone());
+        }
+        Ok(())
+    }
+
     /// The live attempt a draft's walk at `parent_root` of `vault_id` kept,
     /// taken: it names one fulfillment's attempt, once.
     pub(crate) fn take_live_attempt(
