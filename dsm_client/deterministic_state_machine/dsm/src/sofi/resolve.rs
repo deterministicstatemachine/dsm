@@ -1912,7 +1912,8 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         // nothing (SoFi Amendment S36). Rebuilt for its keys, it carries
         // each leg's record and their one proof, made here: what holds a key
         // is recognized from the key's own bytes, records and all.
-        let (records, recognize): (_, fn(&[u8]) -> Option<RecognizedExercise>) = match rebuilt {
+        type Recognize = fn(&[u8]) -> Option<RecognizedExercise>;
+        let (records, recognize): (_, Recognize) = match rebuilt {
             Rebuilt::ForItsKeys(parent) => {
                 let trader = match super::vault_proof::TraderSide::of(&objects, &evidence.closure) {
                     Ok(trader) => trader,

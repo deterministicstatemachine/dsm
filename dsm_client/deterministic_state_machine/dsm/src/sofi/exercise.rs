@@ -880,7 +880,7 @@ pub(crate) mod fixtures {
     use crate::sofi::conformance::derive_policy_fulfillments;
     use crate::sofi::derive::precommit_id;
     use crate::sofi::publication::Publication;
-    use crate::sofi::proven_trader::{market, swap_fixture_n, trader, Market};
+    use crate::sofi::proven_trader_tests::{market, swap_fixture_n, trader, Market};
     use crate::sofi::validation::fixtures::Fixture;
     use crate::sofi::wire::AttemptEntry;
     use std::collections::BTreeMap;
@@ -1019,7 +1019,7 @@ mod tests {
     use crate::crypto::sphincs::generate_sphincs_keypair;
     use crate::sofi::publication::Publication;
     use crate::sofi::registration::fulfillment_proves_the_device;
-    use crate::sofi::proven_trader::{market, swap_fixture_n, trader, Pays};
+    use crate::sofi::proven_trader_tests::{market, swap_fixture_n, trader, Pays};
     use crate::route_chain::fixtures::{committed_set, committed_set_id, Cell};
     use crate::route_chain::{CellFact, ChainState, ROUTE_LEN};
 

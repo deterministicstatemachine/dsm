@@ -388,7 +388,7 @@ if [[ "$checked" -ne 1 ]]; then
   echo "[FAIL] CheckedRecord is stated $checked times in $proof; exactly one construction earns it"
   exit 1
 fi
-if ! awk '/^pub fn check_records\(/{f=1} f&&/aggregate\.verify\(&claims\)/{verified=1} f&&verified&&/CheckedRecord \{/{found=1} f&&/^\}/{exit} END{exit !found}' "$proof"; then
+if ! awk '/^pub fn check_records\(/{f=1} f&&/aggregate\.verify_economic\(&stated_claims\)/{verified=1} f&&verified&&/CheckedRecord \{/{found=1} f&&/^\}/{exit} END{exit !found}' "$proof"; then
   echo "[FAIL] the one CheckedRecord literal is not inside check_records, after its proof is verified"
   exit 1
 fi

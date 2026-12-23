@@ -860,7 +860,7 @@ mod tests {
         classify_attempt, resolve_position, trader_parent_impossible, walk, AttemptClass,
         Incomplete, KeyFacts, Resolution,
     };
-    use crate::sofi::proven_trader::swap_fixture_n;
+    use crate::sofi::proven_trader_tests::swap_fixture_n;
     use crate::sofi::validation::fixtures::Fixture;
     use crate::sofi::validation::trader_credits;
     use crate::sofi::wire::{TraderFulfillmentBody, TraderPrecommitBody};

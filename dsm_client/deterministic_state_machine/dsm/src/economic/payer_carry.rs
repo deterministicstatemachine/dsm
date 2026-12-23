@@ -54,7 +54,7 @@ use econ_vault_step as vs;
 /// A carry record's leading bytes, what it is and its layout's version; the
 /// carry follows, length-prefixed.
 pub const CARRY_RECORD_MAGIC: &[u8] = b"DSM/economic-proof/carry-record/v2";
-/// The economic engine's version: its own, apart from beta's vault engine.
+/// The engine's version. The same engine proves a trade's vault steps.
 pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// The economic program (the narrowed carry's) under the economic engine: the
 /// Fiat-Shamir digest of its bytecode. Re-pinned from a244922e... for the

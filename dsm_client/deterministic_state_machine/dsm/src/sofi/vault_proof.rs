@@ -1189,13 +1189,13 @@ impl LegSteps {
 #[cfg(test)]
 mod tests {
     //! A trade's records and its one proof, made by a trader whose register is
-    //! proven ([`proven_trader`]): the honest record verifies, and every field
+    //! proven ([`proven_trader_tests`]): the honest record verifies, and every field
     //! a reader relies on, changed, is refused.
 
     use super::*;
     use crate::sofi::exercise::fixtures::{exercise_by, Built};
     use econ_aggregation::EconomicStatement;
-    use crate::sofi::proven_trader::{market, Market, Pays};
+    use crate::sofi::proven_trader_tests::{market, Market, Pays};
 
     /// `bytes` checked as the one record `proof` is the proof of.
     fn check_record(bytes: &[u8], proof: &ExerciseProof) -> Result<CheckedRecord, ProofRefused> {

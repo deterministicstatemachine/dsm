@@ -500,7 +500,7 @@ fn debit_objects(r: &RawStep) -> dsm::economic::payer_carry::DebitObjects<'_> {
 /// from Core's vector: A's carry of payment 1 is verified and bound to the debit Core accepts; then each carry the
 /// owner's "Missing or invalid proofs must result in rejection" covers is refused by Core, each for its own reason:
 /// none at all, a valid carry of another payment, a stale carry, another device's carry, a tampered carry, and a
-/// proof of the vault engine.
+/// proof of a vault step alone.
 /// MUTATION CONTROL: dropping any one of Core's checks (position, register, device, claim, source fact, the proof)
 /// turns its line red.
 #[test]

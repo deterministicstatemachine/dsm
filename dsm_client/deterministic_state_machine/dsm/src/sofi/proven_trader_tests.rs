@@ -127,7 +127,7 @@ enum What<'a> {
     /// The faucet's payout under `release`, drawn on the reserve's proof.
     Faucet {
         release: &'a [u8],
-        reserve: Proven,
+        reserve: Box<Proven>,
     },
     /// The creation of the token of `policy`.
     Creation {
@@ -362,7 +362,7 @@ impl Trader {
         let (owed, kind) = match what {
             What::Faucet { release, reserve } => {
                 source = Some(children.len());
-                children.push(reserve);
+                children.push(*reserve);
                 let step = econ::faucet_step(&inputs, release).expect("the faucet claim");
                 (Owed::of_faucet(&step), EconomicStepKind::Faucet(step))
             }
@@ -460,7 +460,7 @@ impl Trader {
             },
             What::Faucet {
                 release: &release,
-                reserve: reserve_carry,
+                reserve: Box::new(reserve_carry),
             },
         );
     }

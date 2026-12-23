@@ -642,8 +642,18 @@ async fn a_debit_naming_another_lineage_is_never_accepted_by_its_device() {
     let proof = proof_of(source, &registered)
         .await
         .expect("an honest, funded debit has its proof");
+    let set = crate::sdk::storage_set::canonical_set(NETWORK).expect("canonical set");
+    let proof = crate::sdk::econ_proof::job::published_record(
+        &set,
+        &source.genesis,
+        &source.device_id,
+        registered.position,
+        proof,
+    )
+    .await
+    .expect("published as an honest wallet publishes it");
     crate::sdk::econ_proof::transport::publish(
-        &crate::sdk::storage_set::canonical_set(NETWORK).expect("canonical set"),
+        &set,
         &crate::sdk::econ_proof::transport::locator(
             &source.genesis,
             &source.device_id,
