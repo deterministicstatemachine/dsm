@@ -335,6 +335,17 @@ pub trait ConditionalPositionResolver {
         parent: &ParentClaimRef,
         held: &SofiResolutionClaim,
     ) -> Result<(ValidatedEconomicRoot, AcceptedClaim), PeerLineageFailure>;
+
+    /// The trade, by its external commitment `E`, that `included` proves final
+    /// at the cell of `leg`'s vault for `attempt`: the completion proof made
+    /// for it, checked by Core's own check. `None` when it proves none, and
+    /// `Incomplete` while the cell's reads do not decide it.
+    fn finalized_at(
+        &self,
+        leg: &crate::sofi::wire::PrecommitLeg,
+        attempt: u64,
+        included: &[crate::route_chain::ChainSlot],
+    ) -> Result<Option<[u8; 32]>, PeerLineageFailure>;
 }
 
 /// What one check of a peer cost, in lookup stages: one carry verified for
@@ -407,7 +418,9 @@ impl<T> Checked<T> {
 /// carry proves (the claim final at the cell routed from that root, with the
 /// predicate any device runs, as Amendment A14 states the step); and the carry
 /// bound to that exact debit, its source fact recomputed from the debit's
-/// terms. No position before the target is read. A missing carry, or one that
+/// terms. A step that stands on what a SoFi trade paid includes that trade's
+/// finalization at its vaults' cells, or it is refused. No position before the
+/// target is read. A missing carry, or one that
 /// does not verify or bind, is [`PeerLineageFailure::CarryRefused`]: nothing
 /// accepts the step without one. A step the carry does not cover (anything but
 /// a transfer debit) is refused the same way.
@@ -1755,7 +1768,9 @@ impl Verifier<'_> {
     /// the payer's carry; a faucet claim's after, to the release its
     /// validation established final); and the step is validated natively from
     /// that root in `role`. The first carry
-    /// that passes is the one the step is accepted through. No position before
+    /// that passes is the one the step is accepted through. A step that stands
+    /// on what a SoFi trade paid includes that trade's finalization
+    /// ([`Self::includes_its_trades_finalization`]). No position before
     /// `position` is read.
     fn carried_step(
         &self,
@@ -1846,6 +1861,10 @@ impl Verifier<'_> {
                 refusals.push(refusal);
                 continue;
             }
+            if let Err(refusal) = self.includes_its_trades_finalization(&record, &carried)? {
+                refusals.push(refusal);
+                continue;
+            }
             let step = self.full_step(genesis, device_id, position, &parent, &claim, role)?;
             if step.validated_root().economic_root() != carried.root {
                 refusals.push(CarryRefusal::OtherRoot);
@@ -1926,6 +1945,55 @@ impl Verifier<'_> {
             1 => refusals.remove(0),
             _ => CarryRefusal::NoneBinds(refusals),
         }))
+    }
+
+    /// Whether a carried step that stands on what a SoFi trade paid includes
+    /// that trade's finalization. A carry states a trade's result and never
+    /// that the vault's cell took the trade; the finalization made when the
+    /// cell did says so, and only the trade that took the cell has one. No
+    /// position of the payer's is read for it.
+    fn includes_its_trades_finalization(
+        &self,
+        record: &[u8],
+        carried: &crate::economic::payer_carry::CarriedState,
+    ) -> Result<Result<(), crate::economic::payer_carry::CarryRefusal>, PeerLineageFailure> {
+        use crate::economic::payer_carry::{CarryRefusal, StandsOn};
+        let before = match carried.position.checked_sub(1) {
+            Some(before) if before > 0 => before,
+            Some(..) | None => return Ok(Ok(())),
+        };
+        let on = match StandsOn::of(record, carried) {
+            Ok(on) => on,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
+        let Some((precommit, fulfillment)) = crate::sofi::exercise::trade_of_claim(&on.claim)
+        else {
+            return Ok(Ok(()));
+        };
+        if *precommit.realize_root() != carried.root_prev {
+            return Ok(Ok(()));
+        }
+        let refused = Ok(Err(CarryRefusal::TradeNotFinalized { position: before }));
+        if precommit.legs().len() != on.finalization.len() {
+            return refused;
+        }
+        for (leg, included) in precommit.legs().iter().zip(&on.finalization) {
+            let named = fulfillment
+                .attempts()
+                .iter()
+                .find(|a| a.vault_id == leg.vault_id);
+            let Some(named) = named else {
+                return refused;
+            };
+            let holds = self
+                .conditional
+                .finalized_at(leg, named.attempt, included)
+                .map_err(|failure| at_position(before, failure))?;
+            if holds != Some(*precommit.external_commitment()) {
+                return refused;
+            }
+        }
+        Ok(Ok(()))
     }
 
     /// The state of `(genesis, device_id)` this check proved at the highest
@@ -2625,6 +2693,18 @@ mod tests {
     struct NoResolution;
 
     impl ConditionalPositionResolver for NoResolution {
+        fn finalized_at(
+            &self,
+            leg: &crate::sofi::wire::PrecommitLeg,
+            attempt: u64,
+            _included: &[crate::route_chain::ChainSlot],
+        ) -> Result<Option<[u8; 32]>, PeerLineageFailure> {
+            Err(PeerLineageFailure::Incomplete(format!(
+                "no vault's cell in this test: attempt {attempt} at {:?}",
+                leg.vault_id
+            )))
+        }
+
         fn resolve(
             &self,
             previous: &ValidatedEconomicRoot,
@@ -3523,6 +3603,18 @@ mod tests {
     }
 
     impl ConditionalPositionResolver for AnswersFor {
+        fn finalized_at(
+            &self,
+            leg: &crate::sofi::wire::PrecommitLeg,
+            attempt: u64,
+            _included: &[crate::route_chain::ChainSlot],
+        ) -> Result<Option<[u8; 32]>, PeerLineageFailure> {
+            Err(PeerLineageFailure::Incomplete(format!(
+                "no vault's cell in this test: attempt {attempt} at {:?}",
+                leg.vault_id
+            )))
+        }
+
         fn resolve(
             &self,
             _previous: &ValidatedEconomicRoot,

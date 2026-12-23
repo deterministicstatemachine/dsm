@@ -47,8 +47,8 @@ use super::escrow::{
     VerdictCellRead,
 };
 use super::exercise::{
-    attempt_completion, attempt_resolution, AttemptCell, AttemptCellRead, HeaderCell, HeaderRead,
-    RecognizedExercise,
+    attempt_completion, attempt_resolution, finalized_exercise, AttemptCell, AttemptCellRead,
+    HeaderCell, HeaderRead, RecognizedExercise,
 };
 use super::facts::{
     establish, establish_ground, establish_key_ground, refuted_in_hand, Established,
@@ -3471,6 +3471,32 @@ impl<R: SofiReads + ?Sized> crate::economic::peer_lineage::ConditionalPositionRe
             .after(previous, parent)
             .peer_position(previous, parent, held)?;
         Ok((advanced.root, advanced.claim))
+    }
+
+    fn finalized_at(
+        &self,
+        leg: &super::wire::PrecommitLeg,
+        attempt: u64,
+        included: &[crate::route_chain::ChainSlot],
+    ) -> Result<Option<D32>, PeerLineageFailure> {
+        let undecided = |why: String| {
+            PeerLineageFailure::Incomplete(format!("the cell of the trade's vault: {why}"))
+        };
+        let cell = AttemptCell::new(
+            &leg.vault_id,
+            &leg.parent_root,
+            attempt,
+            self.members,
+            &self.set_id,
+        )
+        .map_err(|e| undecided(format!("{e:?}")))?;
+        let evidence = self
+            .reads
+            .cell(cell.routed(), &cell.keeps())
+            .map_err(|e| undecided(format!("{e:?}")))?;
+        let proven = finalized_exercise(&cell, &evidence, included)
+            .map_err(|missing| undecided(format!("{missing:?}")))?;
+        Ok(proven.map(|exercise| *exercise.external_commitment()))
     }
 }
 

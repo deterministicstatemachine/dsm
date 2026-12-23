@@ -1327,8 +1327,7 @@ pub async fn resolve_pending_position(
         &pending.operation_digest,
         &leaves,
         &set.id(),
-        &held,
-        carry.as_deref(),
+        (&held, carry.as_deref()),
     )?;
     // The position is admitted: its carry is the trade's own proof when it Realized, and is proven over the parent's
     // when it is Void, from what the admission recorded.

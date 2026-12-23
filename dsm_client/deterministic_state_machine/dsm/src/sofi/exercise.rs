@@ -644,6 +644,42 @@ pub fn attempt_completion(
     completion_proof(&cell.cell, evidence, exercise_at(cell))
 }
 
+/// Check `slots`, the completion proof made for the exercise final at an
+/// attempt cell, against the reads in `evidence` (storage spec §9): the
+/// exercise it proves final there, or `None` when it proves none.
+pub fn finalized_exercise(
+    cell: &AttemptCell,
+    evidence: &CellEvidence,
+    slots: &[crate::route_chain::ChainSlot],
+) -> Result<Option<RecognizedExercise>, Missing> {
+    use crate::route_chain::{check_completion_proof, ProofRefusal};
+    let Some(held) = attempt_resolution(cell, evidence)?.into_exercise() else {
+        return Ok(None);
+    };
+    let proof = CompletionProof {
+        value: held.bytes().to_vec(),
+        slots: slots.to_vec(),
+    };
+    match check_completion_proof(&cell.cell, evidence, &proof, exercise_at(cell)) {
+        Ok(exercise) => Ok(Some(exercise)),
+        Err(ProofRefusal::Invalid(..)) => Ok(None),
+        Err(ProofRefusal::Missing(missing)) => Err(missing),
+    }
+}
+
+/// `P` and `F` of the trade a register claim's exact bytes hold; `None` for a
+/// claim that is not a trade's.
+pub fn trade_of_claim(claim: &[u8]) -> Option<(TraderPrecommitBody, TraderFulfillmentBody)> {
+    let Ok(held) = crate::sofi::wire::AuthorizedSofiResolutionClaim::decode(claim) else {
+        return None;
+    };
+    let Ok(precommit) = TraderPrecommitBody::decode(held.precommit()) else {
+        return None;
+    };
+    let (_, fulfillment) = crate::sofi::publication::recognize_fulfillment(held.fulfillment())?;
+    Some((precommit, fulfillment.body))
+}
+
 // ── the vault's header cell ────────────────────────────────────────────────
 
 /// The header cell of `vault_id`'s chain from `genesis_root`: one cell at

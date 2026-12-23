@@ -449,8 +449,7 @@ impl CoreSDK {
         operation_digest: &[u8; 32],
         leaves: &dsm::sofi::lineage::InstalledLeaves,
         storage_set_id: &[u8; 32],
-        held: &[u8],
-        carry: Option<&[u8]>,
+        (held, carry): (&[u8], Option<&[u8]>),
     ) -> Result<(), DsmError> {
         if dsm::storage_cell::entry_digest(held) != advanced.root.claim_entry() {
             return Err(DsmError::invalid_operation(

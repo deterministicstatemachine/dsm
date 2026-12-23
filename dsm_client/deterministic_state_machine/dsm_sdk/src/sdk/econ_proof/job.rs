@@ -656,7 +656,17 @@ fn publish_kept(job: &Job, records: Vec<store::Owed>) -> String {
 /// for its payee, a credit's for its payer's check of the release, and each the device's own to recover after a
 /// restore), and the history witness for the next position kept with it, owed under the witness locator: a restore
 /// takes the head carry and that witness, folded to the carry's history, and reads no earlier position.
+///
+/// The carry goes out with what its step stands on: the claim one position before and, where that is a trade's, the
+/// finalization made for the trade.
 fn own_records(job: &Job, record: Vec<u8>) -> Result<Vec<store::Owed>, String> {
+    let record = job.runtime.block_on(published_record(
+        &job.set,
+        &job.genesis,
+        &job.device,
+        job.position,
+        record,
+    ))?;
     let next = job
         .position
         .checked_add(1)
@@ -683,6 +693,108 @@ fn own_records(job: &Job, record: Vec<u8>) -> Result<Vec<store::Owed>, String> {
             },
         ])
         .collect())
+}
+
+/// `record`, this device's carry at `position` alone, as the device publishes it: with what its step stands on
+/// ([`stands_on`]).
+pub async fn published_record(
+    set: &crate::sdk::storage_set::StorageSet,
+    genesis: &D32,
+    device: &D32,
+    position: u64,
+    record: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    Ok(
+        match stands_on(set, genesis, device, position, &record).await? {
+            Some(on) => on.included_in(&record),
+            None => record,
+        },
+    )
+}
+
+/// What the step at `position` stands on, included with its carry `record`: this device's claim one position before and, where
+/// the step stands on what a trade there paid, the finalization this device kept of the trade at each vault's cell.
+/// `None` at the register's first position.
+async fn stands_on(
+    set: &crate::sdk::storage_set::StorageSet,
+    genesis: &D32,
+    device: &D32,
+    position: u64,
+    record: &[u8],
+) -> Result<Option<dsm::economic::payer_carry::StandsOn>, String> {
+    let before = match position.checked_sub(1) {
+        Some(before) if before > 0 => before,
+        Some(_) | None => return Ok(None),
+    };
+    let stated =
+        engine::statement(&bind::decode_carry(record)?.0).ok_or("the carry states nothing")?;
+    let claim = parent_claim(set, genesis, device, before, stated.claim_prev).await?;
+    let trade = dsm::sofi::exercise::trade_of_claim(&claim)
+        .filter(|(precommit, _)| *precommit.realize_root() == stated.root_prev);
+    let mut finalization = Vec::new();
+    if let Some((precommit, fulfillment)) = trade {
+        for leg in precommit.legs() {
+            let attempt = fulfillment
+                .attempts()
+                .iter()
+                .find(|a| a.vault_id == leg.vault_id)
+                .ok_or("F names no attempt for a leg of P")?
+                .attempt;
+            let cell = crate::sdk::sofi_exercise::attempt_cell(
+                set,
+                &leg.vault_id,
+                &leg.parent_root,
+                attempt,
+            )
+            .map_err(|e| format!("the vault's cell: {e}"))?;
+            let kept = crate::storage::client_db::completion_proofs::slots_at(cell.routed())
+                .map_err(|e| format!("the trade's finalization: {e}"))?
+                .ok_or(format!(
+                    "this device kept no finalization of its trade at {before}"
+                ))?;
+            finalization.push(kept);
+        }
+    }
+    Ok(Some(dsm::economic::payer_carry::StandsOn {
+        claim,
+        finalization,
+    }))
+}
+
+/// The exact bytes of this device's claim at `before`, the one its next carry names by the entry digest `named`: as this device kept it when it was admitted, or, for the head a restore installed, as its own register holds
+/// it.
+async fn parent_claim(
+    set: &crate::sdk::storage_set::StorageSet,
+    genesis: &D32,
+    device: &D32,
+    before: u64,
+    named: D32,
+) -> Result<Vec<u8>, String> {
+    use crate::storage::client_db::economic_lineage;
+    let names = |claim: &Vec<u8>| dsm::storage_cell::entry_digest(claim) == named;
+    let frozen = economic_lineage::get_frozen_root_claim(before)
+        .map_err(|e| format!("the frozen claim at {before}: {e}"))?
+        .map(|(_, claim)| claim)
+        .filter(names);
+    if let Some(claim) = frozen {
+        return Ok(claim);
+    }
+    let resolved = economic_lineage::get_resolved_claim(before)
+        .map_err(|e| format!("the resolved claim at {before}: {e}"))?
+        .filter(names);
+    if let Some(claim) = resolved {
+        return Ok(claim);
+    }
+    crate::sdk::economic_registers::register_key_values(set, genesis, device, before)
+        .await
+        .map_err(|e| format!("this device's claim at {before}: {e}"))?
+        .iter()
+        .filter_map(|bytes| dsm::route_chain::RouteEntry::decode(bytes))
+        .map(|entry| entry.value)
+        .find(names)
+        .ok_or(format!(
+            "no member holds the claim this device accepted at {before}"
+        ))
 }
 
 /// What a job came to: a row for the position, or let go with no verdict (its position not admitted in time, or a new

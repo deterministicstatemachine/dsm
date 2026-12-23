@@ -150,6 +150,12 @@ pub enum CarryRefusal {
     /// The credit statement the carry gives is not the one the credit's
     /// objects and the payer's debit give.
     OtherCreditStatement,
+    /// The payer did not include the claim its carry names one position before,
+    /// so nothing says whether the step stands on a trade.
+    ParentClaimNotIncluded,
+    /// The step stands on what a SoFi trade paid, and the trade's finalization
+    /// at the vaults' cells is not included, or is not that trade's.
+    TradeNotFinalized { position: u64 },
     /// The carry does not continue the state this check proved of the payer.
     NotTheProvedHead(String),
     /// Every candidate under the payer's locator was refused, each for its
@@ -221,6 +227,15 @@ impl core::fmt::Display for CarryRefusal {
                 f,
                 "the carry's credit statement is not the one the credit and the payer's debit give"
             ),
+            Self::ParentClaimNotIncluded => write!(
+                f,
+                "the claim the carry names one position before is not included with it"
+            ),
+            Self::TradeNotFinalized { position } => write!(
+                f,
+                "the step stands on the trade at position {position}, and no finalization of \
+                 that trade at its vaults' cells is included"
+            ),
             Self::NotTheProvedHead(why) => {
                 write!(
                     f,
@@ -288,17 +303,98 @@ fn take<'a>(rest: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(field)
 }
 
-/// A carry record's carry: its claims and its proof, decoded, not verified.
-pub fn decode_carry_record(bytes: &[u8]) -> Result<(EconomicClaims, AggregateProof), CarryRefusal> {
+/// What a payer includes with its carry past the register's first position: the
+/// claim its step stands on and, where that claim is a SoFi trade whose result
+/// the step stands on, the finalization made for the trade at each vault's
+/// cell, in `P`'s leg order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StandsOn {
+    pub claim: Vec<u8>,
+    pub finalization: Vec<Vec<crate::route_chain::ChainSlot>>,
+}
+
+impl StandsOn {
+    fn encode(&self) -> Vec<u8> {
+        use prost::Message;
+        let field = |bytes: &[u8]| [&(bytes.len() as u32).to_be_bytes()[..], bytes].concat();
+        let cells = self.finalization.iter().map(|slots| {
+            let slots = slots
+                .iter()
+                .map(|slot| field(&slot.to_proto().encode_to_vec()));
+            field(&slots.collect::<Vec<_>>().concat())
+        });
+        std::iter::once(field(&self.claim))
+            .chain(cells)
+            .collect::<Vec<_>>()
+            .concat()
+    }
+
+    fn decode(mut rest: &[u8]) -> Option<Self> {
+        use prost::Message;
+        let claim = take(&mut rest)?.to_vec();
+        let mut finalization = Vec::new();
+        while !rest.is_empty() {
+            let mut cell = take(&mut rest)?;
+            let mut slots = Vec::new();
+            while !cell.is_empty() {
+                let Ok(slot) = crate::types::proto::ChainSlotV1::decode(take(&mut cell)?) else {
+                    return None;
+                };
+                slots.push(crate::route_chain::ChainSlot::from_proto(&slot)?);
+            }
+            finalization.push(slots);
+        }
+        Some(Self {
+            claim,
+            finalization,
+        })
+    }
+
+    /// `record`, a carry alone, with this included: what a payer publishes.
+    pub fn included_in(&self, record: &[u8]) -> Vec<u8> {
+        let included = self.encode();
+        [
+            record,
+            &(included.len() as u32).to_be_bytes(),
+            included.as_slice(),
+        ]
+        .concat()
+    }
+
+    /// What `record` includes, held to its carry: the claim is the one the
+    /// carry names one position before, by its entry digest.
+    pub fn of(record: &[u8], carried: &CarriedState) -> Result<Self, CarryRefusal> {
+        record_parts(record)?
+            .1
+            .and_then(Self::decode)
+            .filter(|on| crate::storage_cell::entry_digest(&on.claim) == carried.claim_prev)
+            .ok_or(CarryRefusal::ParentClaimNotIncluded)
+    }
+}
+
+/// A carry record's two parts: its carry, and what the payer includes with it
+/// ([`StandsOn`]); `None` where the record holds the carry alone, as a trade's
+/// own does and the first position's.
+fn record_parts(bytes: &[u8]) -> Result<(&[u8], Option<&[u8]>), CarryRefusal> {
     let refused = |why: &str| CarryRefusal::NotACarryRecord(why.to_string());
     let mut rest = bytes
         .strip_prefix(CARRY_RECORD_MAGIC)
         .ok_or_else(|| refused("its leading bytes are not a carry record's"))?;
     let node = take(&mut rest).ok_or_else(|| refused("the record is cut short"))?;
-    if !rest.is_empty() {
-        return Err(refused("the record has bytes past its carry"));
+    if rest.is_empty() {
+        return Ok((node, None));
     }
-    let mut node = node;
+    let included = take(&mut rest).ok_or_else(|| refused("what it includes is cut short"))?;
+    if !rest.is_empty() {
+        return Err(refused("the record has bytes past what it includes"));
+    }
+    Ok((node, Some(included)))
+}
+
+/// A carry record's carry: its claims and its proof, decoded, not verified.
+pub fn decode_carry_record(bytes: &[u8]) -> Result<(EconomicClaims, AggregateProof), CarryRefusal> {
+    let refused = |why: &str| CarryRefusal::NotACarryRecord(why.to_string());
+    let (mut node, _) = record_parts(bytes)?;
     let claims = take(&mut node).ok_or_else(|| refused("the carry's claims are cut short"))?;
     let proof = take(&mut node).ok_or_else(|| refused("the carry's proof is cut short"))?;
     if !node.is_empty() {
