@@ -52,34 +52,31 @@ pub const OUTBOX_SUBMITTING: &str = "submitting";
 pub const OUTBOX_SUBMITTED: &str = "submitted";
 /// Submission may or may not have landed — reconcile forward, never roll back.
 pub const OUTBOX_SUBMISSION_UNCERTAIN: &str = "submission_uncertain";
-/// Finalized on the acceptance proof; the `RelationshipFinalizedV1`
-/// certificate is frozen but has NOT reached storage quorum. The sender's gate
-/// stays armed; the post-quorum sweep is the ONE deleter that moves this row
-/// on (to `gc_pending`) and clears the gate, in one transaction.
-pub const OUTBOX_FINALIZATION_CHECKPOINT_PENDING: &str = "finalization_checkpoint_pending";
-/// Finalized on the acceptance proof; spool copies still need collecting.
+/// Final: a storage quorum took the send into the recipient's inbox, and the
+/// sender finalized on that acknowledgement (owner, 2026-12-21: "It needs to
+/// confirm that it hit the receiver's inbox, though. No counter-signature or
+/// anything."). Spool copies still need collecting.
 pub const OUTBOX_GC_PENDING: &str = "gc_pending";
 /// Transport GC done. Terminal.
 pub const OUTBOX_COMPLETE: &str = "complete";
 
 /// Every status a `sender_outbox` row can hold: the table's `CHECK` lists
 /// exactly these.
-pub const OUTBOX_STATUSES: [&str; 8] = [
+pub const OUTBOX_STATUSES: [&str; 7] = [
     OUTBOX_ECONOMIC_ADMISSION_PENDING,
     OUTBOX_PENDING_SUBMIT,
     OUTBOX_SUBMITTING,
     OUTBOX_SUBMITTED,
     OUTBOX_SUBMISSION_UNCERTAIN,
-    OUTBOX_FINALIZATION_CHECKPOINT_PENDING,
     OUTBOX_GC_PENDING,
     OUTBOX_COMPLETE,
 ];
 
-/// The statuses of a send already final for its peer: its gate released by
-/// the post-quorum checkpoint sweep. Every other status — a send held for its
-/// admission, unsent, in flight, uncertain or awaiting its checkpoint, and any
-/// status added later — is a send the peer has not been made final for, so it
-/// holds the relationship's online gate. This is the one list that decides it.
+/// The statuses of a send already final: a storage quorum took it into the
+/// recipient's inbox and its gate went in the same transaction. Every other
+/// status — a send held for its admission, unsent, in flight or uncertain, and
+/// any status added later — is a send not yet delivered, so it holds the
+/// relationship's online gate. This is the one list that decides it.
 pub const OUTBOX_SETTLED_STATUSES: [&str; 2] = [OUTBOX_GC_PENDING, OUTBOX_COMPLETE];
 
 /// The name a row of `sender_outbox_artifacts` stores its artifact's role
@@ -88,7 +85,6 @@ pub fn artifact_role_name(role: ArtifactRole) -> &'static str {
     match role {
         ArtifactRole::EvidenceA => "evidence_a",
         ArtifactRole::CountersignB => "countersign_b",
-        ArtifactRole::RelationshipFinalized => "relationship_finalized",
     }
 }
 
@@ -96,7 +92,6 @@ fn artifact_role_from_name(s: &str) -> Result<ArtifactRole> {
     match s {
         "evidence_a" => Ok(ArtifactRole::EvidenceA),
         "countersign_b" => Ok(ArtifactRole::CountersignB),
-        "relationship_finalized" => Ok(ArtifactRole::RelationshipFinalized),
         other => Err(anyhow!("unknown sender_outbox_artifacts.role: {other}")),
     }
 }
@@ -104,8 +99,7 @@ fn artifact_role_from_name(s: &str) -> Result<ArtifactRole> {
 /// Whether an artifact belongs to the INITIAL logical send — what
 /// `deliver_frozen_logical_send` ships and the resubmit sweep replays under
 /// the transfer's route. Only the A-side evidence does; the countersign delta
-/// is received, and the certificate has its own frozen route and its own
-/// sweep.
+/// is received.
 pub fn is_initial_send_artifact(role: ArtifactRole) -> bool {
     matches!(role, ArtifactRole::EvidenceA)
 }
@@ -127,9 +121,8 @@ pub struct SenderOutboxArtifact {
     /// Role-domain-separated address of the payload this artifact carries.
     pub content_digest: [u8; 32],
     /// The frozen route this artifact is submitted under, when it is NOT the
-    /// owning outbox's route: `Some` for `RelationshipFinalized` (the
-    /// recipient's route, frozen at finalize), `None` for the initial-send
-    /// artifacts (which ride the transfer's route).
+    /// owning outbox's route. `None` for every artifact today: the initial-send
+    /// artifacts ride the transfer's route and a countersign is received.
     pub routing_address: Option<String>,
 }
 
@@ -434,20 +427,6 @@ pub fn commit_send_prerequisites_with_conn(
     ek_is_init: bool,
     artifacts: &[SenderOutboxArtifact],
 ) -> Result<()> {
-    // Finality barrier, defense in depth IN the transaction: this device may
-    // not originate on a relationship while an acceptance it journaled still
-    // awaits the peer's certificate. The authority refuses earlier; this makes
-    // the write itself impossible.
-    if super::recipient_receipt_fold::relationship_awaits_peer_finalization_with_conn(
-        tx,
-        &proposal.relationship_key,
-    )? {
-        return Err(anyhow!(
-            "send prerequisites: an inbound acceptance on this relationship still awaits the \
-             peer's finality certificate — originating is refused (finality barrier)"
-        ));
-    }
-
     super::sender_proposal::insert_sender_proposal_with_conn(tx, proposal)?;
 
     super::cert_chain::stash_pending_local_head_cas_with_conn(
@@ -482,149 +461,239 @@ pub fn commit_send_prerequisites_with_conn(
     Ok(())
 }
 
-/// DEFECT 1 — ATOMIC ACCEPTANCE-PROOF FINALIZATION.
+/// The sender's finality: a storage quorum took the send into the
+/// recipient's inbox (owner, 2026-12-21: "It needs to confirm that it hit the
+/// receiver's inbox, though. No counter-signature or anything."). ONE
+/// transaction, the sender's own records only:
 ///
-/// Everything one verified acceptance authorises the sender to commit — the
-/// inputs of [`finalize_on_acceptance_atomically`], all read from the durable
-/// proposal + the verified delta, never from current state.
-pub struct AcceptanceFinalization<'a> {
-    pub relationship_key: &'a [u8; 32],
-    pub canonical_parent: &'a [u8; 32],
-    pub proposal_nonce: &'a [u8; 32],
-    pub commitment: &'a [u8; 32],
-    pub counterparty_device_id: &'a [u8; 32],
-    pub projection_parent: &'a [u8; 32],
-    pub projection_target: &'a [u8; 32],
-    /// The Counterparty EK head observed before finalization (CAS expectation).
-    pub expected_counterparty_head: Option<&'a [u8]>,
-    /// The recipient's `ek_pk_b` — the new Counterparty EK head.
-    pub new_counterparty_head: &'a [u8],
-    /// The recipient's canonical pair from the delta, authenticated by `sig_b`:
-    /// its head before (`.0`) and after (`.1`) applying this step. CAS'd into
-    /// `counterparty_canonical_heads` (`.0` → `.1`) in the same transaction.
-    pub peer_pair: ([u8; 32], [u8; 32]),
-    /// `initial_chain_tip_from_device_ids(self, peer)` — the pair's `.0` must
-    /// equal it when no head row exists yet (the relationship's first step).
-    pub genesis_seed: [u8; 32],
-    /// The exact delta envelope this finalization was judged on.
-    pub countersign_b: &'a SenderOutboxArtifact,
-    /// The `RelationshipFinalizedV1` certificate, built and signed BEFORE this
-    /// transaction with the pending A EK, frozen here with its own route. The
-    /// checkpoint sweep replays these exact bytes until quorum.
-    pub finalized: &'a SenderOutboxArtifact,
-    /// Both signers' `EkCertStepV1` objects for THIS step (3.5b PR4), byte-
-    /// identical to the recipient's derivation: `(signer_devid, step_addr,
-    /// ek_pk, exact step bytes)`. Appended to `ek_cert_step_chain` in this
-    /// transaction — without them, the NEXT acceptance bundle either side
-    /// builds on this relationship is not foreign-walkable.
-    pub ek_steps: &'a [([u8; 32], [u8; 32], Vec<u8>, Vec<u8>)],
+///   1. the outbox moves to `gc_pending`, from an unsettled status only;
+///   2. the projection tip advances (chain_tip = local_bilateral_chain_tip);
+///   3. the pending Local EK head (keyed by commitment) is promoted;
+///   4. the proposal is finalized;
+///   5. the gate goes.
+///
+/// (2) and (3) are one unit: a tip advanced without its key, or a key without
+/// its tip, is how every second transfer on a relationship once failed.
+///
+/// [`DeliveryFinality::AlreadyFinal`] when the row was already past the
+/// unsettled statuses (another delivery of the same bytes won); nothing is
+/// written then.
+/// This send's own per-step EK step object, recorded where its key becomes
+/// the Local head: at delivery finality, in the same transaction. The chain
+/// this device tracks of its own keys then ends on its head, so the next step
+/// it takes in from the peer (a crossing transfer, or the peer's next payment)
+/// passes the portability check without waiting on the peer's countersign.
+/// Built as the countersign record builds it, from the receipt this device
+/// froze, on its chain as it stands before the step; a step already recorded
+/// for the key (a crossing countersign recorded it first) is taken as
+/// recorded.
+fn record_own_ek_step_with_conn(tx: &Connection, record: &SenderOutboxRecord) -> Result<()> {
+    use prost::Message as _;
+    let envelope: Vec<u8> = tx.query_row(
+        "SELECT envelope_bytes FROM sender_outbox_artifacts
+          WHERE relationship_key = ?1 AND canonical_parent = ?2 AND proposal_nonce = ?3
+            AND role = 'evidence_a'",
+        params![
+            record.relationship_key.as_slice(),
+            record.canonical_parent.as_slice(),
+            record.proposal_nonce.as_slice()
+        ],
+        |r| r.get(0),
+    )?;
+    let envelope = dsm::types::proto::Envelope::decode(envelope.as_slice())
+        .map_err(|e| anyhow!("delivery finalization: the frozen evidence half: {e}"))?;
+    let evidence =
+        crate::sdk::b0x_sdk::B0xSDK::decode_receipt_evidence_a(&envelope).ok_or_else(|| {
+            anyhow!("delivery finalization: the frozen evidence half names no receipt")
+        })?;
+    let receipt = dsm::types::receipt_types::StitchedReceiptV2::from_canonical_protobuf(
+        &evidence.full_receipt_bytes,
+    )
+    .map_err(|e| anyhow!("delivery finalization: the frozen receipt: {e}"))?;
+    // The receipt this device authored names it as its A side.
+    let device = receipt.devid_a;
+    let recorded: Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT step_addr FROM ek_cert_step_chain
+              WHERE rel_key = ?1 AND signer_devid = ?2 AND ek_pk = ?3",
+            params![
+                record.relationship_key.as_slice(),
+                device.as_slice(),
+                receipt.ek_pk_a.as_slice()
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if recorded.is_none() {
+        let prior = super::economic_lineage::latest_ek_step_with_conn(
+            tx,
+            &record.relationship_key,
+            &device,
+        )?
+        .map(|(_, addr, _)| addr.to_vec());
+        let step = dsm::types::proto::EkCertStepV1 {
+            ek_pk: receipt.ek_pk_a.clone(),
+            authority: Some(dsm::types::proto::ek_cert_step_v1::Authority::EkCert(
+                receipt.ek_cert_a.clone(),
+            )),
+            h_n: receipt.parent_tip.to_vec(),
+            prior_step_addr: prior,
+        }
+        .encode_to_vec();
+        super::economic_lineage::append_ek_step_with_conn(
+            tx,
+            &record.relationship_key,
+            &device,
+            &dsm::economic::peer_acceptance::ek_cert_step_addr(&step),
+            &receipt.ek_pk_a,
+        )?;
+    }
+    Ok(())
 }
 
-/// The verified countersigned acceptance artifact is the SOLE protocol
-/// authority for finalizing an online send. This performs, as ONE literal
-/// SQLite transaction:
-///
-///   1. advance the projection tip (chain_tip = local_bilateral_chain_tip)
-///   2. promote the pending Local EK head (keyed by commitment)
-///   3. CAS-advance the Counterparty EK head to the recipient's `ek_pk_b`,
-///      and the peer's CANONICAL head `peer_pair.0 → peer_pair.1`
-///   4. finalize the proposal
-///   5. freeze the `RelationshipFinalizedV1` certificate (its own route)
-///   6. move the outbox to `finalization_checkpoint_pending`
-///
-/// The GATE IS NOT RELEASED HERE (finality barrier). Local finalization proves
-/// the recipient applied; it does not prove the recipient can be told so. The
-/// gate is released by `release_gate_on_finalization_checkpoint_atomically`
-/// once the certificate has reached storage quorum — the ONE deleter — so a
-/// second same-direction send cannot leave before the peer can learn that the
-/// first is final.
-///
-/// WHY ONE TRANSACTION. An earlier design left (1) and (2) to a separate ACK
-/// sweep keyed on a gate that had just been deleted — so the remainder became
-/// permanently unreachable and every SECOND transfer on a relationship failed.
-/// Splitting this sequence is exactly what caused that regression, so it is
-/// not split.
-///
-/// The outbox status write is a CAS from the unsettled statuses only: a
-/// re-entrant finalize after the sweep already released the gate must not
-/// drag `gc_pending` back. Idempotent: a redelivered acceptance finds the
-/// proposal already finalized and the heads already at target.
-pub fn finalize_on_acceptance_atomically(f: &AcceptanceFinalization<'_>) -> Result<()> {
-    let AcceptanceFinalization {
-        relationship_key,
-        canonical_parent,
-        proposal_nonce,
-        commitment,
-        counterparty_device_id,
-        projection_parent,
-        projection_target,
-        expected_counterparty_head,
-        new_counterparty_head,
-        peer_pair,
-        genesis_seed,
-        countersign_b,
-        finalized,
-        ek_steps,
-    } = *f;
-    if countersign_b.role != ArtifactRole::CountersignB {
-        return Err(anyhow!(
-            "acceptance finalization: artifact role must be countersign_b, got {}",
-            artifact_role_name(countersign_b.role)
-        ));
-    }
-    if finalized.role != ArtifactRole::RelationshipFinalized {
-        return Err(anyhow!(
-            "acceptance finalization: certificate role must be relationship_finalized, got {}",
-            artifact_role_name(finalized.role)
-        ));
-    }
-    if finalized.routing_address.is_none() {
-        return Err(anyhow!(
-            "acceptance finalization: the certificate must carry its frozen route"
-        ));
-    }
+pub fn finalize_on_delivery_atomically(record: &SenderOutboxRecord) -> Result<DeliveryFinality> {
     let binding = get_connection()?;
     let mut conn = binding.lock().unwrap_or_else(|p| p.into_inner());
     let tx = conn.transaction()?;
-
-    // (1) Projection tip: chain_tip and local_bilateral_chain_tip converge on
-    // the target. This is the step whose absence stranded transfer #2 behind a
-    // "divergent local bilateral chain tip" rejection.
+    let counterparty: Vec<u8> = tx.query_row(
+        "SELECT counterparty_device_id FROM sender_online_proposal
+          WHERE relationship_key = ?1 AND canonical_parent = ?2",
+        params![
+            record.relationship_key.as_slice(),
+            record.canonical_parent.as_slice()
+        ],
+        |r| r.get(0),
+    )?;
+    let counterparty_device_id = &<[u8; 32]>::try_from(counterparty.as_slice()).map_err(|e| {
+        anyhow!("delivery finalization: the proposal's counterparty is not 32 bytes: {e}")
+    })?;
+    if !advance_sender_outbox_status_if_with_conn(
+        &tx,
+        &record.relationship_key,
+        &record.canonical_parent,
+        &record.proposal_nonce,
+        &[
+            OUTBOX_PENDING_SUBMIT,
+            OUTBOX_SUBMITTING,
+            OUTBOX_SUBMITTED,
+            OUTBOX_SUBMISSION_UNCERTAIN,
+        ],
+        OUTBOX_GC_PENDING,
+    )? {
+        return Ok(DeliveryFinality::AlreadyFinal);
+    }
     let request = super::bilateral_tip_sync::TipSyncRequest {
         counterparty_device_id: *counterparty_device_id,
-        expected_parent_tip: *projection_parent,
-        target_tip: *projection_target,
-        crossing: super::bilateral_tip_sync::CrossingSteps::Join,
+        expected_parent_tip: record.projection_parent,
+        target_tip: record.projection_target,
     };
     match super::bilateral_tip_sync::sync_tip_projections_in_tx(&tx, &request, None)? {
         super::bilateral_tip_sync::TipSyncOutcome::Advanced { .. }
         | super::bilateral_tip_sync::TipSyncOutcome::RepairedAtTarget { .. }
         | super::bilateral_tip_sync::TipSyncOutcome::AlreadyAtTarget { .. }
-        | super::bilateral_tip_sync::TipSyncOutcome::Joined { .. }
-        | super::bilateral_tip_sync::TipSyncOutcome::AlreadyJoined { .. } => {}
+        | super::bilateral_tip_sync::TipSyncOutcome::PassedByItsSlot { .. } => {}
         other => {
             return Err(anyhow!(
-                "acceptance finalization: projection tip refused to converge ({other:?}) — \
-                 aborting the whole finalization"
+                "delivery finalization: projection tip refused to converge ({other:?}) — \
+                 nothing committed"
             ));
         }
     }
-
-    // (2) Local EK head, keyed by the commitment the artifact names. The
-    // certificate was signed with exactly this pending key moments ago, so a
-    // missing row is an error — never a silent skip.
-    if super::cert_chain::promote_pending_local_head_with_conn(&tx, relationship_key, commitment)?
-        .is_none()
+    if super::cert_chain::promote_pending_local_head_with_conn(
+        &tx,
+        &record.relationship_key,
+        &record.commitment,
+    )?
+    .is_none()
     {
         return Err(anyhow!(
-            "acceptance finalization: no pending Local EK head for this commitment — the \
-             certificate's signing key is unaccounted for; aborting"
+            "delivery finalization: no pending Local EK head for this commitment — the \
+             send's signing key is unaccounted for; nothing committed"
         ));
     }
+    record_own_ek_step_with_conn(&tx, record)?;
+    super::sender_proposal::mark_sender_proposal_finalized_by_canonical_with_conn(
+        &tx,
+        &record.relationship_key,
+        &record.canonical_parent,
+    )?;
+    if !super::online_outbox::clear_pending_online_outbox_if_matches_with_conn(
+        &tx,
+        counterparty_device_id,
+        &record.projection_parent,
+        &record.projection_target,
+    )? {
+        return Err(anyhow!(
+            "delivery finalization: the gate for this send is not present exactly \
+             (counterparty {}.., {}.. → {}..) — nothing committed",
+            crate::util::text_id::encode_base32_crockford(&counterparty_device_id[..4]),
+            crate::util::text_id::encode_base32_crockford(&record.projection_parent[..4]),
+            crate::util::text_id::encode_base32_crockford(&record.projection_target[..4]),
+        ));
+    }
+    tx.commit()?;
+    Ok(DeliveryFinality::Finalized)
+}
 
-    // (3) Counterparty EK head. AlreadyAtTarget counts as success ONLY because
-    // it means the persisted value already equals this proposal's expected
-    // result; any third value is a Conflict and aborts.
+/// What a delivery's finalization did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeliveryFinality {
+    /// This delivery made the send final.
+    Finalized,
+    /// Another delivery of the same bytes already had.
+    AlreadyFinal,
+}
+
+/// What a verified countersign records: the recipient's own heads on the
+/// relationship, which this device needs only to check the recipient's NEXT
+/// step to it. Nothing about the sender's finality waits on it.
+pub struct CountersignRecord<'a> {
+    pub relationship_key: &'a [u8; 32],
+    pub counterparty_device_id: &'a [u8; 32],
+    pub commitment: &'a [u8; 32],
+    /// The Counterparty EK head observed before (CAS expectation).
+    pub expected_counterparty_head: Option<&'a [u8]>,
+    /// The recipient's `ek_pk_b` — the new Counterparty EK head.
+    pub new_counterparty_head: &'a [u8],
+    /// The recipient's canonical pair, authenticated by `sig_b`: its head
+    /// before (`.0`) and after (`.1`) applying the step.
+    pub peer_pair: ([u8; 32], [u8; 32]),
+    /// `initial_chain_tip_from_device_ids(self, peer)` — the pair's `.0` must
+    /// equal it when no head row exists yet (the relationship's first step).
+    pub genesis_seed: [u8; 32],
+    /// The exact delta envelope this record was judged on.
+    pub countersign_b: &'a SenderOutboxArtifact,
+    /// Both signers' `EkCertStepV1` objects for the step: `(signer_devid,
+    /// step_addr, ek_pk, exact step bytes)`, so the next acceptance bundle
+    /// either side builds on this relationship walks.
+    pub ek_steps: &'a [([u8; 32], [u8; 32], Vec<u8>, Vec<u8>)],
+}
+
+/// Record a verified countersign in ONE transaction: the Counterparty EK head,
+/// the peer's canonical head, the delta as the `countersign_b` artifact, and
+/// both signers' EK steps. Idempotent: the same countersign again finds every
+/// head at its target and the artifact already stored.
+pub fn record_countersign_atomically(r: &CountersignRecord<'_>) -> Result<()> {
+    let CountersignRecord {
+        relationship_key,
+        counterparty_device_id,
+        commitment,
+        expected_counterparty_head,
+        new_counterparty_head,
+        peer_pair,
+        genesis_seed,
+        countersign_b,
+        ek_steps,
+    } = *r;
+    if countersign_b.role != ArtifactRole::CountersignB {
+        return Err(anyhow!(
+            "countersign record: artifact role must be countersign_b, got {}",
+            artifact_role_name(countersign_b.role)
+        ));
+    }
+    let binding = get_connection()?;
+    let mut conn = binding.lock().unwrap_or_else(|p| p.into_inner());
+    let tx = conn.transaction()?;
     match super::cert_chain::cas_advance_counterparty_cert_chain_head_with_conn(
         &tx,
         relationship_key,
@@ -636,18 +705,12 @@ pub fn finalize_on_acceptance_atomically(f: &AcceptanceFinalization<'_>) -> Resu
         | super::cert_chain::CasHeadOutcome::AlreadyAtTarget => {}
         super::cert_chain::CasHeadOutcome::Conflict { current } => {
             return Err(anyhow!(
-                "acceptance finalization: counterparty head conflict (current={:?}..) — \
-                 aborting",
+                "countersign record: counterparty head conflict (current={:?}..) — nothing \
+                 committed",
                 current.as_ref().map(|c| &c[..4.min(c.len())])
             ));
         }
     }
-
-    // (3b) The peer's CANONICAL head: the recipient signed (sig_b) that it
-    // applied this step under peer_pair.0 and now sits at peer_pair.1. That is
-    // the exact parent it will originate under next; pin it. AlreadyAtTarget
-    // (same step re-finalized) is success; a third value aborts — the caller
-    // parks the step and the gate is retained.
     match super::counterparty_canonical_heads::cas_advance_counterparty_canonical_head_with_conn(
         &tx,
         relationship_key,
@@ -662,8 +725,8 @@ pub fn finalize_on_acceptance_atomically(f: &AcceptanceFinalization<'_>) -> Resu
         | super::counterparty_canonical_heads::CasCanonicalHeadOutcome::AlreadyAtTarget => {}
         super::counterparty_canonical_heads::CasCanonicalHeadOutcome::Conflict { current } => {
             return Err(anyhow!(
-                "acceptance finalization: peer canonical head conflict (delta parent {}.., \
-                 pinned {}) — aborting",
+                "countersign record: peer canonical head conflict (delta parent {}.., pinned \
+                 {}) — nothing committed",
                 crate::util::text_id::encode_base32_crockford(&peer_pair.0[..4]),
                 current
                     .map(|c| crate::util::text_id::encode_base32_crockford(&c[..4]) + "..")
@@ -671,114 +734,12 @@ pub fn finalize_on_acceptance_atomically(f: &AcceptanceFinalization<'_>) -> Resu
             ));
         }
     }
-
-    // (4) Proposal terminal.
-    super::sender_proposal::mark_sender_proposal_finalized_by_canonical_with_conn(
-        &tx,
-        relationship_key,
-        canonical_parent,
-    )?;
-
-    // (5) The certificate, frozen with its own route: the sweep replays these
-    // exact bytes under this deterministic id until quorum. And the recipient's
-    // countersign delta — the exact envelope this finalization was judged on —
-    // beside the frozen A-side evidence: the sender never receives a whole
-    // countersigned receipt (ADR 0003 return leg), so this row plus evidence_a
-    // IS its record of the countersignature.
-    insert_sender_outbox_artifact_with_conn(&tx, finalized)?;
     insert_sender_outbox_artifact_with_conn(&tx, countersign_b)?;
-
-    // (5b) The signer-chain steps (3.5b PR4) — idempotent on the exact same
-    // head, so a re-finalization of the same step is a no-op.
     for (signer, addr, pk, _bytes) in ek_steps {
         super::economic_lineage::append_ek_step_with_conn(&tx, relationship_key, signer, addr, pk)?;
     }
-
-    // (6) Outbox → checkpoint pending, from an UNSETTLED status only. The
-    // gate stays; the sweep releases it.
-    advance_sender_outbox_status_if_with_conn(
-        &tx,
-        relationship_key,
-        canonical_parent,
-        proposal_nonce,
-        &[
-            OUTBOX_PENDING_SUBMIT,
-            OUTBOX_SUBMITTING,
-            OUTBOX_SUBMITTED,
-            OUTBOX_SUBMISSION_UNCERTAIN,
-        ],
-        OUTBOX_FINALIZATION_CHECKPOINT_PENDING,
-    )?;
-
     tx.commit()?;
     Ok(())
-}
-
-/// The ONE deleter of the sender's pending online gate (finality barrier):
-/// called by the checkpoint sweep AFTER the `RelationshipFinalizedV1`
-/// certificate reached storage quorum. ONE transaction: the gate row must
-/// match `(counterparty, projection_parent → projection_target)` exactly and
-/// its delete must hit exactly one row (else invariant error, nothing
-/// written), then the outbox moves `finalization_checkpoint_pending →
-/// gc_pending`. Returns `Ok(true)` when the row advanced, `Ok(false)` when it
-/// was already past the checkpoint (a concurrent sweep won).
-pub fn release_gate_on_finalization_checkpoint_atomically(
-    relationship_key: &[u8; 32],
-    canonical_parent: &[u8; 32],
-    proposal_nonce: &[u8; 32],
-    counterparty_device_id: &[u8; 32],
-    projection_parent: &[u8; 32],
-    projection_target: &[u8; 32],
-) -> Result<bool> {
-    let binding = get_connection()?;
-    let mut conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    let tx = conn.transaction()?;
-    let advanced = advance_sender_outbox_status_if_with_conn(
-        &tx,
-        relationship_key,
-        canonical_parent,
-        proposal_nonce,
-        &[OUTBOX_FINALIZATION_CHECKPOINT_PENDING],
-        OUTBOX_GC_PENDING,
-    )?;
-    if !advanced {
-        // Already released by another pass; nothing to delete, nothing to write.
-        return Ok(false);
-    }
-    let deleted = super::online_outbox::clear_pending_online_outbox_if_matches_with_conn(
-        &tx,
-        counterparty_device_id,
-        projection_parent,
-        projection_target,
-    )?;
-    if !deleted {
-        return Err(anyhow!(
-            "checkpoint release: the sender gate for this step is not present exactly \
-             (counterparty {}.., {}.. → {}..) — invariant violated; nothing written",
-            crate::util::text_id::encode_base32_crockford(&counterparty_device_id[..4]),
-            crate::util::text_id::encode_base32_crockford(&projection_parent[..4]),
-            crate::util::text_id::encode_base32_crockford(&projection_target[..4]),
-        ));
-    }
-    tx.commit()?;
-    Ok(true)
-}
-
-/// Rows whose certificate is frozen but not yet at quorum — what the
-/// checkpoint sweep replays.
-pub fn finalization_checkpoint_pending_sender_outbox() -> Result<Vec<SenderOutboxRecord>> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|e| e.into_inner());
-    let mut stmt = conn.prepare(&format!(
-        "SELECT {COLS} FROM sender_outbox WHERE status = ?1 ORDER BY rowid"
-    ))?;
-    let rows = stmt
-        .query_map(
-            params![OUTBOX_FINALIZATION_CHECKPOINT_PENDING],
-            row_to_record,
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows)
 }
 
 /// Look up by the durable proposal identity.
@@ -874,10 +835,10 @@ impl Drop for DeliveryInFlight {
 /// is currently in one of `from`.
 ///
 /// Why this exists alongside `set_sender_outbox_status`: the plain setter is an
-/// unconditional UPDATE, and the delivery path is not the only writer. While a
-/// submission is on the wire the recipient can accept and reply, and a
-/// concurrent `storage.sync` can run `finalize_on_acceptance_atomically`, which
-/// moves the row to `gc_pending`. A delivery result landing after that must NOT
+/// unconditional UPDATE, and the delivery path is not the only writer: a
+/// redrive or a concurrent `storage.sync` can deliver the same frozen send and
+/// run `finalize_on_delivery_atomically`, which moves the row to `gc_pending`.
+/// A delivery result landing after that must NOT
 /// drag the row back to `submitted` or `submission_uncertain` — that would leave
 /// it outside both the unsettled set and the GC set forever. So every writer
 /// that reacts to a delivery outcome names the states it is allowed to leave.
@@ -1006,15 +967,6 @@ pub fn send_can_finalize_with_conn(
     canonical_parent: &[u8; 32],
     counterparty_device_id: &[u8; 32],
 ) -> Result<()> {
-    if super::recipient_receipt_fold::relationship_awaits_peer_finalization_with_conn(
-        conn,
-        relationship_key,
-    )? {
-        return Err(anyhow!(
-            "send staging: an inbound acceptance on this relationship still awaits the peer's \
-             finality certificate — originating is refused (finality barrier)"
-        ));
-    }
     let gates: i64 = conn.query_row(
         "SELECT COUNT(*) FROM pending_online_outbox WHERE counterparty_device_id = ?1",
         params![counterparty_device_id.as_slice()],
@@ -1118,17 +1070,17 @@ mod tests {
             .optional()?)
     }
 
-    fn rec(nonce: u8) -> SenderOutboxRecord {
+    fn rec(which: u8) -> SenderOutboxRecord {
         SenderOutboxRecord {
             relationship_key: [0x11u8; 32],
             canonical_parent: [0x22u8; 32],
-            proposal_nonce: [nonce; 32],
+            proposal_nonce: [which; 32],
             canonical_child: [0x33u8; 32],
-            commitment: [0x44u8 ^ nonce; 32],
+            commitment: [0x44u8 ^ which; 32],
             projection_parent: [0xAAu8; 32],
             projection_target: [0xBBu8; 32],
             routing_address: "ROUTE".to_string(),
-            submission_id: dsm::crypto::spool_address::submission_id(&[0x44u8 ^ nonce; 32]),
+            submission_id: dsm::crypto::spool_address::submission_id(&[0x44u8 ^ which; 32]),
             envelope_bytes: vec![0xEEu8; 64],
             local_expected_prev: None,
             is_first_ek_step: true,
@@ -1137,8 +1089,8 @@ mod tests {
         }
     }
 
-    /// The recipient's countersign delta as the sender retains it at
-    /// finalization: role `countersign_b`, keyed to the same proposal.
+    /// The recipient's countersign delta as the sender keeps it once
+    /// verified: role `countersign_b`, keyed to the same proposal.
     fn countersign_b_for(r: &SenderOutboxRecord) -> SenderOutboxArtifact {
         let body = vec![0xB0u8; 96];
         SenderOutboxArtifact {
@@ -1155,22 +1107,14 @@ mod tests {
         }
     }
 
-    /// The finality certificate as the sender freezes it at finalization:
-    /// role `relationship_finalized`, its own (recipient) route.
-    fn finalized_for(r: &SenderOutboxRecord) -> SenderOutboxArtifact {
-        let body = vec![0xF1u8; 96];
-        SenderOutboxArtifact {
-            relationship_key: r.relationship_key,
-            canonical_parent: r.canonical_parent,
-            proposal_nonce: r.proposal_nonce,
-            role: ArtifactRole::RelationshipFinalized,
-            submission_id: dsm::crypto::spool_address::artifact_submission_id(
-                &ArtifactRole::RelationshipFinalized.content_digest(&body),
-            ),
-            envelope_bytes: body.clone(),
-            content_digest: ArtifactRole::RelationshipFinalized.content_digest(&body),
-            routing_address: Some("RECIPIENTROUTE".to_string()),
-        }
+    /// The countersign deltas kept for `r`'s proposal. Its evidence half stays
+    /// beside them from the send on.
+    fn countersigns_of(r: &SenderOutboxRecord) -> Vec<SenderOutboxArtifact> {
+        load_sender_outbox_artifacts(&r.relationship_key, &r.canonical_parent, &r.proposal_nonce)
+            .expect("artifacts")
+            .into_iter()
+            .filter(|kept| kept.role == ArtifactRole::CountersignB)
+            .collect()
     }
 
     fn with_conn<T>(f: impl FnOnce(&Connection) -> T) -> T {
@@ -1195,17 +1139,21 @@ mod tests {
     //
     // These build a complete pre-finalization world (contact at the projection
     // parent, gate, proposal, pending Local EK head, submitted outbox row) and
-    // then assert the six mutations land together or not at all.
+    // then assert the delivery finality's five mutations land together or not
+    // at all, and that a countersign's record is likewise all or nothing.
     // =====================================================================
 
     const CP: [u8; 32] = [0x99u8; 32];
+    /// This device, the A side of every receipt it authors here.
+    const SELF: [u8; 32] = [0x77u8; 32];
     const T0: [u8; 32] = [0xAAu8; 32];
     const T1: [u8; 32] = [0xBBu8; 32];
     const EK_B: [u8; 8] = [0xB0u8; 8];
     /// The relationship's genesis seed — the peer pair's parent on the first step.
     const SEED: [u8; 32] = [0xA0u8; 32];
 
-    /// Seed everything a send leaves behind just before its acceptance lands.
+    /// Seed everything a send leaves behind just before its delivery reaches
+    /// quorum.
     fn seed_pre_finalization(r: &SenderOutboxRecord) {
         with_conn(|c| {
             c.execute(
@@ -1259,6 +1207,53 @@ mod tests {
         })
         .expect("seed pending head");
         with_conn(|c| insert_sender_outbox_with_conn(c, r)).expect("seed outbox");
+        // The evidence half the send froze: its receipt names this device's
+        // per-step EK, the key the delivery makes the head.
+        let mut receipt = dsm::types::receipt_types::StitchedReceiptV2::new(
+            [0x0Au8; 32],
+            SELF,
+            CP,
+            r.canonical_parent,
+            r.canonical_child,
+            [0x51u8; 32],
+            [0x52u8; 32],
+            [0x41u8; 32],
+            Vec::new(),
+            Vec::new(),
+        );
+        receipt.ek_pk_a = vec![0xE1u8; 8];
+        receipt.ek_cert_a = vec![0xC1u8; 64];
+        receipt.sig_a = vec![0x5Au8; 64];
+        let bytes = receipt.to_full_protobuf().expect("the receipt encodes");
+        let digest = ArtifactRole::EvidenceA.content_digest(&bytes);
+        let id = dsm::crypto::spool_address::artifact_submission_id(&digest);
+        let enc = crate::util::text_id::encode_base32_crockford;
+        let built = crate::sdk::b0x_sdk::B0xSDK::evidence_envelope_of(
+            &enc(&SELF),
+            &enc(&CP),
+            &enc(&[0x0Bu8; 32]),
+            &id,
+            &digest,
+            &bytes,
+            &[],
+        )
+        .expect("the evidence half builds");
+        with_conn(|c| {
+            insert_sender_outbox_artifact_with_conn(
+                c,
+                &SenderOutboxArtifact {
+                    relationship_key: r.relationship_key,
+                    canonical_parent: r.canonical_parent,
+                    proposal_nonce: r.proposal_nonce,
+                    role: ArtifactRole::EvidenceA,
+                    submission_id: id,
+                    envelope_bytes: built.bytes,
+                    content_digest: digest,
+                    routing_address: None,
+                },
+            )
+        })
+        .expect("seed the evidence half");
         set_sender_outbox_status(
             &r.relationship_key,
             &r.canonical_parent,
@@ -1300,296 +1295,31 @@ mod tests {
         (proposal.status, outbox.status)
     }
 
-    /// The happy path: all seven mutations land in one commit.
-    #[test]
-    #[serial]
-    fn finalization_commits_all_six_mutations() {
-        init_test_db();
-        let r = rec(1);
-        seed_pre_finalization(&r);
-
-        finalize_on_acceptance_atomically(&AcceptanceFinalization {
-            relationship_key: &r.relationship_key,
-            canonical_parent: &r.canonical_parent,
-            proposal_nonce: &r.proposal_nonce,
-            commitment: &r.commitment,
-            counterparty_device_id: &CP,
-            projection_parent: &T0,
-            projection_target: &T1,
-            expected_counterparty_head: None,
-            new_counterparty_head: &EK_B,
-            peer_pair: (SEED, [0xB1u8; 32]),
-            genesis_seed: SEED,
-            countersign_b: &countersign_b_for(&r),
-            finalized: &finalized_for(&r),
-            ek_steps: &[],
-        })
-        .expect("finalization");
-        assert_eq!(
-            crate::storage::client_db::load_counterparty_canonical_head(&r.relationship_key)
-                .expect("head"),
-            Some([0xB1u8; 32]),
-            "the peer's canonical head is pinned at the delta's child"
-        );
-
-        let (chain_tip, local_tip) = tips();
-        assert_eq!(chain_tip, T1.to_vec(), "projection tip advanced");
-        let retained = load_sender_outbox_artifacts(
-            &r.relationship_key,
-            &r.canonical_parent,
-            &r.proposal_nonce,
+    fn local_head() -> Option<Vec<u8>> {
+        crate::storage::client_db::load_cert_chain_head_pubkey(
+            &rec(0).relationship_key,
+            crate::storage::client_db::CertChainSide::Local,
         )
-        .expect("artifacts");
-        assert_eq!(
-            retained,
-            vec![countersign_b_for(&r), finalized_for(&r)],
-            "the recipient's countersign delta AND the finality certificate (with its \
-             frozen route) are persisted in the same commit"
-        );
-        assert_eq!(local_tip, T1.to_vec(), "both spaces converge");
-        assert_eq!(
-            crate::storage::client_db::load_cert_chain_head_pubkey(
-                &r.relationship_key,
-                crate::storage::client_db::CertChainSide::Local,
-            )
-            .unwrap()
-            .unwrap(),
-            vec![0xE1u8; 8],
-            "pending Local EK head promoted — this is what makes transfer #2 \
-             chain from the EK instead of falling back to the root AK"
-        );
-        assert_eq!(
-            crate::storage::client_db::load_cert_chain_head_pubkey(
-                &r.relationship_key,
-                crate::storage::client_db::CertChainSide::Counterparty,
-            )
-            .unwrap()
-            .unwrap(),
-            EK_B.to_vec(),
-            "counterparty head advanced to the recipient's ek_pk_b"
-        );
-        let (proposal_status, outbox_status) = statuses(&r);
-        assert_eq!(
-            proposal_status,
-            crate::storage::client_db::PROPOSAL_FINALIZED
-        );
-        assert_eq!(
-            gate_rows(),
-            1,
-            "the gate is NOT released by local finalization (finality barrier)"
-        );
-        assert_eq!(
-            outbox_status, OUTBOX_FINALIZATION_CHECKPOINT_PENDING,
-            "the outbox row waits for the certificate to reach quorum"
-        );
-
-        // A re-entrant finalize (redelivered delta) must not move the status.
-        // ...and the ONE deleter: release on checkpoint quorum, one tx.
-        assert!(
-            release_gate_on_finalization_checkpoint_atomically(
-                &r.relationship_key,
-                &r.canonical_parent,
-                &r.proposal_nonce,
-                &CP,
-                &T0,
-                &T1,
-            )
-            .expect("release"),
-            "first release advances"
-        );
-        assert_eq!(gate_rows(), 0, "gate released by the checkpoint sweep");
-        assert_eq!(statuses(&r).1, OUTBOX_GC_PENDING);
-        assert!(
-            !release_gate_on_finalization_checkpoint_atomically(
-                &r.relationship_key,
-                &r.canonical_parent,
-                &r.proposal_nonce,
-                &CP,
-                &T0,
-                &T1,
-            )
-            .expect("second release"),
-            "a second release is a no-op, not an error"
-        );
+        .expect("local head")
     }
 
-    /// The release is all-or-nothing: with the gate row absent the status must
-    /// NOT advance to gc_pending (that would silently forget the release).
-    #[test]
-    #[serial]
-    fn checkpoint_release_refuses_when_the_gate_row_is_missing() {
-        init_test_db();
-        let r = rec(9);
-        seed_pre_finalization(&r);
-        finalize_on_acceptance_atomically(&AcceptanceFinalization {
-            relationship_key: &r.relationship_key,
-            canonical_parent: &r.canonical_parent,
-            proposal_nonce: &r.proposal_nonce,
-            commitment: &r.commitment,
-            counterparty_device_id: &CP,
-            projection_parent: &T0,
-            projection_target: &T1,
-            expected_counterparty_head: None,
-            new_counterparty_head: &EK_B,
-            peer_pair: (SEED, [0xB1u8; 32]),
-            genesis_seed: SEED,
-            countersign_b: &countersign_b_for(&r),
-            finalized: &finalized_for(&r),
-            ek_steps: &[],
-        })
-        .expect("finalization");
-        // Simulate a foreign deletion of the gate row.
-        with_conn(|c| {
-            c.execute(
-                "DELETE FROM pending_online_outbox WHERE counterparty_device_id = ?1",
-                rusqlite::params![&CP[..]],
-            )
-            .expect("delete gate");
-        });
-        let err = release_gate_on_finalization_checkpoint_atomically(
-            &r.relationship_key,
-            &r.canonical_parent,
-            &r.proposal_nonce,
-            &CP,
-            &T0,
-            &T1,
-        )
-        .expect_err("missing gate row is an invariant violation");
-        assert!(err.to_string().contains("invariant"), "{err}");
-        assert_eq!(
-            statuses(&r).1,
-            OUTBOX_FINALIZATION_CHECKPOINT_PENDING,
-            "status write rolled back with the failed release"
-        );
-    }
-
-    /// The finalization's pin: the recipient's countersigned pair must begin
-    /// at the head of the recipient this device pins. A delta whose parent is
-    /// any other head — here, before any step, anything but the genesis seed —
-    /// finalizes nothing: the proposal stays submitted, the tip and the pin
-    /// stay where they were, the gate stays. (In a crossing the sync applies
-    /// the peer's transfer, which moves the pin, before it reads the delta, so
-    /// no crossing test reaches this refusal.)
-    #[test]
-    #[serial]
-    fn a_delta_whose_parent_is_not_the_pinned_head_finalizes_nothing() {
-        init_test_db();
-        let r = rec(3);
-        seed_pre_finalization(&r);
-        let err = finalize_on_acceptance_atomically(&AcceptanceFinalization {
-            relationship_key: &r.relationship_key,
-            canonical_parent: &r.canonical_parent,
-            proposal_nonce: &r.proposal_nonce,
-            commitment: &r.commitment,
-            counterparty_device_id: &CP,
-            projection_parent: &T0,
-            projection_target: &T1,
-            expected_counterparty_head: None,
-            new_counterparty_head: &EK_B,
-            peer_pair: ([0xEEu8; 32], [0xB1u8; 32]),
-            genesis_seed: SEED,
-            countersign_b: &countersign_b_for(&r),
-            finalized: &finalized_for(&r),
-            ek_steps: &[],
-        })
-        .expect_err("a delta that does not begin at the pinned head finalizes nothing");
-        assert!(
-            err.to_string().contains("peer canonical head conflict"),
-            "{err}"
-        );
-        assert_eq!(
-            crate::storage::client_db::load_counterparty_canonical_head(&r.relationship_key)
-                .expect("head"),
-            None,
-            "the pin did not move"
-        );
-        let (chain_tip, _local_tip) = tips();
-        assert_eq!(chain_tip, T0.to_vec(), "the tip did not move");
-        assert_eq!(
-            statuses(&r).0,
-            crate::storage::client_db::PROPOSAL_SUBMITTED,
-            "the proposal is not finalized"
-        );
-        assert_eq!(gate_rows(), 1, "the gate stays");
-    }
-
-    /// THE ATOMICITY PROOF. The counterparty-head CAS is the third of six
-    /// mutations; force it to conflict and the two that already ran (tip
-    /// advance, Local head promotion) must be gone too. If this ever passes
-    /// with a partially-advanced tip, the finalization has been split again and
-    /// the transfer-#2 defect is back in a new shape.
-    #[test]
-    #[serial]
-    fn a_failure_midway_rolls_back_the_whole_finalization() {
-        init_test_db();
-        let r = rec(2);
-        seed_pre_finalization(&r);
-        // A head already exists, so passing `None` as the expectation is a
-        // genuine CAS conflict rather than a genesis init.
-        crate::storage::client_db::init_cert_chain_head(
+    fn counterparty_head(r: &SenderOutboxRecord) -> Option<Vec<u8>> {
+        crate::storage::client_db::load_cert_chain_head_pubkey(
             &r.relationship_key,
             crate::storage::client_db::CertChainSide::Counterparty,
-            &[0xC0u8; 8],
         )
-        .expect("seed counterparty head");
+        .expect("counterparty head")
+    }
 
-        let err = finalize_on_acceptance_atomically(&AcceptanceFinalization {
-            relationship_key: &r.relationship_key,
-            canonical_parent: &r.canonical_parent,
-            proposal_nonce: &r.proposal_nonce,
-            commitment: &r.commitment,
-            counterparty_device_id: &CP,
-            projection_parent: &T0,
-            projection_target: &T1,
-            expected_counterparty_head: Some(&[0xDEu8; 8]), // stale — conflicts with 0xC0
-            new_counterparty_head: &EK_B,
-            peer_pair: (SEED, [0xB1u8; 32]),
-            genesis_seed: SEED,
-            countersign_b: &countersign_b_for(&r),
-            finalized: &finalized_for(&r),
-            ek_steps: &[],
-        });
-        assert!(err.is_err(), "a conflicting head must abort finalization");
-        assert_eq!(
-            crate::storage::client_db::load_counterparty_canonical_head(&r.relationship_key)
-                .expect("head"),
-            None,
-            "peer canonical head CAS ROLLED BACK"
-        );
-
+    /// The sender's own pre-delivery state is all there, nothing moved: the
+    /// tip at the parent, the key pending, the proposal submitted, the gate
+    /// held, the row unsettled.
+    fn assert_nothing_finalized(r: &SenderOutboxRecord) {
         let (chain_tip, local_tip) = tips();
         assert_eq!(chain_tip, T0.to_vec(), "tip advance ROLLED BACK");
-        assert!(
-            load_sender_outbox_artifacts(
-                &r.relationship_key,
-                &r.canonical_parent,
-                &r.proposal_nonce,
-            )
-            .expect("artifacts")
-            .is_empty(),
-            "the countersign delta is NOT persisted when finalization aborts"
-        );
         assert_eq!(local_tip, T1.to_vec(), "local tip untouched");
-        assert_eq!(
-            crate::storage::client_db::load_cert_chain_head_pubkey(
-                &r.relationship_key,
-                crate::storage::client_db::CertChainSide::Local,
-            )
-            .unwrap(),
-            None,
-            "Local head promotion ROLLED BACK"
-        );
-        assert_eq!(
-            crate::storage::client_db::load_cert_chain_head_pubkey(
-                &r.relationship_key,
-                crate::storage::client_db::CertChainSide::Counterparty,
-            )
-            .unwrap()
-            .unwrap(),
-            vec![0xC0u8; 8],
-            "counterparty head unchanged"
-        );
-        let (proposal_status, outbox_status) = statuses(&r);
+        assert_eq!(local_head(), None, "Local head promotion ROLLED BACK");
+        let (proposal_status, outbox_status) = statuses(r);
         assert_eq!(
             proposal_status,
             crate::storage::client_db::PROPOSAL_SUBMITTED,
@@ -1602,52 +1332,349 @@ mod tests {
         );
     }
 
-    /// A redelivered acceptance artifact must never cause a second advance.
-    /// The handler short-circuits on `PROPOSAL_FINALIZED` before reaching this
-    /// function; at THIS layer a re-entry after the commit is refused (the
-    /// pending Local EK head — the certificate's signing key — is gone) and
-    /// changes nothing.
+    /// The happy path: all five mutations land in one commit, and nothing of
+    /// the recipient's is recorded — the send is final without it.
     #[test]
     #[serial]
-    fn redelivered_acceptance_is_refused_and_advances_nothing() {
+    fn delivery_finality_commits_all_five_mutations() {
         init_test_db();
-        let r = rec(3);
+        let r = rec(1);
         seed_pre_finalization(&r);
-        let call = || {
-            finalize_on_acceptance_atomically(&AcceptanceFinalization {
-                relationship_key: &r.relationship_key,
-                canonical_parent: &r.canonical_parent,
-                proposal_nonce: &r.proposal_nonce,
-                commitment: &r.commitment,
-                counterparty_device_id: &CP,
-                projection_parent: &T0,
-                projection_target: &T1,
-                expected_counterparty_head: None,
-                new_counterparty_head: &EK_B,
-                peer_pair: (SEED, [0xB1u8; 32]),
-                genesis_seed: SEED,
-                countersign_b: &countersign_b_for(&r),
-                finalized: &finalized_for(&r),
-                ek_steps: &[],
-            })
-        };
-        call().expect("first finalization");
-        let head_after_first = local_step_count(&r.relationship_key);
 
-        let err = call().expect_err("a re-entrant finalize after the commit is refused");
+        assert_eq!(
+            finalize_on_delivery_atomically(&r).expect("delivery finality"),
+            DeliveryFinality::Finalized
+        );
+
+        let (chain_tip, local_tip) = tips();
+        assert_eq!(chain_tip, T1.to_vec(), "projection tip advanced");
+        assert_eq!(local_tip, T1.to_vec(), "both spaces converge");
+        assert_eq!(
+            local_head(),
+            Some(vec![0xE1u8; 8]),
+            "pending Local EK head promoted — this is what makes transfer #2 \
+             chain from the EK instead of falling back to the root AK"
+        );
+        let (proposal_status, outbox_status) = statuses(&r);
+        assert_eq!(
+            proposal_status,
+            crate::storage::client_db::PROPOSAL_FINALIZED
+        );
+        assert_eq!(gate_rows(), 0, "the gate goes with the finality");
+        assert_eq!(outbox_status, OUTBOX_GC_PENDING);
+        assert_eq!(
+            counterparty_head(&r),
+            None,
+            "nothing of the recipient's is learned from a delivery"
+        );
+        assert!(
+            load_sender_outbox_artifacts(
+                &r.relationship_key,
+                &r.canonical_parent,
+                &r.proposal_nonce,
+            )
+            .expect("artifacts")
+            .iter()
+            .all(|a| a.role != ArtifactRole::CountersignB),
+            "no countersign is recorded by a delivery"
+        );
+    }
+
+    /// THE ATOMICITY PROOF. The Local head promotion is the third of five
+    /// mutations; with its pending key gone, the tip advance and the status
+    /// move that already ran must be gone too. If this ever passes with a
+    /// partially-advanced tip, the finalization has been split again and the
+    /// transfer-#2 defect is back in a new shape.
+    #[test]
+    #[serial]
+    fn a_failure_midway_rolls_back_the_whole_delivery_finality() {
+        init_test_db();
+        let r = rec(2);
+        seed_pre_finalization(&r);
+        with_conn(|c| {
+            c.execute(
+                "DELETE FROM pending_local_cert_heads WHERE relationship_key = ?1",
+                rusqlite::params![r.relationship_key.as_slice()],
+            )
+            .expect("lose the pending key");
+        });
+        let err = finalize_on_delivery_atomically(&r)
+            .expect_err("a send whose signing key is unaccounted for finalizes nothing");
         assert!(
             err.to_string().contains("no pending Local EK head"),
             "{err}"
         );
+        assert_nothing_finalized(&r);
+    }
 
-        let head_after_second = local_step_count(&r.relationship_key);
+    /// The last mutation failing rolls back the four before it: with the gate
+    /// row absent the status must NOT advance to gc_pending (that would
+    /// silently forget the gate).
+    #[test]
+    #[serial]
+    fn delivery_finality_refuses_when_the_gate_row_is_missing() {
+        init_test_db();
+        let r = rec(9);
+        seed_pre_finalization(&r);
+        // Simulate a foreign deletion of the gate row.
+        with_conn(|c| {
+            c.execute(
+                "DELETE FROM pending_online_outbox WHERE counterparty_device_id = ?1",
+                rusqlite::params![&CP[..]],
+            )
+            .expect("delete gate");
+        });
+        let err = finalize_on_delivery_atomically(&r)
+            .expect_err("a missing gate row is an invariant violation");
+        assert!(err.to_string().contains("is not present exactly"), "{err}");
+        let (chain_tip, _) = tips();
+        assert_eq!(chain_tip, T0.to_vec(), "tip advance ROLLED BACK");
+        assert_eq!(local_head(), None, "Local head promotion ROLLED BACK");
+        let (proposal_status, outbox_status) = statuses(&r);
         assert_eq!(
-            head_after_first, head_after_second,
-            "a redelivered acceptance must NOT double-advance the cert chain"
+            proposal_status,
+            crate::storage::client_db::PROPOSAL_SUBMITTED
         );
+        assert_eq!(
+            outbox_status, OUTBOX_SUBMITTED,
+            "status write rolled back with the failed finality"
+        );
+    }
+
+    /// A second delivery of the same bytes never causes a second advance:
+    /// it finds the row already final and writes nothing.
+    #[test]
+    #[serial]
+    fn a_second_delivery_is_already_final_and_advances_nothing() {
+        init_test_db();
+        let r = rec(3);
+        seed_pre_finalization(&r);
+        assert_eq!(
+            finalize_on_delivery_atomically(&r).expect("first delivery"),
+            DeliveryFinality::Finalized
+        );
+        let head_after_first = local_step_count(&r.relationship_key);
+        let own_steps = || -> i64 {
+            with_conn(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM ek_cert_step_chain
+                      WHERE rel_key = ?1 AND signer_devid = ?2 AND ek_pk = ?3",
+                    rusqlite::params![&r.relationship_key[..], &SELF[..], &[0xE1u8; 8][..]],
+                    |row| row.get(0),
+                )
+            })
+            .expect("own steps")
+        };
+        assert_eq!(
+            own_steps(),
+            1,
+            "the delivery records the send's own EK step where its key becomes the head"
+        );
+
+        assert_eq!(
+            finalize_on_delivery_atomically(&r).expect("second delivery"),
+            DeliveryFinality::AlreadyFinal
+        );
+        assert_eq!(
+            head_after_first,
+            local_step_count(&r.relationship_key),
+            "a second delivery must NOT double-advance the cert chain"
+        );
+        assert_eq!(own_steps(), 1, "nor record the step twice");
         assert_eq!(tips().0, T1.to_vec(), "tip stays at target");
-        let (_, outbox_status) = statuses(&r);
-        assert_eq!(outbox_status, OUTBOX_FINALIZATION_CHECKPOINT_PENDING);
+        assert_eq!(statuses(&r).1, OUTBOX_GC_PENDING);
+    }
+
+    fn countersign_of<'a>(
+        r: &'a SenderOutboxRecord,
+        artifact: &'a SenderOutboxArtifact,
+        expected_counterparty_head: Option<&'a [u8]>,
+        peer_pair: ([u8; 32], [u8; 32]),
+    ) -> CountersignRecord<'a> {
+        CountersignRecord {
+            relationship_key: &r.relationship_key,
+            counterparty_device_id: &CP,
+            commitment: &r.commitment,
+            expected_counterparty_head,
+            new_counterparty_head: &EK_B,
+            peer_pair,
+            genesis_seed: SEED,
+            countersign_b: artifact,
+            ek_steps: &[],
+        }
+    }
+
+    /// A verified countersign records the recipient's heads and the delta in
+    /// one commit, after the send is already final; the same countersign
+    /// again changes nothing.
+    #[test]
+    #[serial]
+    fn a_countersign_is_recorded_whole_and_idempotently() {
+        init_test_db();
+        let r = rec(4);
+        seed_pre_finalization(&r);
+        finalize_on_delivery_atomically(&r).expect("delivery finality");
+        let artifact = countersign_b_for(&r);
+        for pass in 0..2 {
+            let expected = counterparty_head(&r);
+            if let Err(e) = record_countersign_atomically(&countersign_of(
+                &r,
+                &artifact,
+                expected.as_deref(),
+                (SEED, [0xB1u8; 32]),
+            )) {
+                panic!("pass {pass}: {e}");
+            }
+            assert_eq!(
+                crate::storage::client_db::load_counterparty_canonical_head(&r.relationship_key)
+                    .expect("head"),
+                Some([0xB1u8; 32]),
+                "pass {pass}: the peer's canonical head is pinned at the delta's child"
+            );
+            assert_eq!(
+                counterparty_head(&r),
+                Some(EK_B.to_vec()),
+                "pass {pass}: counterparty head advanced to the recipient's ek_pk_b"
+            );
+            assert_eq!(
+                countersigns_of(&r),
+                vec![artifact.clone()],
+                "pass {pass}: the countersign delta is kept once"
+            );
+        }
+        assert_eq!(statuses(&r).1, OUTBOX_GC_PENDING, "the send stays final");
+    }
+
+    /// A countersign's pin: the recipient's countersigned pair must begin at
+    /// the head of the recipient this device pins. A delta whose parent is
+    /// any other head — here, before any step, anything but the genesis seed
+    /// — records nothing: the EK head it would have set in the same
+    /// transaction rolls back with it, and no delta is kept.
+    #[test]
+    #[serial]
+    fn a_countersign_whose_parent_is_not_the_pinned_head_records_nothing() {
+        init_test_db();
+        let r = rec(5);
+        seed_pre_finalization(&r);
+        finalize_on_delivery_atomically(&r).expect("delivery finality");
+        let artifact = countersign_b_for(&r);
+        let err = record_countersign_atomically(&countersign_of(
+            &r,
+            &artifact,
+            None,
+            ([0xEEu8; 32], [0xB1u8; 32]),
+        ))
+        .expect_err("a delta that does not begin at the pinned head records nothing");
+        assert!(
+            err.to_string().contains("peer canonical head conflict"),
+            "{err}"
+        );
+        assert_eq!(
+            crate::storage::client_db::load_counterparty_canonical_head(&r.relationship_key)
+                .expect("head"),
+            None,
+            "the pin did not move"
+        );
+        assert_eq!(
+            counterparty_head(&r),
+            None,
+            "the EK head CAS ROLLED BACK with the refused pin"
+        );
+        assert!(
+            countersigns_of(&r).is_empty(),
+            "the countersign delta is NOT kept when its record aborts"
+        );
+    }
+
+    /// A countersign against a stale EK head conflicts and records nothing.
+    #[test]
+    #[serial]
+    fn a_countersign_on_a_stale_head_records_nothing() {
+        init_test_db();
+        let r = rec(6);
+        seed_pre_finalization(&r);
+        finalize_on_delivery_atomically(&r).expect("delivery finality");
+        crate::storage::client_db::init_cert_chain_head(
+            &r.relationship_key,
+            crate::storage::client_db::CertChainSide::Counterparty,
+            &[0xC0u8; 8],
+        )
+        .expect("seed counterparty head");
+        let artifact = countersign_b_for(&r);
+        let err = record_countersign_atomically(&countersign_of(
+            &r,
+            &artifact,
+            Some(&[0xDEu8; 8]),
+            (SEED, [0xB1u8; 32]),
+        ))
+        .expect_err("a conflicting head must abort the record");
+        assert!(
+            err.to_string().contains("counterparty head conflict"),
+            "{err}"
+        );
+        assert_eq!(counterparty_head(&r), Some(vec![0xC0u8; 8]));
+        assert_eq!(
+            crate::storage::client_db::load_counterparty_canonical_head(&r.relationship_key)
+                .expect("head"),
+            None
+        );
+        assert!(
+            load_sender_outbox_artifacts(
+                &r.relationship_key,
+                &r.canonical_parent,
+                &r.proposal_nonce
+            )
+            .expect("artifacts")
+            .iter()
+            .all(|a| a.role != ArtifactRole::CountersignB),
+            "the refused countersign is not kept as an artifact"
+        );
+    }
+
+    /// An unsettled send is an obligation a cert-chain resync could erase: a
+    /// resync is refused while the relationship holds one, in every status a
+    /// send passes through before it is final, and allowed once it is.
+    /// (Mutation: drop the outbox branch of `resync_pending_obligation` and
+    /// this goes red; the pending-head branch is pinned by
+    /// `cert_resync::pending_obligation_blocks_resync`.)
+    #[test]
+    #[serial]
+    fn an_unsettled_send_blocks_a_resync_until_it_is_final() {
+        init_test_db();
+        let r = rec(9);
+        for status in [
+            OUTBOX_PENDING_SUBMIT,
+            OUTBOX_SUBMITTING,
+            OUTBOX_SUBMISSION_UNCERTAIN,
+        ] {
+            with_conn(|c| {
+                c.execute("DELETE FROM sender_outbox", [])
+                    .expect("clear the rows");
+                insert_sender_outbox_with_conn(
+                    c,
+                    &SenderOutboxRecord {
+                        status: status.to_string(),
+                        ..r.clone()
+                    },
+                )
+            })
+            .expect("seed the row");
+            assert!(
+                crate::storage::client_db::resync_pending_obligation(&r.relationship_key)
+                    .expect("obligation")
+                    .is_some(),
+                "a send in {status} blocks a resync"
+            );
+        }
+        with_conn(|c| c.execute("DELETE FROM sender_outbox", [])).expect("clear the rows");
+        seed_pre_finalization(&r);
+        finalize_on_delivery_atomically(&r).expect("delivery finality");
+        assert_eq!(
+            crate::storage::client_db::resync_pending_obligation(&r.relationship_key)
+                .expect("obligation"),
+            None,
+            "a final send blocks nothing"
+        );
     }
 
     /// Existence of the row is the rollback gate — asserted directly because

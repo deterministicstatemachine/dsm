@@ -1084,6 +1084,10 @@ async fn a_faucet_lineage_is_walkable_by_a_foreign_verifier() {
         .expect("read admitted")
         .expect("admitted");
 
+    // The foreign device meets the step once this device's proof of it is
+    // published.
+    crate::test_support::two_device::carries_settled().await;
+
     // A foreign walk: nothing below reads local admission state. A device
     // records no frontier for itself, so the walk is from position 0.
     let handle = tokio::runtime::Handle::current();
@@ -1140,6 +1144,9 @@ async fn a_read_only_verifier_walks_a_faucet_lineage_with_the_wallet_locked() {
     let sealed = get_checkpoint(&reserve_id)
         .expect("the store")
         .expect("the wallet kept a checkpoint when it claimed");
+
+    // A verifier meets the step once this device's proof of it is published.
+    crate::test_support::two_device::carries_settled().await;
 
     // The wallet is locked: from here on no seal can be checked or made.
     crate::sdk::recovery_sdk::RecoverySDK::clear_wallet_seed_cache();

@@ -554,7 +554,10 @@ pub(crate) async fn own_closure_objects(
 /// `P.void_root`). `None` when position `position - 1` selected no root or
 /// was not admitted. The admitted head is read as this device admitted it; a
 /// position before it is read one hop, Core's check of it from its own parent
-/// (DSM Amendment A49).
+/// (DSM Amendment A49). Where `position` is the head itself and the claim it
+/// was admitted with is recorded, that claim's `P` states the root, and the
+/// position before is not verified over again to route a read. It routes and
+/// nothing more: whether the claim is final is the cell's.
 async fn own_root_before(
     genesis: &D32,
     device_id: &D32,
@@ -565,6 +568,9 @@ async fn own_root_before(
     };
     if before == 0 {
         return Ok(None);
+    }
+    if let Some(root) = root_the_head_was_built_on(position)? {
+        return Ok(Some(root));
     }
     Ok(match crate::sdk::head_rows::own_position(before)? {
         crate::sdk::head_rows::OwnPosition::Head(admitted) => match admitted {
@@ -583,6 +589,35 @@ async fn own_root_before(
             }
         }
     })
+}
+
+/// The void root of the `P` this device's head was admitted with, when
+/// `position` is that head and a resolved SoFi position. `None` for any other
+/// position, and for a head whose claim this device did not record (a restored
+/// wallet's). A recorded claim that is not the one admitted is an error.
+fn root_the_head_was_built_on(position: u64) -> Result<Option<D32>, DsmError> {
+    let crate::sdk::head_rows::OwnPosition::Head(AdmittedEconomicPosition::ResolvedSofi {
+        claim_entry,
+        ..
+    }) = crate::sdk::head_rows::own_position(position)?
+    else {
+        return Ok(None);
+    };
+    let Some(held) = economic_lineage::get_resolved_claim(position)
+        .map_err(|e| storage("the head's recorded claim", e))?
+    else {
+        return Ok(None);
+    };
+    if dsm::storage_cell::entry_digest(&held) != claim_entry {
+        return Err(refuse(format!(
+            "the claim recorded at position {position} is not the one admitted there"
+        )));
+    }
+    let claim = dsm::sofi::wire::AuthorizedSofiResolutionClaim::decode(&held)
+        .map_err(|e| refuse(format!("the claim recorded at position {position}: {e:?}")))?;
+    let precommit = TraderPrecommitBody::decode(claim.precommit())
+        .map_err(|e| refuse(format!("the P recorded at position {position}: {e:?}")))?;
+    Ok(Some(*precommit.void_root()))
 }
 
 /// The bytes final at `K_root(position)` of `(genesis, device_id)`, routed

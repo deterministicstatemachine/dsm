@@ -189,6 +189,7 @@ async fn a_sync_racing_a_send_admits_and_delivers_each_send_once() {
             p.nodes.refuse_object_writes(&breaking).await;
         }
         let amount = round + 1;
+        let before = p.a.payments_committed();
         p.a.enter();
         let router = p.a.router();
         let send = router.invoke(AppInvoke {
@@ -215,7 +216,7 @@ async fn a_sync_racing_a_send_admits_and_delivers_each_send_once() {
         crate::test_support::two_device::background_deliveries_settled().await;
         assert!(synced.success, "round {round}: {:?}", synced.error_message);
         p.a.enter();
-        let armed = super::gate_present(&p.b);
+        let armed = p.a.payments_committed() > before;
         assert_eq!(
             sent.success, armed,
             "round {round}: the send answers as committed exactly when it debited: {:?}",

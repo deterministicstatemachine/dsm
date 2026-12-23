@@ -274,6 +274,8 @@ async fn an_escrow_is_decided_and_collected_only_on_the_persons_approval() {
     };
     let vault_id: [u8; 32] = created.vault_id.as_slice().try_into().expect("32 bytes");
     assert_eq!(balance(&p.a, &era), whole_era(95));
+    // The vault's creation is read from the wallet's proof of it.
+    crate::test_support::two_device::carries_settled().await;
 
     // Decide: waits, then A signs and writes the verdict.
     let (decide, held) = asked_and_waiting(

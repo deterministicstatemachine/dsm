@@ -781,6 +781,55 @@ impl NodeSet {
         }
     }
 
+    /// Refuse every new entry at each named member's spool while it still
+    /// serves what it holds: a sender's preflight reads its inboxes, and its
+    /// delivery fails.
+    pub async fn refuse_spool_writes(&self, member_ids: &[String]) {
+        self.refuse_inserts(member_ids, "inbox_spool").await;
+    }
+
+    /// Take new entries again at each named member's spool.
+    pub async fn take_spool_writes(&self, member_ids: &[String]) {
+        self.take_inserts(member_ids, "inbox_spool").await;
+    }
+
+    /// Refuse every new cell entry at each named member while it still serves
+    /// what it holds: a payment's preflight reads its inboxes, and its
+    /// register position cannot be written, so its admission is held.
+    pub async fn refuse_all_cell_writes(&self, member_ids: &[String]) {
+        self.refuse_inserts(member_ids, "cells").await;
+    }
+
+    /// Take new cell entries again at each named member.
+    pub async fn take_all_cell_writes(&self, member_ids: &[String]) {
+        self.take_inserts(member_ids, "cells").await;
+    }
+
+    async fn refuse_inserts(&self, member_ids: &[String], table: &str) {
+        for member_id in member_ids {
+            self.ddl(
+                member_id,
+                &format!(
+                    "CREATE FUNCTION refuse_{table}() RETURNS trigger LANGUAGE plpgsql AS \
+                     $$ BEGIN RAISE EXCEPTION 'writes refused'; END $$; \
+                     CREATE TRIGGER refuse_{table} BEFORE INSERT ON {table} \
+                     FOR EACH ROW EXECUTE FUNCTION refuse_{table}()"
+                ),
+            )
+            .await;
+        }
+    }
+
+    async fn take_inserts(&self, member_ids: &[String], table: &str) {
+        for member_id in member_ids {
+            self.ddl(
+                member_id,
+                &format!("DROP TRIGGER refuse_{table} ON {table}; DROP FUNCTION refuse_{table}()"),
+            )
+            .await;
+        }
+    }
+
     async fn spool_ddl(&self, member_id: &str, statement: &str) {
         self.ddl(member_id, statement).await;
     }

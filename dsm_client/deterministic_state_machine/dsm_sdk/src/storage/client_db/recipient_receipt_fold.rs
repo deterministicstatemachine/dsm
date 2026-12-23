@@ -79,20 +79,9 @@ pub struct RecipientAcceptanceJournal {
     /// pins `applied_child_tip_b` as B's lineage head.
     pub applied_parent_tip_b: [u8; 32],
     pub applied_child_tip_b: [u8; 32],
-    /// The exact signed `RecipientEconomicReleaseV1` wire bytes, frozen in
-    /// the accept transaction (3.5b PR4) — the transport-only finalization
-    /// authority the B→A reply carries once ECON_ADMITTED promotes it.
-    pub release_bytes: Option<Vec<u8>>,
-    /// Finality barrier: whether the SENDER's `RelationshipFinalizedV1` for
-    /// this transition has been verified here. `false` from insertion; set to
-    /// `true` ONLY by `mark_peer_finalized_with_conn` after verification. While
-    /// any non-rejected journal on a relationship has it `false`, this device
-    /// may not originate on that relationship.
-    pub peer_finalized: bool,
     pub status: String,
-    /// Whether the accepted step moves value. A transfer's reply carries the
-    /// recipient's economic release and cannot go without it; a relationship
-    /// step's (Amendment A33) carries none.
+    /// Whether the accepted step moves value: a transfer does, a relationship
+    /// step (Amendment A33) does not.
     pub moves_value: bool,
 }
 
@@ -131,7 +120,7 @@ const JOURNAL_COLS: &str = "relationship_key, parent_tip, child_tip, counterpart
      expected_local_b_head, new_local_b_head, new_local_b_sk_enc, \
      expected_counterparty_a_head, new_counterparty_a_head, receipt_bytes, \
      projection_parent_tip, projection_target_tip, applied_parent_tip_b, applied_child_tip_b, \
-     release_bytes, peer_finalized, status, moves_value";
+     status, moves_value";
 
 /// Domain-separated hash binding the EXACT persisted full receipt bytes (signed EK
 /// artifact). Hash the precise stored/outbox bytes — never deserialize+reserialize.
@@ -168,10 +157,8 @@ fn row_to_journal(row: &rusqlite::Row) -> rusqlite::Result<RecipientAcceptanceJo
         projection_target_tip: super::column_32(row, 16)?,
         applied_parent_tip_b: super::column_32(row, 17)?,
         applied_child_tip_b: super::column_32(row, 18)?,
-        release_bytes: go(19)?,
-        peer_finalized: row.get::<_, i64>(20)? != 0,
-        status: row.get::<_, String>(21)?,
-        moves_value: row.get::<_, i64>(22)? != 0,
+        status: row.get::<_, String>(19)?,
+        moves_value: row.get::<_, i64>(20)? != 0,
     })
 }
 
@@ -213,7 +200,7 @@ pub fn insert_prepared_acceptance_journal_with_conn(
     conn.execute(
         &format!(
             "INSERT INTO acceptance_fold_journal ({JOURNAL_COLS}) \
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23)"
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)"
         ),
         params![
             rec.relationship_key.as_slice(),
@@ -235,9 +222,6 @@ pub fn insert_prepared_acceptance_journal_with_conn(
             rec.projection_target_tip.as_slice(),
             rec.applied_parent_tip_b.as_slice(),
             rec.applied_child_tip_b.as_slice(),
-            rec.release_bytes.as_deref(),
-            // Never set here: only the verified certificate flips it.
-            0i64,
             STATUS_PREPARED,
             rec.moves_value as i64,
         ],
@@ -272,75 +256,6 @@ pub fn get_acceptance_journal_by_commitment(
             row_to_journal,
         )
         .optional()?)
-}
-
-/// Finality barrier — the RECIPIENT's gate: does any non-rejected acceptance
-/// on this relationship still await the sender's verified
-/// `RelationshipFinalizedV1`? While it does, this device may not originate on
-/// the relationship (its local finality barrier is unresolved).
-pub fn relationship_awaits_peer_finalization(relationship_key: &[u8; 32]) -> Result<bool> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    relationship_awaits_peer_finalization_with_conn(&conn, relationship_key)
-}
-
-pub fn relationship_awaits_peer_finalization_with_conn(
-    conn: &rusqlite::Connection,
-    relationship_key: &[u8; 32],
-) -> Result<bool> {
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM acceptance_fold_journal \
-         WHERE relationship_key = ?1 AND status != ?2 AND peer_finalized = 0",
-        params![relationship_key.as_slice(), STATUS_REJECTED],
-        |r| r.get(0),
-    )?;
-    Ok(n > 0)
-}
-
-/// [`relationship_awaits_peer_finalization`] keyed by the COUNTERPARTY device
-/// (one device per database, so this names the same relationship) — for the
-/// send-status authority, which knows the peer's device id and must not depend
-/// on process-global identity state.
-pub fn counterparty_awaits_peer_finalization(counterparty_device_id: &[u8]) -> Result<bool> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM acceptance_fold_journal \
-         WHERE counterparty_device_id = ?1 AND status != ?2 AND peer_finalized = 0",
-        params![counterparty_device_id, STATUS_REJECTED],
-        |r| r.get(0),
-    )?;
-    Ok(n > 0)
-}
-
-/// Whether ANY relationship on this device awaits a peer certificate — the
-/// poller's liveness signal (a backgrounded recipient must keep polling to
-/// receive it).
-pub fn any_relationship_awaits_peer_finalization() -> Result<bool> {
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM acceptance_fold_journal WHERE status != ?1 AND peer_finalized = 0",
-        params![STATUS_REJECTED],
-        |r| r.get(0),
-    )?;
-    Ok(n > 0)
-}
-
-/// Record that the sender's `RelationshipFinalizedV1` for `(relationship,
-/// commitment)` verified — the ONLY writer of `peer_finalized`. Idempotent;
-/// returns whether a row flipped.
-pub fn mark_peer_finalized_with_conn(
-    conn: &rusqlite::Connection,
-    relationship_key: &[u8; 32],
-    commitment: &[u8; 32],
-) -> Result<bool> {
-    let n = conn.execute(
-        "UPDATE acceptance_fold_journal SET peer_finalized = 1 \
-         WHERE relationship_key = ?1 AND commitment = ?2 AND peer_finalized = 0",
-        params![relationship_key.as_slice(), commitment.as_slice()],
-    )?;
-    Ok(n > 0)
 }
 
 pub fn get_acceptance_journal(
@@ -604,17 +519,14 @@ fn mark_acceptance_journal_complete(
 
 /// Idempotent insert of the durable outbound-reply record (exact bytes to
 /// repost). `held` = 1 keeps the reply invisible to the delivery sweep until
-/// the terminal admission transaction promotes it (3.5b PR4: the sender
-/// finalizes on the RELEASE, and the release may not escape before
-/// ECON_ADMITTED); `release_bytes` are the exact frozen
-/// `RecipientEconomicReleaseV1` wire bytes.
+/// the terminal admission transaction promotes it: an acceptance goes out
+/// only once this device's own admission of it is final.
 pub fn insert_outbound_reply(
     commitment: &[u8; 32],
     relationship_key: &[u8; 32],
     counterparty_device_id: &[u8; 32],
     child_tip: &[u8; 32],
     receipt_bytes: &[u8],
-    release_bytes: Option<&[u8]>,
     held: bool,
 ) -> Result<()> {
     let binding = get_connection()?;
@@ -622,15 +534,14 @@ pub fn insert_outbound_reply(
     conn.execute(
         "INSERT OR IGNORE INTO recipient_outbound_reply
             (commitment, relationship_key, counterparty_device_id, child_tip, receipt_bytes,
-             release_bytes, held, submitted)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0)",
+             held, submitted)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
         params![
             commitment.as_slice(),
             relationship_key.as_slice(),
             counterparty_device_id.as_slice(),
             child_tip.as_slice(),
             receipt_bytes,
-            release_bytes,
             held as i64,
         ],
     )?;
@@ -669,11 +580,8 @@ pub struct PendingOutboundReply {
     /// never from current state.
     pub applied_parent_tip_b: [u8; 32],
     pub applied_child_tip_b: [u8; 32],
-    /// The exact frozen `RecipientEconomicReleaseV1` wire bytes — what the
-    /// sender finalizes on.
-    pub release_bytes: Option<Vec<u8>>,
-    /// Whether the step moved value: a reply without a release goes out only
-    /// for a relationship step (Amendment A33).
+    /// Whether the step moved value; a relationship step (Amendment A33)
+    /// does not.
     pub moves_value: bool,
 }
 
@@ -697,38 +605,76 @@ fn col32(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<[u8; 32]> {
 /// PREPARE, and inventing one would strand the message exactly like the bug
 /// this window exists to fix. A malformed row fails closed rather than being
 /// guessed at.
-pub fn pending_outbound_replies() -> Result<Vec<PendingOutboundReply>> {
+pub fn pending_outbound_replies(which: RepliesOf) -> Result<Vec<PendingOutboundReply>> {
     let binding = get_connection()?;
     let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    let mut stmt = conn.prepare(
+    let (filter, counterparty): (&str, Vec<u8>) = match which {
+        RepliesOf::RelationshipSteps => (
+            "AND (j.moves_value = 0 OR EXISTS (
+                SELECT 1 FROM recipient_outbound_reply s
+                JOIN acceptance_fold_journal k ON k.commitment = s.commitment
+                WHERE s.counterparty_device_id = r.counterparty_device_id
+                  AND s.rowid > r.rowid AND s.submitted = 0 AND s.held = 0
+                  AND k.status = 'complete' AND k.moves_value = 0
+                  AND length(k.projection_parent_tip) = 32))",
+            Vec::new(),
+        ),
+        RepliesOf::PaymentsFrom(device) => (
+            "AND j.moves_value = 1 AND r.counterparty_device_id = ?1",
+            device.to_vec(),
+        ),
+    };
+    let mut stmt = conn.prepare(&format!(
         "SELECT r.commitment, r.relationship_key, r.counterparty_device_id, r.child_tip,
                 r.receipt_bytes, j.projection_parent_tip,
-                j.applied_parent_tip_b, j.applied_child_tip_b, r.release_bytes, j.moves_value
+                j.applied_parent_tip_b, j.applied_child_tip_b, j.moves_value
          FROM recipient_outbound_reply r
          JOIN acceptance_fold_journal j
            ON j.commitment = r.commitment
          WHERE r.submitted = 0
            AND r.held = 0
            AND j.status = 'complete'
-           AND length(j.projection_parent_tip) = 32",
-    )?;
-    let rows = stmt
-        .query_map([], |row| {
-            Ok(PendingOutboundReply {
-                commitment: col32(row, 0)?,
-                relationship_key: col32(row, 1)?,
-                counterparty_device_id: col32(row, 2)?,
-                child_tip: col32(row, 3)?,
-                receipt_bytes: row.get::<_, Vec<u8>>(4)?,
-                projection_parent_tip: col32(row, 5)?,
-                applied_parent_tip_b: col32(row, 6)?,
-                applied_child_tip_b: col32(row, 7)?,
-                release_bytes: row.get::<_, Option<Vec<u8>>>(8)?,
-                moves_value: row.get::<_, i64>(9)? != 0,
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+           AND length(j.projection_parent_tip) = 32
+           {filter}
+         ORDER BY r.rowid"
+    ))?;
+    let map = |row: &rusqlite::Row<'_>| {
+        Ok(PendingOutboundReply {
+            commitment: col32(row, 0)?,
+            relationship_key: col32(row, 1)?,
+            counterparty_device_id: col32(row, 2)?,
+            child_tip: col32(row, 3)?,
+            receipt_bytes: row.get::<_, Vec<u8>>(4)?,
+            projection_parent_tip: col32(row, 5)?,
+            applied_parent_tip_b: col32(row, 6)?,
+            applied_child_tip_b: col32(row, 7)?,
+            moves_value: row.get::<_, i64>(8)? != 0,
+        })
+    };
+    let rows = if counterparty.is_empty() {
+        stmt.query_map([], map)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        stmt.query_map(params![counterparty], map)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
     Ok(rows)
+}
+
+/// Which acceptance replies a delivery takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepliesOf {
+    /// A relationship step's (Amendment A33): sent as soon as the step is
+    /// accepted, since the step needs both sides. The acceptances still owed
+    /// of that device's earlier payments come before it: its key chains to
+    /// them, and after an ending no payment follows that could carry them.
+    RelationshipSteps,
+    /// The payments this device accepted from that device: sent with this
+    /// device's next step to it (or before it asks to restart its keys, which
+    /// continue from them), at the start of that step, never at the end
+    /// of the payment (owner, 2026-12-21: "It's done at the beginning and the
+    /// setup of the one coming up.").
+    PaymentsFrom([u8; 32]),
 }
 
 /// Mark a reply delivered. Idempotent — a duplicate submit is a no-op, and the
@@ -891,7 +837,6 @@ pub fn complete_applied_acceptance(
         &rec.counterparty_device_id,
         &rec.child_tip,
         &rec.receipt_bytes,
-        rec.release_bytes.as_deref(),
         held,
     )?;
     mark_acceptance_journal_complete(&rec.relationship_key, &rec.parent_tip)?;
@@ -899,39 +844,6 @@ pub fn complete_applied_acceptance(
     Ok(AcceptancePhaseOutcome::Converged {
         receipt_bytes: rec.receipt_bytes.clone(),
     })
-}
-
-/// The exact frozen `RecipientEconomicReleaseV1` bytes whose body binds
-/// `admission_manifest_addr` (3.5b PR4 crash recovery): a resumed recipient
-/// admission recovers its release from the acceptance journal by the ONE
-/// address the admission itself binds — never "the newest release".
-pub fn find_release_bytes_for_manifest_addr(manifest_addr: &[u8; 32]) -> Result<Option<Vec<u8>>> {
-    use prost::Message;
-    let binding = get_connection()?;
-    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    let mut stmt = conn.prepare(
-        "SELECT release_bytes FROM acceptance_fold_journal
-         WHERE release_bytes IS NOT NULL AND status != 'rejected'
-         ORDER BY rowid DESC",
-    )?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, Vec<u8>>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for bytes in rows {
-        let Ok(outer) = dsm::types::proto::RecipientEconomicReleaseV1::decode(bytes.as_slice())
-        else {
-            continue;
-        };
-        let Ok(body) =
-            dsm::types::proto::RecipientEconomicReleaseBodyV1::decode(outer.body.as_slice())
-        else {
-            continue;
-        };
-        if body.admission_manifest_addr.as_slice() == manifest_addr.as_slice() {
-            return Ok(Some(bytes));
-        }
-    }
-    Ok(None)
 }
 
 #[cfg(test)]
@@ -972,6 +884,12 @@ mod tests {
         .unwrap();
     }
 
+    /// The relationship-step replies waiting to go out (these rows are
+    /// relationship steps).
+    fn step_replies() -> Result<Vec<PendingOutboundReply>> {
+        pending_outbound_replies(RepliesOf::RelationshipSteps)
+    }
+
     fn outbound_reply_exists(commitment: &[u8; 32]) -> Result<bool> {
         Ok(get_outbound_reply_bytes(commitment)?.is_some())
     }
@@ -990,11 +908,10 @@ mod tests {
             projection_target_tip: [0xE2u8; 32],
             applied_parent_tip_b: [0xE3u8; 32],
             applied_child_tip_b: [0xE4u8; 32],
-            release_bytes: None,
-            peer_finalized: false,
-            // As `journal_row` derives it: a journal with a release is a
-            // transfer's.
-            moves_value: Option::<Vec<u8>>::None.is_some(),
+            moves_value: matches!(
+                crate::handlers::recipient_receipt::AcceptedStep::RelationshipStep,
+                crate::handlers::recipient_receipt::AcceptedStep::Transfer
+            ),
             relationship_key: rel,
             parent_tip: parent,
             child_tip: child,
@@ -1388,7 +1305,7 @@ mod tests {
         promote_prepared_to_applied(&rec.relationship_key, &rec.parent_tip).unwrap();
         complete_applied_acceptance(&rec, &WRAP).unwrap();
 
-        let pending = pending_outbound_replies().expect("query pending");
+        let pending = step_replies().expect("query pending");
         assert_eq!(
             pending.len(),
             1,
@@ -1430,17 +1347,17 @@ mod tests {
         set_applied(&rec);
         promote_prepared_to_applied(&rec.relationship_key, &rec.parent_tip).unwrap();
         complete_applied_acceptance(&rec, &WRAP).unwrap();
-        assert_eq!(pending_outbound_replies().unwrap().len(), 1);
+        assert_eq!(step_replies().unwrap().len(), 1);
 
         mark_reply_submitted(&rec.commitment).unwrap();
         assert!(
-            pending_outbound_replies().unwrap().is_empty(),
+            step_replies().unwrap().is_empty(),
             "a delivered reply must not resurface"
         );
         // Second mark (duplicate delivery / crash-retry) is a no-op, and the
         // durable record of the answered transition is retained.
         mark_reply_submitted(&rec.commitment).unwrap();
-        assert!(pending_outbound_replies().unwrap().is_empty());
+        assert!(step_replies().unwrap().is_empty());
         assert!(outbound_reply_exists(&rec.commitment).unwrap());
     }
 
@@ -1462,7 +1379,7 @@ mod tests {
         );
         insert_prepared_acceptance_journal(&rec).unwrap();
         assert!(
-            pending_outbound_replies().unwrap().is_empty(),
+            step_replies().unwrap().is_empty(),
             "a prepared-but-unapplied acceptance must never be delivered"
         );
     }

@@ -271,11 +271,14 @@ fn step_set() -> Result<StorageSet, DsmError> {
     crate::sdk::storage_set::canonical_set(dsm::economic::register::BETA_NETWORK_ID)
 }
 
-/// Certificate steps for a chain walk: the ones this device holds, and the
-/// published ones, fetched from `set`.
+/// Certificate steps for a chain walk on one relationship: the ones this
+/// device recorded there, and the published ones, fetched from `set` and kept
+/// in the order they were walked, newest first.
 struct LiveEkSteps<'s> {
     set: &'s StorageSet,
     runtime: tokio::runtime::Handle,
+    rel_key: [u8; 32],
+    fetched: std::sync::Mutex<Vec<([u8; 32], Vec<u8>)>>,
 }
 
 impl EkSteps for LiveEkSteps<'_> {
@@ -284,11 +287,13 @@ impl EkSteps for LiveEkSteps<'_> {
         signer: &[u8; 32],
         addr: &[u8; 32],
     ) -> Result<Option<Vec<u8>>, PeerLineageFailure> {
-        crate::sdk::economic_registers::held_ek_step(signer, addr)
+        client_db::economic_lineage::ek_step_key(&self.rel_key, signer, addr).map_err(|e| {
+            PeerLineageFailure::Incomplete(format!("the relationship record is unreadable: {e}"))
+        })
     }
 
     fn fetch(&self, addr: &[u8; 32]) -> Result<Vec<u8>, PeerLineageFailure> {
-        crate::runtime::wait_on(
+        let bytes = crate::runtime::wait_on(
             &self.runtime,
             crate::sdk::storage_io::fetch_immutable(
                 self.set,
@@ -302,7 +307,12 @@ impl EkSteps for LiveEkSteps<'_> {
                 "no member holds the EK step {}",
                 crate::util::text_id::encode_base32_crockford(addr)
             ))
-        })
+        })?;
+        self.fetched
+            .lock()
+            .map_err(|e| PeerLineageFailure::Incomplete(format!("the steps walked: {e}")))?
+            .push((*addr, bytes.clone()));
+        Ok(bytes)
     }
 }
 
@@ -371,26 +381,67 @@ impl Device<'_> {
     }
 }
 
+/// A step a responder offers, verified in its signer's chain.
+struct OfferedStep {
+    /// The key it certifies.
+    key: Vec<u8>,
+    /// The step this device holds that it continues (itself, when this device
+    /// holds it); none when the walk reached the signer's AK.
+    continues: Option<[u8; 32]>,
+    /// The steps after that one, up to and with the offered step, oldest
+    /// first, each with the key it certifies: this device records them.
+    unheld: Vec<([u8; 32], Vec<u8>)>,
+}
+
 /// The initiator's check of one step a responder offers (DSM Amendment A20):
 /// it is `signer`'s (its certificates chain to that device's AK, a restart on
-/// both AKs) and it is at the agreed accepted step. Returns the key it
-/// certifies.
+/// both AKs) and it is at the agreed accepted step.
 async fn check_offered_step(
     what: &str,
-    steps: &LiveEkSteps<'_>,
+    set: &StorageSet,
+    rel_key: &[u8; 32],
     agreed: &AgreedStep,
     addr: &[u8; 32],
     signer: &Device<'_>,
     other: &Device<'_>,
-) -> Result<Vec<u8>, CertResyncRefusal> {
-    let step = fetch_step(steps.set, addr).await?;
+) -> Result<OfferedStep, CertResyncRefusal> {
+    let step = fetch_step(set, addr).await?;
     if let Err(refusal) = check_offered_step_position(&step, agreed) {
         return not_recognized(&format!("cert resync offer: {what}: {refusal}"));
     }
-    match certified_key_at(*addr, &signer.party(), &other.party(), steps) {
-        Ok(key) => Ok(key),
-        Err(failure) => walk_refused(&format!("cert resync offer: {what}"), failure),
+    let steps = LiveEkSteps {
+        set,
+        runtime: tokio::runtime::Handle::current(),
+        rel_key: *rel_key,
+        fetched: std::sync::Mutex::new(Vec::new()),
+    };
+    let key = match certified_key_at(*addr, &signer.party(), &other.party(), &steps) {
+        Ok(key) => key,
+        Err(failure) => return walk_refused(&format!("cert resync offer: {what}"), failure),
+    };
+    let mut continues = Some(*addr);
+    let mut unheld = Vec::new();
+    let fetched = steps.fetched.into_inner().map_err(|e| {
+        DsmError::internal(format!("the steps walked: {e}"), None::<std::io::Error>)
+    })?;
+    for (walked, bytes) in fetched {
+        let step = decode_step(&bytes)?;
+        continues = match step.prior_step_addr.as_deref() {
+            Some(prior) => Some(<[u8; 32]>::try_from(prior).map_err(|e| {
+                CertResyncRefusal::NotRecognized(DsmError::invalid_operation(format!(
+                    "cert resync offer: {what}: its predecessor is not 32 bytes: {e}"
+                )))
+            })?),
+            None => None,
+        };
+        unheld.push((walked, step.ek_pk));
     }
+    unheld.reverse();
+    Ok(OfferedStep {
+        key,
+        continues,
+        unheld,
+    })
 }
 
 /// While this device holds any step of its own chain, the offered
@@ -429,10 +480,21 @@ async fn continues_own_latest(
     Ok(())
 }
 
+/// Both steps a responder offers, verified.
+struct OfferedSteps {
+    /// The predecessor, in this device's own chain.
+    own: OfferedStep,
+    /// The responder's own latest step: the key it certifies is this
+    /// device's new Counterparty head.
+    peer: OfferedStep,
+}
+
 /// Both steps a responder offers: the predecessor, in this device's chain,
 /// and the responder's own latest step, which, while this device holds any
-/// step of the responder's chain, is its latest. Returns the key the
-/// responder's step certifies: this device's new Counterparty head.
+/// step of the responder's chain, continues the latest it holds. It can be
+/// past it: the responder's acceptance of a payment reaches its payer only
+/// with the responder's next step, so a payer that lost its heads may never
+/// have received the newest ones.
 async fn check_offered_steps(
     set: &StorageSet,
     rel_key: &[u8; 32],
@@ -441,14 +503,11 @@ async fn check_offered_steps(
     peer: &Device<'_>,
     predecessor: &[u8; 32],
     counterparty_step: &[u8; 32],
-) -> Result<Vec<u8>, CertResyncRefusal> {
-    let steps = LiveEkSteps {
-        set,
-        runtime: tokio::runtime::Handle::current(),
-    };
-    check_offered_step(
+) -> Result<OfferedSteps, CertResyncRefusal> {
+    let own = check_offered_step(
         "the offered predecessor",
-        &steps,
+        set,
+        rel_key,
         agreed,
         predecessor,
         me,
@@ -456,9 +515,10 @@ async fn check_offered_steps(
     )
     .await?;
     continues_own_latest(set, rel_key, &me.devid, predecessor).await?;
-    let key = check_offered_step(
+    let theirs = check_offered_step(
         "the responder's latest step",
-        &steps,
+        set,
+        rel_key,
         agreed,
         counterparty_step,
         peer,
@@ -466,14 +526,14 @@ async fn check_offered_steps(
     )
     .await?;
     if let Some((held, _)) = latest_step(rel_key, &peer.devid)? {
-        if &held != counterparty_step {
+        if theirs.continues != Some(held) {
             return not_recognized(
-                "cert resync offer: the responder's latest step is not the latest step this \
-                 device holds of its chain",
+                "cert resync offer: the responder's latest step does not continue the latest \
+                 step this device holds of its chain",
             );
         }
     }
-    Ok(key)
+    Ok(OfferedSteps { own, peer: theirs })
 }
 
 impl super::app_router_impl::AppRouterImpl {
@@ -496,6 +556,18 @@ impl super::app_router_impl::AppRouterImpl {
         let (peer_device, peer_genesis, _peer_ak) =
             peer_for_relationship(&self.device_id_bytes, &rel_key)?;
         let agreed = agreed_step(&peer_device, &rel_key)?;
+        // The peer offers this device's latest step it holds as the restart's
+        // predecessor. The newest ones can be acceptances of the peer's
+        // payments, which it has not received while no step of this device's
+        // followed them: they go first.
+        super::storage_routes::deliver_acceptance_replies(
+            &storage_endpoints,
+            self.core_sdk.clone(),
+            client_db::RepliesOf::PaymentsFrom(peer_device),
+            Some(&agreed.tip),
+        )
+        .await
+        .map_err(|e| DsmError::invalid_operation(format!("the acceptances owed: {e}")))?;
 
         let epoch = next_resync_epoch(&rel_key)?;
         client_db::begin_cert_resync(&rel_key, epoch)
@@ -899,8 +971,8 @@ impl super::app_router_impl::AppRouterImpl {
     }
 
     /// INITIATOR. On the responder's confirmation, take the restart: install
-    /// both heads, record the restart step (and the responder's latest step,
-    /// when this device's record of it was lost) and clear the send gate.
+    /// both heads, record the restart step (and every step of either
+    /// chain this device did not hold) and clear the send gate.
     pub(crate) async fn handle_cert_resync_done(
         &self,
         body: &[u8],
@@ -988,7 +1060,7 @@ impl super::app_router_impl::AppRouterImpl {
                 "cert resync done: the predecessor is not 32 bytes: {e}"
             )))
         })?;
-        let counterparty_key = check_offered_steps(
+        let offered = check_offered_steps(
             &set,
             &rel_key,
             &agreed,
@@ -1009,16 +1081,22 @@ impl super::app_router_impl::AppRouterImpl {
         };
         let expected_local = head(CertChainSide::Local)?;
         let expected_counterparty = head(CertChainSide::Counterparty)?;
-        let mut steps = Vec::with_capacity(2);
-        if latest_step(&rel_key, &peer_device)?.map(|(held, _)| held)
-            != Some(done.counterparty_step)
-        {
-            steps.push(ResyncStep {
-                signer: peer_device,
-                addr: done.counterparty_step,
-                key: &counterparty_key,
-            });
-        }
+        // Every step this device verified and did not hold, of both chains:
+        // an acceptance of an earlier step can still arrive, and is checked
+        // at its own place in the chain.
+        let mut steps: Vec<ResyncStep<'_>> = [
+            (peer_device, &offered.peer),
+            (self.device_id_bytes, &offered.own),
+        ]
+        .into_iter()
+        .flat_map(|(signer, chain)| {
+            chain.unheld.iter().map(move |(addr, key)| ResyncStep {
+                signer,
+                addr: *addr,
+                key,
+            })
+        })
+        .collect();
         steps.push(ResyncStep {
             signer: self.device_id_bytes,
             addr,
@@ -1043,7 +1121,7 @@ impl super::app_router_impl::AppRouterImpl {
                 wrap_key: &at_rest_key,
             },
             expected_local.as_deref(),
-            &counterparty_key,
+            &offered.peer.key,
             expected_counterparty.as_deref(),
             &steps,
             ResyncAudit {

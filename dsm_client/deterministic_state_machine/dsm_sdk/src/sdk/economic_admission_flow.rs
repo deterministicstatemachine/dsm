@@ -1878,6 +1878,11 @@ async fn finish_locked(
         }
     }
 
+    // The debit is final: a payment takes its place in its relationship's
+    // order before its send is built, so it is delivered on the tip both
+    // devices give it (owner, 2026-12-21: "I meant for the order").
+    crate::sdk::relationship_slot::order_staged_payment(core, set).await?;
+
     // ── ONE TX: admitted coordinate + leaf cache + clear pending + head ───
     // The cache is the FULL post-transition leaf set with exact state CCBs:
     // the previous cache rows updated by THIS witness's mutations — the same
@@ -2194,26 +2199,6 @@ pub(crate) async fn resume_pending_admission(
         .await;
     }
 
-    // A recipient admission's RELEASE (frozen only at admit): recover the
-    // exact bytes from the acceptance journal by the manifest address this
-    // admission binds, so a crash-resumed recipient still publishes it.
-    let post_admit =
-        crate::storage::client_db::recipient_receipt_fold::find_release_bytes_for_manifest_addr(
-            &coords.admission_manifest_addr,
-        )
-        .map_err(|e| storage_err("release lookup", e))?;
-    // Only a recipient admission has a release; a sender's has none.
-    let post_admit = match post_admit {
-        Some(bytes) => vec![(
-            crate::sdk::economic_registers::immutable_object_key(
-                dsm::common::domain_tags::TAG_DSM_RECIPIENT_ECONOMIC_RELEASE,
-                &bytes,
-            ),
-            bytes,
-            "recipient-economic-release",
-        )],
-        None => Vec::new(),
-    };
     finish_admission(
         core,
         network_id,
@@ -2223,7 +2208,7 @@ pub(crate) async fn resume_pending_admission(
         manifest,
         AdmittedSubstrate::Dsm,
         pending,
-        post_admit,
+        Vec::new(),
     )
     .await
 }
@@ -2499,11 +2484,9 @@ pub(crate) async fn prevalidate_incoming_transfer_admission(
 }
 
 /// What the recipient's build phase produced, beyond the generic parts: the
-/// signed release (frozen, HELD until admitted) and the two EK-step rows the
-/// accept transaction appends.
+/// two EK-step rows the accept transaction appends.
 pub(crate) struct RecipientAdmissionBuild {
     pub parts: DsmAdmissionParts,
-    pub release_bytes: Vec<u8>,
     /// `(signer_devid, step_addr, ek_pk)` rows for `ek_cert_step_chain`.
     pub ek_step_rows: Vec<([u8; 32], [u8; 32], Vec<u8>)>,
 }
@@ -2776,9 +2759,6 @@ pub(crate) fn build_recipient_admission(
         ek_pk_b: b.ek_pk_b.clone(),
         b_parent_tip: b_artifacts.applied_parent_tip_b.to_vec(),
         b_child_tip: b_artifacts.applied_child_tip_b.to_vec(),
-        // The bundle is acceptance PROVENANCE — it never carries the
-        // finalization release; only the promoted reply delta does.
-        recipient_economic_release_addr: Vec::new(),
     }
     .encode_to_vec();
 
@@ -2888,25 +2868,6 @@ pub(crate) fn build_recipient_admission(
         extra_artifacts,
     )?;
 
-    // ── The RELEASE: every field an output of THIS build, signed now,
-    // frozen in the accept tx, deliverable only at ECON_ADMITTED ───────────
-    let sk = crate::sdk::signing_authority::current_keypair()
-        .map_err(|e| storage_err("signing authority", e))?
-        .1;
-    let release_bytes = dsm::economic::release::sign_recipient_economic_release(
-        &dsm::economic::release::ReleaseFacts {
-            receipt_commitment: b_artifacts.commitment,
-            acceptance_evidence_addr,
-            recipient_genesis: *genesis,
-            recipient_devid: *devid,
-            recipient_economic_position: prereqs.prepared.economic_position,
-            post_economic_root: parts.coords.post_economic_root,
-            admission_manifest_addr: parts.coords.admission_manifest_addr,
-        },
-        &sk,
-    )
-    .map_err(|e| DsmError::invalid_operation(format!("release sign: {e}")))?;
-
     // In chain order: the send in flight's own step before the
     // countersignature it precedes.
     let mut ek_step_rows = vec![(prereqs.peer_devid, a_step_addr, receipt.ek_pk_a.clone())];
@@ -2914,76 +2875,8 @@ pub(crate) fn build_recipient_admission(
     ek_step_rows.push((*devid, b_step_addr, b.ek_pk_b.clone()));
     Ok(RecipientAdmissionBuild {
         parts,
-        release_bytes,
         ek_step_rows,
     })
-}
-
-/// Why the sender's independent register read refused a release.
-pub(crate) enum ReleaseRegisterCheck {
-    /// The register could not answer (no quorum winner yet, outage) — retry;
-    /// never treated as an attack.
-    Unavailable(String),
-    /// The register answered and DISAGREES with the release — a hostile or
-    /// broken recipient; the artifact proves nothing.
-    Mismatch(String),
-}
-
-/// The sender's INDEPENDENT half of release verification (3.5b PR4): the
-/// recipient's credit at the released position, accepted through the
-/// recipient's own carry (DSM Amendment A47: the carry bound to the credit,
-/// its source bound to this sender's debit), and the registered claim there
-/// required to carry exactly the released post-root and manifest address. A
-/// hostile recipient's private "admitted" flag is never trusted. A release
-/// whose credit no published carry binds yet stays unverified: the gate stays
-/// closed and the check runs again on the next poll, never a fallback.
-pub(crate) async fn verify_release_against_register(
-    release: &dsm::economic::release::ReleaseFacts,
-) -> Result<(), ReleaseRegisterCheck> {
-    use dsm::economic::provenance::PeerLineageFailure;
-    use dsm::economic::provenance::ProvenanceResolver;
-    use ReleaseRegisterCheck::{Mismatch, Unavailable};
-    let network = committed_network_id().map_err(|e| Unavailable(format!("network: {e}")))?;
-    let set = canonical_set(&network).map_err(|e| Unavailable(format!("register set: {e}")))?;
-    let resolver = LiveRegisterResolver {
-        set: &set,
-        runtime: tokio::runtime::Handle::current(),
-        expected_network_id: network,
-        checkpoint: crate::sdk::native_reserve::Checkpoint::Sealed,
-    };
-    // The recipient's credit at the released position, through its carry: the
-    // claim there is read at the cell routed from the root before it the carry
-    // proves (Part II §7.2), never from anything the release carries, so the
-    // registered root at `q` is the one the recipient's own lineage reaches,
-    // not a value a recipient could point the verifier at.
-    let peer = tokio::task::block_in_place(|| {
-        resolver.validated_peer_transition(
-            &release.recipient_genesis,
-            &release.recipient_devid,
-            release.recipient_economic_position,
-        )
-    })
-    .map_err(|e| match e {
-        PeerLineageFailure::Incomplete(detail) => Unavailable(format!(
-            "recipient lineage at the released position: {detail}"
-        )),
-        // No carry under the recipient's locator binds the credit yet: its
-        // prover publishes it once proven, and anyone may append there, so
-        // this is never an attack by the recipient. Unverified, and read
-        // again on the next poll.
-        PeerLineageFailure::CarryRefused(refusal) => Unavailable(format!(
-            "the recipient's credit is not accepted through its carry yet: {refusal}"
-        )),
-        other => Mismatch(format!("recipient lineage: {other}")),
-    })?;
-    if peer.validated_root().economic_root() != release.post_economic_root
-        || peer.admission_manifest_addr() != release.admission_manifest_addr
-    {
-        return Err(Mismatch(
-            "the release names a root/manifest the register does not hold".to_string(),
-        ));
-    }
-    Ok(())
 }
 
 /// The set a completed BLE step's EK step objects are frozen for: the

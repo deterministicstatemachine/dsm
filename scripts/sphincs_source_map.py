@@ -52,7 +52,6 @@ core+'economic/claim.rs':{'signing_digest':'root claim canonical signing digest;
 core+'economic/claim_envelope.rs':{'sign_economic_root_claim':'claim auth + key binding; unproved'},
 core+'economic/successor_evidence.rs':{'substrate_signing_digest':'substrate-bound digest; unproved'},
 core+'types/operations.rs':{'signing_bytes':'operation-specific canonical signing bytes; unproved'},
-core+'types/receipt_types.rs':{'relationship_finalized_signing_target':'finalized relationship digest; unproved'},
 sdk+'jni/unified_protobuf_bridge.rs':{'process_envelope_v3':'JNI → ingress; unproved','dispatch_envelope_via_ingress':'ingress dispatch; unproved','Java_com_dsm_wallet_bridge_UnifiedNativeApi_processEnvelopeV3':'JNI byte-array and unwind boundary; unproved'},
 sdk+'handlers/core_bridge_adapters.rs':{'install_app_router_adapter':'router installation; unproved'},
 core+'connect.rs':{'statement':'WrapperInjective.lean: connect_signing_injective / signing_domain_separation','verify':'sphincs_verify on statement; unproved'},

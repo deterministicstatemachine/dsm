@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Many devices on one network, under faults. A seeded schedule over four
 //! devices on the five real nodes: online sends on every relationship, syncs,
-//! member outages (a failed spool, or a node that crashes and restarts on its
+//! member outages (a spool that takes no new entry, or a node that crashes and restarts on its
 //! database; one member, or enough to break the quorum) and device restarts.
 //! Every step is checked, and every phase ends at rest and is checked there.
 //!
@@ -53,24 +53,24 @@ impl Rng {
     }
 }
 
-/// Which members are out, and how: a failed spool (the node serves its cells
-/// and refuses every b0x submit and read), or the node down (its listener
+/// Which members are out, and how: a refusing spool (the node serves its
+/// cells and what its spool holds, and takes no new b0x entry), or the node down (its listener
 /// closed and its connections shut, restarted later on the same database and
 /// address).
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Outage {
     Serving,
-    SpoolFailed(String),
-    SpoolsFailedPastQuorum,
+    SpoolRefuses(String),
+    SpoolsRefusePastQuorum,
     Down(String),
     DownPastQuorum,
 }
 
 impl Outage {
-    fn failed_spools(&self) -> Vec<String> {
+    fn refusing_spools(&self) -> Vec<String> {
         match self {
-            Outage::SpoolFailed(member) => vec![member.clone()],
-            Outage::SpoolsFailedPastQuorum => economic_fixtures::members_to_break_quorum(),
+            Outage::SpoolRefuses(member) => vec![member.clone()],
+            Outage::SpoolsRefusePastQuorum => economic_fixtures::members_to_break_quorum(),
             Outage::Serving | Outage::Down(_) | Outage::DownPastQuorum => Vec::new(),
         }
     }
@@ -79,7 +79,9 @@ impl Outage {
         match self {
             Outage::Down(member) => vec![member.clone()],
             Outage::DownPastQuorum => economic_fixtures::members_to_break_quorum(),
-            Outage::Serving | Outage::SpoolFailed(_) | Outage::SpoolsFailedPastQuorum => Vec::new(),
+            Outage::Serving | Outage::SpoolRefuses(_) | Outage::SpoolsRefusePastQuorum => {
+                Vec::new()
+            }
         }
     }
 }
@@ -157,21 +159,11 @@ impl Mesh {
         self.steps[from..].join("; ")
     }
 
-    /// The step `from`'s gate toward `to` holds: the one its last send armed.
-    fn gate(&self, from: usize, to: usize) -> Option<Vec<u8>> {
-        self.devices[from].enter();
-        cdb::get_pending_online_outbox(&self.devices[to].device_id)
-            .expect("the gate reads")
-            .map(|gate| gate.next_tip)
-    }
-
-    /// A send of `amount` from `from` to `to`; whether it armed the sender's
-    /// gate, i.e. debited the sender.
+    /// A send of `amount` from `from` to `to`; whether it debited the sender.
     async fn send(&mut self, from: usize, to: usize, amount: u64) -> bool {
-        let before = self.gate(from, to);
+        let before = self.devices[from].payments_committed();
         let answer = self.devices[from].send(&self.devices[to], amount).await;
-        let after = self.gate(from, to);
-        let armed = after.is_some() && after != before;
+        let armed = self.devices[from].payments_committed() > before;
         let said = match answer.error_message.as_deref() {
             Some(why) => why.to_string(),
             None => "done".to_string(),
@@ -213,10 +205,12 @@ impl Mesh {
             return;
         }
         self.nodes
-            .restore_spools(&self.outage.failed_spools())
+            .take_spool_writes(&self.outage.refusing_spools())
             .await;
         self.nodes.bring_up(&self.outage.down()).await;
-        self.nodes.fail_spools(&outage.failed_spools()).await;
+        self.nodes
+            .refuse_spool_writes(&outage.refusing_spools())
+            .await;
         self.nodes.take_down(&outage.down()).await;
         self.steps.push(format!("outage {outage:?}"));
         self.outage = outage;
@@ -317,10 +311,9 @@ impl Mesh {
             cdb::recipient_staging::unbound_transfer_count(&me.device_id).expect("staging reads");
         let receipts =
             cdb::recipient_staging::unbound_receipt_count(&me.device_id).expect("staging reads");
-        let awaits = cdb::relationship_awaits_peer_finalization(&rel).expect("awaits reads");
         format!(
             "{} admission pending: {}; proposals {proposals:?}; {} applied {applied}, \
-             unbound transfers {staged}, unbound receipts {receipts}, awaits {awaits}",
+             unbound transfers {staged}, unbound receipts {receipts}",
             me.slot,
             pending.is_some(),
             peer.slot
@@ -438,9 +431,9 @@ async fn many_devices_conserve_value_and_settle_under_outages_crashes_and_restar
     let members = economic_fixtures::canonical_member_ids();
     let mut rng = Rng(0x4D45_5348_0001);
     let openings = [
-        Outage::SpoolFailed(members[rng.below(members.len())].clone()),
+        Outage::SpoolRefuses(members[rng.below(members.len())].clone()),
         Outage::Down(members[rng.below(members.len())].clone()),
-        Outage::SpoolsFailedPastQuorum,
+        Outage::SpoolsRefusePastQuorum,
         Outage::DownPastQuorum,
     ];
     for (phase, opening) in openings.into_iter().enumerate() {
@@ -464,14 +457,14 @@ async fn many_devices_conserve_value_and_settle_under_outages_crashes_and_restar
                 7 => {
                     let member = members[rng.below(members.len())].clone();
                     let outage = match rng.below(2) {
-                        0 => Outage::SpoolFailed(member),
+                        0 => Outage::SpoolRefuses(member),
                         _ => Outage::Down(member),
                     };
                     mesh.set_outage(outage).await;
                 }
                 8 => {
                     let outage = match rng.below(3) {
-                        0 => Outage::SpoolsFailedPastQuorum,
+                        0 => Outage::SpoolsRefusePastQuorum,
                         1 => Outage::DownPastQuorum,
                         _ => Outage::Serving,
                     };
@@ -496,9 +489,8 @@ async fn many_devices_conserve_value_and_settle_under_outages_crashes_and_restar
         mesh.debited_while_out
     );
     // A transfer each way on every relationship: first every pair from the
-    // lower device to the higher, then back, so no device sends to a peer
-    // whose transfer it has just taken up and awaits the finality of. A
-    // device that holds nothing yet sends after a rest, once paid.
+    // lower device to the higher, then back. A device that holds nothing yet
+    // sends after a rest, once paid.
     for back in [0, 1] {
         let mut owed: Vec<(usize, usize)> = (0..n)
             .flat_map(|low| (low + 1..n).map(move |high| (low, high)))

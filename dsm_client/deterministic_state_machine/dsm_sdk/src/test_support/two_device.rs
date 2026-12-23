@@ -323,6 +323,29 @@ impl TestDevice {
             .expect("an established relationship has a chain head")
     }
 
+    /// The tip of this device's relationship with `peer`.
+    pub fn tip_with(&self, peer: &TestDevice) -> [u8; 32] {
+        self.enter();
+        client_db::get_contact_chain_tip(&peer.device_id)
+            .expect("the tip reads")
+            .expect("an established relationship has a tip")
+    }
+
+    /// How many payments this device committed to: one intent each, recorded
+    /// with its staged debit. A payment's gate says nothing of this, as it
+    /// clears once the payment is delivered.
+    pub fn payments_committed(&self) -> i64 {
+        self.enter();
+        let binding = client_db::get_connection().expect("the store");
+        let conn = binding.lock().expect("the store lock");
+        conn.query_row(
+            "SELECT COUNT(*) FROM payment_intents WHERE device_id = ?1",
+            [self.device_id.as_slice()],
+            |r| r.get(0),
+        )
+        .expect("count")
+    }
+
     /// Symmetric relationship key with `peer` (the same value from either side).
     pub fn rel_key_with(&self, peer: &TestDevice) -> [u8; 32] {
         dsm::core::bilateral_transaction_manager::compute_smt_key(&self.device_id, &peer.device_id)
@@ -609,6 +632,30 @@ pub struct Pair {
 }
 
 impl Pair {
+    /// Every cell read the members were asked for since their requests were
+    /// last forgotten, as `member: request`, but for the relationship's slots
+    /// at `tips`: a slot says whose step came first there and is no part of
+    /// either device's register.
+    pub fn cells_read_besides_slots(&self, tips: &[[u8; 32]]) -> Vec<String> {
+        let slots: Vec<String> = tips
+            .iter()
+            .map(|tip| {
+                crate::sdk::relationship_slot::slot_address([&self.a.ak_pk, &self.b.ak_pk], tip)
+            })
+            .collect();
+        self.nodes
+            .nodes
+            .iter()
+            .flat_map(|node| {
+                node.requests()
+                    .into_iter()
+                    .map(|request| format!("{}: {request}", node.member_id))
+            })
+            .filter(|request| request.contains("GET /api/v2/cell/"))
+            .filter(|request| !slots.iter().any(|slot| request.contains(slot.as_str())))
+            .collect()
+    }
+
     /// Start the nodes, create and boot both devices, add each as the other's
     /// contact and fund them.
     pub async fn boot(a_funding: u64, b_funding: u64) -> Self {

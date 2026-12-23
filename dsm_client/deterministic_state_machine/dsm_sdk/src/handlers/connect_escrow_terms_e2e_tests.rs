@@ -219,6 +219,8 @@ async fn escrow_terms_wait_on_the_device_and_lock_only_what_the_person_approved(
         decided.line
     );
     carried_out(&p.a, &sid, asked).await;
+    // The vault's creation is read from the wallet's proof of it.
+    crate::test_support::two_device::carries_settled().await;
     assert_eq!(balance(&p.a, &era()), whole_era(93));
 
     // R reads the wallet's word: the vault and its verdict cell, and no fact.

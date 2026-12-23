@@ -1712,6 +1712,8 @@ mod tests {
             Payload::EscrowCreatedResponse(r) => r,
             other => panic!("escrow.lock answered {other:?}"),
         };
+        // The vault's creation is read from the wallet's proof of it.
+        crate::runtime::get_runtime().block_on(crate::test_support::two_device::carries_settled());
         let locked = vaults(ask(listed()));
         assert_eq!(locked.len(), 1);
         assert_eq!(locked[0].vault_id, created.vault_id);

@@ -229,7 +229,8 @@ pub(crate) fn resume_at(core: &crate::sdk::core_sdk::CoreSDK, position: u64) {
 }
 
 /// At start, and on each sync: the admitted head's job, when the store holds no carry of it and no job ran for it
-/// ([`resume_at`]). One job per position, never a retry.
+/// ([`resume_at`]). One job per position, never a retry. With the carry held, the prover is only started
+/// ([`job::start`]).
 pub(crate) fn resume_head(core: &crate::sdk::core_sdk::CoreSDK) {
     let head = match crate::storage::client_db::economic_lineage::get_admitted() {
         Ok(Some(head)) => head.economic_position(),
@@ -246,7 +247,11 @@ pub(crate) fn resume_head(core: &crate::sdk::core_sdk::CoreSDK) {
         return;
     };
     match store::at(&files, |s| s.carry_of(head)) {
-        Ok(Some(_)) => {}
+        Ok(Some(_)) => {
+            if let Err(why) = job::start(&files) {
+                log::error!("[econ-proof] the prover was not started: {why}");
+            }
+        }
         Ok(None) => match successor_step_at(head) {
             Ok(Some(())) => resume_at(core, head),
             Ok(None) => log::info!(

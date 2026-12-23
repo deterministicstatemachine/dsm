@@ -208,6 +208,32 @@ async fn read_leader<S: RouteSeats>(
     }
 }
 
+/// The value first at the leader of `cell` among those `recognized` keeps, by
+/// the rule a writer reads there ([`read_leader`]): the one that has the cell.
+/// `None` while the leader holds none, an error when it did not answer.
+pub(crate) async fn first_at_leader(
+    set: &StorageSet,
+    cell: &RoutedCell,
+    recognized: Recognized<'_>,
+) -> Result<Option<Vec<u8>>, DsmError> {
+    let seats = NodeSeats::new(set)?;
+    let first = FirstValue::new(recognized);
+    let log = HeldLog::new(cell.namespace(), cell.key());
+    let keep = |entry: &RouteEntry| first.at_leader(entry);
+    let log = fold_seat(&seats, cell.route().leader(), log, &keep, None)
+        .await
+        .ok_or_else(|| {
+            DsmError::storage(
+                "the cell's leader did not answer".to_string(),
+                None::<std::io::Error>,
+            )
+        })?;
+    Ok(
+        dsm::route_chain::first_recognized_at_leader(cell, &log, recognized)
+            .map(|(value, _)| value.to_vec()),
+    )
+}
+
 /// The report of a write the leader did not answer: nothing went further.
 fn leader_unanswered<const N: usize>() -> [WriteReport; N] {
     [(); N].map(|()| WriteReport {

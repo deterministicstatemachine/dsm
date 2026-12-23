@@ -53,8 +53,8 @@ const EAGER_POLL_CYCLES: u32 = 5;
 
 /// Cycles in a row that settlement work may hold the poller at the settlement
 /// cadence while none of them takes anything (SA-138). Much of that work waits
-/// on the counterparty alone — its acceptance, its certificate — and a
-/// counterparty that withholds them would otherwise hold the device at the
+/// on the counterparty alone — the carry a payer publishes for its payment — and
+/// a counterparty that withholds it would otherwise hold the device at the
 /// settlement cadence for good. An honest one answers well within this; past
 /// it, the poller keeps its ordinary cadence, an arrival still wakes a sync,
 /// and a cycle that takes anything restores the settlement cadence.
@@ -499,14 +499,6 @@ pub(crate) async fn cycle_after(before: u64, limit: std::time::Duration) {
     }
 }
 
-/// A poller cycle completes, as the poller's own does, for a test that waits
-/// on one while the harness holds the poller off.
-#[cfg(test)]
-pub(crate) fn complete_cycle_for_test() {
-    CYCLES_COMPLETED.fetch_add(1, Ordering::SeqCst);
-    CYCLE_DONE.notify_waiters();
-}
-
 /// Whether the poller has been told to stop.
 pub(crate) fn poller_stopping() -> bool {
     POLLER_STOP.load(Ordering::SeqCst)
@@ -536,21 +528,16 @@ pub fn has_pending_settlement_work() -> anyhow::Result<bool> {
     if crate::storage::client_db::has_outstanding_cert_resync()? {
         return Ok(true);
     }
-    // Finality barrier: a sender whose certificate has not reached quorum must
-    // keep sweeping; a recipient still awaiting a certificate must keep
-    // polling — a backgrounded device would otherwise never be released.
-    if !crate::storage::client_db::finalization_checkpoint_pending_sender_outbox()?.is_empty() {
-        return Ok(true);
-    }
-    if crate::storage::client_db::any_relationship_awaits_peer_finalization()? {
-        return Ok(true);
-    }
     // A received transfer staged and held (its payer's carry not yet
     // published, say) is retried by the next sync, and nothing arrives in
     // this device's inbox when the payer publishes: the poller keeps the
     // settlement cadence while one is in flight.
     let held = !crate::storage::client_db::recipient_staging::pairs_in_flight()?.is_empty();
-    Ok(held || !crate::storage::client_db::pending_outbound_replies()?.is_empty())
+    Ok(held
+        || !crate::storage::client_db::pending_outbound_replies(
+            crate::storage::client_db::RepliesOf::RelationshipSteps,
+        )?
+        .is_empty())
 }
 
 /// What the poller does when the app leaves the screen.
@@ -1137,18 +1124,20 @@ mod tests {
         );
     }
 
-    /// SA-138: A sends B 10 and then withholds its finality certificate for
-    /// good — A never syncs again. B, awaiting it, owes settlement work that
-    /// only A can end, and every sync B runs takes nothing. B's poller keeps
+    /// SA-138: A sends B 10 and its carry reaches no member. B holds the
+    /// transfer and credits nothing: settlement work that only A can end, and
+    /// every sync B runs takes nothing. B's poller keeps
     /// the settlement cadence for SETTLEMENT_PATIENCE_CYCLES such syncs, then
-    /// the ordinary one while the work is still outstanding. Once A posts the
-    /// certificate, B's sync takes it and the work is done.
+    /// the ordinary one while the work is still outstanding. Once A's carry is
+    /// published, B's sync credits the transfer and the work is done.
     /// MUTATION CONTROL: holding the settlement cadence while any settlement
     /// work is outstanding turns this red.
+    #[cfg(feature = "econ-proof")]
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
-    async fn a_contact_withholding_its_certificate_cannot_hold_the_settlement_cadence() {
+    async fn a_contact_withholding_its_carry_cannot_hold_the_settlement_cadence() {
         let p = crate::test_support::two_device::Pair::boot(100, 0).await;
+        p.a.makes_no_carries();
         let sent = p.a.send(&p.b, 10).await;
         assert!(sent.success, "{:?}", sent.error_message);
         let mut cadence = Cadence::new();
@@ -1161,7 +1150,7 @@ mod tests {
                 cycles.len() < 2 * SETTLEMENT_PATIENCE_CYCLES as usize,
                 "B's syncs keep taking something: {cycles:?}"
             );
-            let synced = p.b.sync().await;
+            let synced = p.b.sync_unsettled().await;
             assert!(synced.success, "{:?}", synced.errors);
             let settling = has_pending_settlement_work().expect("B's settlement state");
             let activity = cadence.after_cycle(
@@ -1179,10 +1168,10 @@ mod tests {
             };
             cycles.push((synced.processed, activity));
         }
-        assert_eq!(p.b.era_balance(), 10, "B took the transfer");
+        assert_eq!(p.b.era_balance(), 0, "B credits nothing without the carry");
         assert!(
             has_pending_settlement_work().expect("B's settlement state"),
-            "B still awaits A's certificate"
+            "B still awaits A's carry"
         );
         let (last, held) = cycles.split_last().expect("B synced");
         assert!(
@@ -1194,19 +1183,27 @@ mod tests {
         assert_ne!(
             last.1,
             Activity::Settling,
-            "the withheld certificate still holds the settlement cadence: {cycles:?}"
+            "the withheld carry still holds the settlement cadence: {cycles:?}"
         );
         assert_eq!(
             cadence.owed(),
             Owed::PastPatience,
-            "the certificate B still awaits is retried at the minute, waits or none"
+            "the carry B still awaits is retried at the minute, waits or none"
         );
 
-        let finalized = p.a.sync().await;
-        assert!(finalized.success, "{:?}", finalized.errors);
+        // A's prover runs again: its next position waits on this carry, so the
+        // gate proves it from A's store and publishes it.
+        crate::sdk::econ_proof::job::abandon_all();
+        p.a.enter();
+        let set = crate::sdk::storage_set::canonical_set(b"dsm-testnet").expect("the pinned set");
+        crate::sdk::econ_proof::gate::parent_published(&p.a.router().core_sdk, &set, 3)
+            .await
+            .expect("A's carry is published");
+        crate::test_support::two_device::carries_settled().await;
         let synced = p.b.sync().await;
         assert!(synced.success, "{:?}", synced.errors);
-        assert!(synced.processed > 0, "B takes the certificate");
+        assert!(synced.processed > 0, "B takes the transfer in");
+        assert_eq!(p.b.era_balance(), 10, "B is credited it once");
         assert!(!has_pending_settlement_work().expect("B's settlement state"));
     }
 

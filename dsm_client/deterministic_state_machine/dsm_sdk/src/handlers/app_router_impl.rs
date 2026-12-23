@@ -35,22 +35,6 @@ use dsm::types::state_types::DeviceInfo;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// How long `wallet.send` keeps syncing for the recipient's finality
-/// certificate before the send-ready authority refuses: the certificate
-/// normally follows this device's acceptance within seconds.
-const SEND_CERT_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
-
-/// The longest pause between those syncs.
-const SEND_CERT_POLL: std::time::Duration = std::time::Duration::from_millis(1_500);
-
-/// The pause before `wallet.send` syncs again for the recipient's finality
-/// certificate: until the background poller completes a cycle after the
-/// `before`-th — an arrival the inbox waiter sees starts one at once, and its
-/// sync takes the certificate — and [`SEND_CERT_POLL`] at most, so a send
-/// with no poller running still syncs on its own.
-async fn certificate_pause(before: u64) {
-    crate::sdk::inbox_poller::cycle_after(before, SEND_CERT_POLL).await;
-}
 use tokio::sync::Mutex;
 
 use super::response_helpers::{pack_envelope_ok, err};
@@ -652,6 +636,14 @@ impl AppRouterImpl {
         };
         match self.run_payment_path_sync_request(preflight_sync).await {
             Ok(resp) => {
+                // A send steps from where the relationship stands, so one whose
+                // inbox was not read is refused before anything is debited.
+                if !resp.success {
+                    return OnlineSent::NotDebited(err(format!(
+                        "wallet.send: nothing was sent: this wallet could not catch up first: {}",
+                        resp.errors.join("; ")
+                    )));
+                }
                 if !resp.errors.is_empty() {
                     log::warn!(
                         "wallet.send: preflight storage.sync completed with {} error(s): {:?}",
@@ -664,66 +656,6 @@ impl AppRouterImpl {
                 return OnlineSent::NotDebited(err(format!(
                     "wallet.send: failed to refresh relationship state before send: {e}"
                 )));
-            }
-        }
-        // The finality barrier a send meets most often is seconds from clearing:
-        // this device accepted a transfer from the recipient, and the
-        // recipient's certificate for it is on its way back. Rather than refuse
-        // at once, keep syncing for the certificate a bounded while; the
-        // send-ready authority below still decides.
-        let cert_wait_started = std::time::Instant::now();
-        loop {
-            let cycles_before = crate::sdk::inbox_poller::cycles_completed();
-            match crate::storage::client_db::counterparty_awaits_peer_finalization(&to_device_id) {
-                Ok(awaiting) if awaiting => {}
-                Ok(_) => break,
-                Err(e) => {
-                    return OnlineSent::NotDebited(err(format!(
-                        "wallet.send: the acceptance finality state is unreadable: {e}"
-                    )))
-                }
-            }
-            let waited = cert_wait_started.elapsed();
-            if waited >= SEND_CERT_WAIT {
-                log::info!(
-                    "[wallet.send] the recipient's finality certificate did not arrive within {}s",
-                    SEND_CERT_WAIT.as_secs()
-                );
-                break;
-            }
-            log::info!(
-                "[wallet.send] waiting for the recipient's finality certificate ({} ms so far)",
-                waited.as_millis()
-            );
-            certificate_pause(cycles_before).await;
-            // The poller's cycle may have taken the certificate already.
-            match crate::storage::client_db::counterparty_awaits_peer_finalization(&to_device_id) {
-                Ok(awaiting) if awaiting => {}
-                Ok(_) => break,
-                Err(e) => {
-                    return OnlineSent::NotDebited(err(format!(
-                        "wallet.send: the acceptance finality state is unreadable: {e}"
-                    )))
-                }
-            }
-            match self
-                .run_payment_path_sync_request(crate::sdk::inbox_poller::poll_sync_request())
-                .await
-            {
-                Ok(resp) => {
-                    if !resp.errors.is_empty() {
-                        log::warn!(
-                            "wallet.send: certificate sync completed with {} error(s): {:?}",
-                            resp.errors.len(),
-                            resp.errors
-                        );
-                    }
-                }
-                Err(e) => {
-                    return OnlineSent::NotDebited(err(format!(
-                        "wallet.send: failed to sync for the recipient's finality certificate: {e}"
-                    )));
-                }
             }
         }
         let contact_record =
@@ -1475,7 +1407,6 @@ impl AppRouterImpl {
             signed_tx_id: signed_tx.id.clone(),
             token_id: token_id.clone(),
             state_hash: new_state.hash.to_vec(),
-            chain_tip_arr,
             to_device_id_str: to_device_id_str.clone(),
             admission: AdmissionToFinish {
                 network: econ_network,
@@ -1656,34 +1587,53 @@ pub(crate) struct TaggedInboxAddress {
 }
 
 /// Whether this device reads nothing more from `counterparty` (DSM Amendment
-/// A34): their relationship has ended (A33), this device awaits no
-/// finalization on it, and no step of its own on it awaits the other side.
-/// The last message an ended relationship carries is the acknowledgement of
-/// its TERMINATE or a finalization still owed, and each is awaited until it
-/// arrives.
-fn reads_nothing_more_from(
-    local_device_id: &[u8; 32],
-    counterparty: &[u8; 32],
-) -> Result<bool, String> {
+/// A34): their relationship has ended (A33) and no step of its own on it is
+/// still on its way to the other side's inbox.
+fn reads_nothing_more_from(counterparty: &[u8; 32]) -> Result<bool, String> {
     let state = crate::storage::client_db::relationship_state(counterparty)
         .map_err(|e| format!("the relationship's state: {e}"))?;
     let ended = state == crate::storage::client_db::RelationshipState::Ended;
-    Ok(ended && nothing_awaited_on(local_device_id, counterparty)?)
+    Ok(ended && nothing_awaited_on(counterparty)?)
 }
 
 /// Whether nothing on this device's relationship with `counterparty` is
-/// awaited: no finalization owed to this device, no step of its own waiting
-/// on the other side.
-fn nothing_awaited_on(local_device_id: &[u8; 32], counterparty: &[u8; 32]) -> Result<bool, String> {
-    let relationship_key =
-        dsm::core::bilateral_transaction_manager::compute_smt_key(local_device_id, counterparty);
-    let awaits_finalization =
-        crate::storage::client_db::relationship_awaits_peer_finalization(&relationship_key)
-            .map_err(|e| format!("the relationship's finalizations: {e}"))?;
+/// awaited: no step of its own still on its way to the other side's inbox.
+fn nothing_awaited_on(counterparty: &[u8; 32]) -> Result<bool, String> {
     let own_step_pending = crate::storage::client_db::get_pending_online_outbox(counterparty)
         .map_err(|e| format!("pending online outbox unreadable: {e}"))?
         .is_some();
-    Ok(!(awaits_finalization || own_step_pending))
+    Ok(!own_step_pending)
+}
+
+/// The tip a step of `sender`'s was composed on, from the inbox routes its
+/// copies were read on: the parent of a step this device already moved past by
+/// its slot, when a copy came on that route, else the tip this device holds.
+pub(crate) fn tip_composed_on(
+    local: (&[u8; 32], &[u8; 32]),
+    sender: &crate::storage::client_db::ContactRecord,
+    read_on: &[(String, String)],
+) -> Result<[u8; 32], String> {
+    let device = <[u8; 32]>::try_from(sender.device_id.as_slice())
+        .map_err(|e| format!("contact {}'s device id: {e}", sender.alias))?;
+    let genesis = <[u8; 32]>::try_from(sender.genesis_hash.as_slice())
+        .map_err(|e| format!("contact {}'s genesis: {e}", sender.alias))?;
+    let open = crate::storage::client_db::relationship_slots::open_step_parents(&device)
+        .map_err(|e| format!("contact {}'s steps still to be read: {e}", sender.alias))?;
+    for tip in open {
+        let route = crate::sdk::spool_write::inbox_address_of(
+            local,
+            (&device, &genesis),
+            &tip,
+            crate::sdk::spool_write::Side::Recipient,
+        )
+        .map_err(|e| format!("contact {}'s inbox address: {e}", sender.alias))?;
+        if let Some(route) = route {
+            if read_on.iter().any(|(address, _)| *address == route) {
+                return Ok(tip);
+            }
+        }
+    }
+    contact_relationship_tip(sender)
 }
 
 /// Collect per-contact B0x addresses tagged with route freshness.
@@ -1692,9 +1642,9 @@ fn nothing_awaited_on(local_device_id: &[u8; 32], counterparty: &[u8; 32]) -> Re
 /// all ([`reads_nothing_more_from`]).
 ///
 /// Per contact: the current tip's address (`Current`), the previous tip's
-/// (`PreviousTip`) when one is stored and differs, and the pending online
-/// outbox's next tip (`Current`) — the counterparty replies there before it
-/// sees this device's canonical tip advance. Then every route a split
+/// when one is stored and differs (`PreviousTip`), and the route of every
+/// step of the contact's this device moved past by its slot and has not read
+/// yet (`Current`; `relationship_slots`). Then every route a split
 /// transfer's first half arrived on, until the pair completes. Any route that
 /// cannot be derived, or any store that cannot be read, is an error: a route
 /// silently left out is an inbox never polled.
@@ -1720,7 +1670,7 @@ pub(crate) fn collect_tagged_inbox_addresses(
         // relationship has ended (A33) and nothing on it is still awaited,
         // none of its inboxes is read, so the grant this device issued reaches
         // no one: whatever its holder writes from then on is never taken in.
-        if reads_nothing_more_from(&local_device_id, &writer)? {
+        if reads_nothing_more_from(&writer)? {
             continue;
         }
         // DSM Amendment A34: the relationship's first inbox, or the route bound
@@ -1761,23 +1711,14 @@ pub(crate) fn collect_tagged_inbox_addresses(
             }
         }
 
-        let pending = crate::storage::client_db::get_pending_online_outbox(&contact.device_id)
-            .map_err(|e| format!("pending online outbox unreadable: {e}"))?;
-        if let Some(pending) = pending {
-            let next_tip: [u8; 32] = pending.next_tip.as_slice().try_into().map_err(|_| {
-                format!(
-                    "contact {}'s pending next tip is {} bytes, expected 32",
-                    contact.alias,
-                    pending.next_tip.len()
-                )
-            })?;
-            if next_tip != current_tip {
-                if let Some(address) = address_for(&next_tip)? {
-                    addresses.push(TaggedInboxAddress {
-                        address,
-                        freshness: RouteFreshness::Current,
-                    });
-                }
+        let open = crate::storage::client_db::relationship_slots::open_step_parents(&writer)
+            .map_err(|e| format!("contact {}'s steps still to be read: {e}", contact.alias))?;
+        for tip in open {
+            if let Some(address) = address_for(&tip)? {
+                addresses.push(TaggedInboxAddress {
+                    address,
+                    freshness: RouteFreshness::Current,
+                });
             }
         }
     }
@@ -1887,7 +1828,6 @@ struct CommittedDelivery {
     signed_tx_id: String,
     token_id: String,
     state_hash: Vec<u8>,
-    chain_tip_arr: [u8; 32],
     to_device_id_str: String,
     /// The debit's economic admission, finished before anything is delivered.
     admission: AdmissionToFinish,
@@ -1923,7 +1863,6 @@ impl CommittedDelivery {
             signed_tx_id,
             token_id,
             state_hash,
-            chain_tip_arr,
             to_device_id_str,
             admission,
         } = self;
@@ -2065,12 +2004,36 @@ impl CommittedDelivery {
                 // retry schedule. An arbitrary deadline sized for one envelope
                 // was how a still-viable quorum attempt got reported as
                 // uncertain.
+                //
+                // The acceptances this device holds of the recipient's payments
+                // to it open this step (owner: "It's done at the beginning and
+                // the setup of the one coming up."), attached by reference
+                // (owner, 2026-12-21: "Attach by reference."): the evidence half
+                // names each by its address, and a storage quorum holds every
+                // one before the step is written. This step's key chains to
+                // the newest of them; the recipient records them first.
                 let retry = crate::sdk::b0x_sdk::B0xRetryConfig::default();
-                let delivery = b0x_sdk
-                    .deliver_frozen_logical_send(&outbox_record, &extra_artifacts, &retry)
-                    .await;
+                let mut opened_with = Vec::new();
+                let delivery = match crate::sdk::payment_adjacency::publish_for(
+                    &outbox_record,
+                    &extra_artifacts,
+                )
+                .await
+                {
+                    Ok(published) => {
+                        opened_with = published;
+                        b0x_sdk
+                            .deliver_frozen_logical_send(&outbox_record, &extra_artifacts, &retry)
+                            .await
+                    }
+                    Err(e) => Err(dsm::types::error::DsmError::network(
+                        format!("the acceptances this step opens with: {e}"),
+                        None::<std::io::Error>,
+                    )),
+                };
                 match delivery {
                     Ok(delivered) => {
+                        crate::sdk::payment_adjacency::mark_delivered(&opened_with);
                         log::info!(
                             "[wallet.send] ✅ Delivered frozen send to b0x: transfer={} artifacts={}",
                             delivered.transfer_id,
@@ -2095,9 +2058,6 @@ impl CommittedDelivery {
                                 "[wallet.send] §16.6 proposal message-id bind failed: {e}"
                             ),
                         }
-                        // Wake our own inbox poller so we pick up the recipient's
-                        // ACK faster — reduces tip-drift on subsequent sends.
-                        crate::sdk::inbox_poller::resume_poller();
                     }
                     Err(e) => {
                         // Record network failure for connectivity monitoring
@@ -2163,17 +2123,22 @@ impl CommittedDelivery {
                     .to_string(),
             );
         }
-        if let Err(e) = crate::storage::client_db::advance_sender_outbox_status_if(
-            &outbox_record.relationship_key,
-            &outbox_record.canonical_parent,
-            &outbox_record.proposal_nonce,
-            &[crate::storage::client_db::OUTBOX_SUBMITTING],
-            crate::storage::client_db::OUTBOX_SUBMITTED,
-        ) {
-            log::error!(
-                "[wallet.send] delivered, but could not record submitted; the row stays \
-                 submitting and the sweep resubmits it (the recipient takes it once): {e}"
-            );
+        // A storage quorum took the send into the recipient's inbox: it is final
+        // here (owner, 2026-12-21: "It needs to confirm that it hit the
+        // receiver's inbox, though. No counter-signature or anything."). A
+        // finalization that fails leaves the row submitting; the sweep replays
+        // the same bytes and finalizes on that delivery.
+        match crate::storage::client_db::finalize_on_delivery_atomically(&outbox_record) {
+            Ok(crate::storage::client_db::DeliveryFinality::Finalized) => {
+                log::info!("[wallet.send] delivered to the recipient's inbox: final")
+            }
+            Ok(crate::storage::client_db::DeliveryFinality::AlreadyFinal) => {
+                log::info!("[wallet.send] delivered; the row was already final by another delivery")
+            }
+            Err(e) => log::error!(
+                "[wallet.send] delivered, but its finalization failed; the sweep replays the \
+                 same bytes and finalizes then: {e}"
+            ),
         }
 
         // Record a single outstanding online transition for this relationship.
@@ -2212,13 +2177,10 @@ impl CommittedDelivery {
                 ),
             }
             log::info!(
-                "[wallet.send] §16.6 Pending online transition already durable: parent={} next={}",
-                &crate::util::text_id::encode_base32_crockford(&chain_tip_arr)[..8],
+                "[wallet.send] §16.6 Pending online transition already durable: next={}",
                 &new_tip_b32[..8]
             );
-            // Keep in-memory bilateral_chains cache on the sender's local successor tip so
-            // the app state matches the optimistic local transition. The persisted pending
-            // online outbox gate blocks the next send until the recipient catches up.
+            // Keep the in-memory bilateral_chains cache on the sender's tip.
             if let Err(e) =
                 wallet.update_bilateral_chain_tip(&to_device_id_str, &new_tip_b32, &new_tip_b32, 0)
             {
@@ -2227,11 +2189,8 @@ impl CommittedDelivery {
                     e
                 );
             }
-            // Canonical contacts.chain_tip stays at T_n. Only local_bilateral_chain_tip
-            // was advanced to T_{n+1} by record_pending_online_transition above.
-            // The pending-gate interlock requires ACK or storage.sync finalization
-            // before the canonical tip advances, keeping recipient polling aligned
-            // with the sender's actual finalized relationship tip.
+            // contacts.chain_tip advanced to T_{n+1} with the delivery's
+            // finalization above, in the transaction that released the gate.
         }
 
         OnlineSent::Delivered(committed_answer(
@@ -2886,32 +2845,6 @@ fn decide_counterparty(
             .map(dsm::types::identifiers::NodeId::new)
             .collect(),
     })
-}
-
-#[cfg(test)]
-mod certificate_pause_tests {
-    use super::{certificate_pause, SEND_CERT_POLL};
-
-    /// A send waiting for the recipient's certificate syncs again when the
-    /// poller's next cycle completes, not after a fixed pause: a cycle
-    /// completed 20 ms in ends the pause long before its bound.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_send_waiting_for_a_certificate_wakes_with_the_pollers_cycle() {
-        let before = crate::sdk::inbox_poller::cycles_completed();
-        let started = std::time::Instant::now();
-        let cycle = tokio::spawn(async {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            crate::sdk::inbox_poller::complete_cycle_for_test();
-        });
-        certificate_pause(before).await;
-        let paused = started.elapsed();
-        cycle.await.expect("the cycle");
-        assert!(
-            paused < SEND_CERT_POLL / 3,
-            "the pause ran {paused:?}, past the cycle that ended it"
-        );
-    }
 }
 
 #[cfg(test)]

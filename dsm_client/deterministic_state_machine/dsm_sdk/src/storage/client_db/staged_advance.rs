@@ -276,6 +276,57 @@ pub fn put_send_with_conn(
     Ok(())
 }
 
+/// Move the staged payment `send` to `payee` to step from `parent` to
+/// `target`: its send inputs, its gate and the contact's local tip, together.
+pub(crate) fn step_from(
+    device_id: &[u8; 32],
+    payee: &[u8; 32],
+    send: &StagedSend,
+    parent: &[u8; 32],
+    target: &[u8; 32],
+) -> Result<()> {
+    let binding = get_connection()?;
+    let mut conn = binding
+        .lock()
+        .map_err(|e| anyhow!("the database lock: {e}"))?;
+    let tx = conn.transaction()?;
+    let staged = tx.execute(
+        "UPDATE staged_advances SET projection_parent = ?1, projection_target = ?2
+          WHERE device_id = ?3 AND projection_parent = ?4 AND projection_target = ?5",
+        params![
+            &parent[..],
+            &target[..],
+            &device_id[..],
+            &send.projection_parent[..],
+            &send.projection_target[..]
+        ],
+    )?;
+    let gate = tx.execute(
+        "UPDATE pending_online_outbox SET parent_tip = ?1, next_tip = ?2
+          WHERE counterparty_device_id = ?3 AND parent_tip = ?4 AND next_tip = ?5",
+        params![
+            &parent[..],
+            &target[..],
+            &payee[..],
+            &send.projection_parent[..],
+            &send.projection_target[..]
+        ],
+    )?;
+    let contact = tx.execute(
+        "UPDATE contacts SET local_bilateral_chain_tip = ?1
+          WHERE device_id = ?2 AND chain_tip = ?3",
+        params![&target[..], &payee[..], &parent[..]],
+    )?;
+    if (staged, gate, contact) != (1, 1, 1) {
+        return Err(anyhow!(
+            "the staged payment, its gate and its contact are not where it was staged \
+             ({staged}, {gate}, {contact})"
+        ));
+    }
+    tx.commit()?;
+    Ok(())
+}
+
 type Row = (
     i64,
     Vec<u8>,

@@ -547,6 +547,8 @@ pub(super) async fn carried_out(b: &TestDevice, session: &[u8; 32], seq: u64) {
         entry.summary,
         entry.detail
     );
+    // Whoever reads what this wallet did next reads it through its proof.
+    crate::test_support::two_device::carries_settled().await;
 }
 
 pub(super) async fn status(
@@ -577,10 +579,9 @@ pub(super) fn outcome(s: &generated::ConnectAppStatusV1) -> generated::ConnectOu
     generated::ConnectOutcome::try_from(s.outcome).expect("a known outcome")
 }
 
-/// A payment under the grant, asked while the wallet has received from the
-/// game and the game has not yet taken the countersign: it waits, unanswered
-/// and unspent, and the first sync after the relationship settles carries it
-/// out. The game counts it only from the transfer its own account accepted.
+/// A payment under the grant, asked while an earlier payment of the wallet's
+/// to the game is not delivered yet: it waits, unanswered and unspent, and the
+/// first sync after that payment arrives carries it out. The game counts it only from the transfer its own account accepted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_payment_under_the_grant_waits_while_the_relationship_settles() {
@@ -593,6 +594,7 @@ async fn a_payment_under_the_grant_waits_while_the_relationship_settles() {
     assert!(sent.success, "{:?}", sent.error_message);
     p.b.sync().await;
     assert_eq!(balance(&p.b, &wild), 50);
+    let refusing = undelivered_payment_to_the_game(&p).await;
 
     let pay = request(
         &p.a,
@@ -632,7 +634,9 @@ async fn a_payment_under_the_grant_waits_while_the_relationship_settles() {
     );
     assert_eq!(balance(&p.b, &wild), 50);
 
+    p.nodes.take_spool_writes(&refusing).await;
     settle(&p).await;
+    p.b.sync().await;
     sync_clean(&p, &relay).await;
     carried_out(&p.b, &session, pay).await;
     assert_eq!(balance(&p.b, &wild), 47);
@@ -1289,6 +1293,18 @@ async fn a_signature_waits_for_its_holder_and_covers_the_words_shown() {
     );
 }
 
+/// The wallet's payment of 1 to the game, which the members keep refusing at
+/// the game's inbox: it is made and not delivered. Returns the members
+/// refusing it.
+async fn undelivered_payment_to_the_game(p: &Pair) -> Vec<String> {
+    let refusing = crate::economic_fixtures::members_to_break_quorum();
+    p.nodes.refuse_spool_writes(&refusing).await;
+    let sent = p.b.send(&p.a, 1).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    assert!(p.b.send_left_to_the_redrive(&p.a), "it is not delivered");
+    refusing
+}
+
 /// The answers the relay holds, each delivered to A once.
 async fn deliver_each_once(p: &Pair, relay: &ForwardRelay) {
     let answers: std::collections::BTreeSet<Vec<u8>> = std::mem::take(&mut relay.held().responses)
@@ -1299,10 +1315,90 @@ async fn deliver_each_once(p: &Pair, relay: &ForwardRelay) {
     }
 }
 
-/// A payment the player approves while the relationship with the
-/// application is still catching up is not lost: the approval is kept, the
-/// request stays on the phone marked approved, and the first sync after the
-/// relationship settles carries it out.
+/// A payment asked for before the application's write grant reaches the wallet
+/// waits for the grant: it is not answered as failed, nothing is paid, and the
+/// first sync once the grant is held carries it out.
+/// MUTATION CONTROL: `payment_waits` not asking whether the grant is held
+/// answers the request as failed: red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_payment_asked_for_before_the_write_grant_arrives_waits_for_it() {
+    use crate::storage::client_db;
+    let p = Pair::boot(500, 200).await;
+    let wild = create_token(&p.a, "WILD", 1_000_000).await;
+    let relay = ForwardRelay::start().await;
+    let made = offer(&p.a, &relay, &wild).await;
+    let session = connect(&p, &relay, &made.code).await;
+    let sent = p.a.send_token(&p.b, "WILD", 20).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    settle(&p).await;
+
+    // The wallet as it stands between connecting and its next sync: its
+    // write key offered, the application's grant not read yet.
+    p.b.enter();
+    let own = client_db::own_write_authorization(&p.a.device_id)
+        .expect("the wallet's row")
+        .expect("the wallet offered its write key");
+    let grant = own.grant.expect("the application's grant");
+    client_db::get_connection()
+        .expect("the wallet's database")
+        .lock()
+        .expect("its connection")
+        .execute(
+            "UPDATE relationship_write_authorization SET grant_id = NULL, grant_wire = NULL \
+             WHERE counterparty_device_id = ?1 AND direction = 'outbound'",
+            rusqlite::params![p.a.device_id.as_slice()],
+        )
+        .expect("the grant set aside");
+
+    let held = balance(&p.b, &wild);
+    let asked = request(
+        &p.a,
+        &relay,
+        &session,
+        generated::connect_app_request_intent_v1::Kind::Pay(generated::ConnectPayV1 {
+            policy_commit: wild.to_vec(),
+            amount: 1,
+            memo: "before the grant".into(),
+        }),
+    )
+    .await;
+    let synced = sync_and_deliver(&p, &relay).await;
+    assert!(
+        synced.sessions[0]
+            .last_error
+            .contains("write grant is not held yet"),
+        "{}",
+        synced.sessions[0].last_error
+    );
+    let waiting = status(&p.a, &session, asked).await;
+    assert_eq!(
+        generated::ConnectOutcome::try_from(waiting.outcome),
+        Ok(generated::ConnectOutcome::Unspecified),
+        "{}",
+        waiting.reason
+    );
+    assert_eq!(balance(&p.b, &wild), held, "nothing is paid yet");
+
+    p.b.enter();
+    client_db::record_grant_received(&p.a.device_id, &own.relationship_instance_id, &grant)
+        .expect("the grant read");
+    sync_clean(&p, &relay).await;
+    carried_out(&p.b, &session, asked).await;
+    assert_eq!(balance(&p.b, &wild), held - 1);
+    let paid = status(&p.a, &session, asked).await;
+    assert_eq!(
+        fact(&paid),
+        generated::ConnectFact::Paid,
+        "{}",
+        paid.fact_detail
+    );
+}
+
+/// A payment the player approves while an earlier payment of the wallet's to
+/// the application is not delivered yet is not lost: the approval is kept,
+/// the request stays on the phone marked approved, and the first sync after
+/// that payment arrives carries it out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_payment_approved_by_hand_waits_while_the_relationship_settles() {
@@ -1311,11 +1407,10 @@ async fn a_payment_approved_by_hand_waits_while_the_relationship_settles() {
     let relay = ForwardRelay::start().await;
     let made = offer(&p.a, &relay, &wild).await;
     let session = connect(&p, &relay, &made.code).await;
-    // The wallet receives from the game; the game has not taken its
-    // countersign yet.
     let sent = p.a.send_token(&p.b, "WILD", 20).await;
     assert!(sent.success, "{:?}", sent.error_message);
     p.b.sync().await;
+    let refusing = undelivered_payment_to_the_game(&p).await;
 
     // Outside the grant: ERA was never payable to the game.
     let outside = request(
@@ -1362,7 +1457,9 @@ async fn a_payment_approved_by_hand_waits_while_the_relationship_settles() {
     assert!(list.pending[0].approved, "the request shows as approved");
 
     // The relationship settles, and the next sync carries the payment out.
+    p.nodes.take_spool_writes(&refusing).await;
     settle(&p).await;
+    p.b.sync().await;
     let synced = sync_and_deliver(&p, &relay).await;
     assert_eq!(synced.sessions[0].last_error, "");
     carried_out(&p.b, &session, outside).await;
@@ -1853,7 +1950,7 @@ async fn a_granted_payment_does_not_run_while_the_wallet_is_locked() {
 }
 
 /// A payment made counts against its grant whatever became of its delivery
-/// (SA-19). With the fleet below quorum the send is staged and its admission
+/// (SA-19). With the members refusing object writes the send is staged and its admission
 /// held for resume (DSM Amendment A45), so nothing is debited or delivered
 /// yet; the grant's lifetime total is charged for it as for any payment
 /// carried out. Its admission then debits it once, and the grant is not
@@ -1861,7 +1958,7 @@ async fn a_granted_payment_does_not_run_while_the_wallet_is_locked() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_committed_payment_counts_against_the_grant_whatever_its_delivery() {
-    let mut p = Pair::boot(500, 200).await;
+    let p = Pair::boot(500, 200).await;
     let wild = create_token(&p.a, "WILD", 1_000_000).await;
     let relay = ForwardRelay::start().await;
     let made = offer(&p.a, &relay, &wild).await;
@@ -1882,10 +1979,10 @@ async fn a_committed_payment_counts_against_the_grant_whatever_its_delivery() {
         }),
     )
     .await;
-    let down = crate::economic_fixtures::members_to_break_quorum();
-    p.nodes.take_down(&down).await;
+    let refusing = crate::economic_fixtures::members_to_break_quorum();
+    p.nodes.refuse_object_writes(&refusing).await;
     let synced = invoke(&p.b, "connect.sync", Vec::new()).await;
-    p.nodes.bring_up(&down).await;
+    p.nodes.accept_object_writes(&refusing).await;
     reply(&synced);
 
     assert_eq!(

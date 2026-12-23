@@ -197,7 +197,7 @@ function Invoke-Typecheck {
 function Invoke-Lint {
     Step "Running linters..."
     Set-Location $RepoRoot
-    cargo fmt --all -- --check
+    cargo fmt -- --check
     cargo clippy --all-targets -- -D warnings
     Ok "Lint passed."
 }
@@ -205,7 +205,7 @@ function Invoke-Lint {
 function Invoke-Fmt {
     Step "Formatting Rust code..."
     Set-Location $RepoRoot
-    cargo fmt --all
+    cargo fmt
     Ok "Format complete."
 }
 

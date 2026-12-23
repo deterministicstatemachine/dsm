@@ -28,7 +28,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::storage::client_db::bilateral_tip_sync::{
-    sync_tip_projection_and_record_acceptance_atomic, CrossingSteps, TipSyncOutcome, TipSyncRequest,
+    sync_tip_projection_and_record_acceptance_atomic, TipSyncOutcome, TipSyncRequest,
 };
 use crate::storage::client_db::{
     complete_applied_acceptance, get_acceptance_journal, get_canonical_apply_identity,
@@ -86,6 +86,14 @@ pub struct GeneratedBArtifacts {
     pub applied_child_tip_b: [u8; 32],
 }
 
+/// What an accepted step is: a transfer moves value, a relationship step
+/// (Amendment A33) does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptedStep {
+    Transfer,
+    RelationshipStep,
+}
+
 /// The PREPARED journal row for `artifacts` — pure; the caller inserts it with
 /// `insert_prepared_acceptance_journal_with_conn` INSIDE the apply transaction.
 ///
@@ -99,7 +107,7 @@ pub fn journal_row(
     relationship_key: [u8; 32],
     parent_tip: [u8; 32],
     projection_pair: ([u8; 32], [u8; 32]),
-    release_bytes: Option<Vec<u8>>,
+    step: AcceptedStep,
 ) -> RecipientAcceptanceJournal {
     RecipientAcceptanceJournal {
         relationship_key,
@@ -121,11 +129,7 @@ pub fn journal_row(
         projection_target_tip: projection_pair.1,
         applied_parent_tip_b: artifacts.applied_parent_tip_b,
         applied_child_tip_b: artifacts.applied_child_tip_b,
-        // A transfer's journal carries its release; a relationship step's
-        // (Amendment A33) carries none and moves nothing.
-        moves_value: release_bytes.is_some(),
-        release_bytes,
-        peer_finalized: false,
+        moves_value: matches!(step, AcceptedStep::Transfer),
         status: STATUS_PREPARED.to_string(),
     }
 }
@@ -225,14 +229,12 @@ pub fn converge_accepted_locked(
         counterparty_device_id: journal.counterparty_device_id,
         expected_parent_tip: journal.projection_parent_tip,
         target_tip: journal.projection_target_tip,
-        crossing: CrossingSteps::Join,
     };
     match sync_tip_projection_and_record_acceptance_atomic(&request, &marker)? {
         TipSyncOutcome::Advanced { .. }
         | TipSyncOutcome::RepairedAtTarget { .. }
         | TipSyncOutcome::AlreadyAtTarget { .. }
-        | TipSyncOutcome::Joined { .. }
-        | TipSyncOutcome::AlreadyJoined { .. } => {}
+        | TipSyncOutcome::PassedByItsSlot { .. } => {}
         other => {
             return Err(anyhow!(
                 "projection sync failed closed ({other:?}) — reconciliation required"

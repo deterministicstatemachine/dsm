@@ -62,8 +62,10 @@ async fn a_receiver_that_never_added_the_token_is_not_credited_until_it_adopts()
     p.a.enter();
     client_db::contact_tokens::keep_added(&p.b.device_id, &std::collections::BTreeSet::from([pc]))
         .expect("A keeps ADPT for B");
+    let from = p.a.tip_with(&p.b);
     let sent = p.a.send_token(&p.b, "ADPT", 100).await;
     assert!(sent.success, "{:?}", sent.error_message);
+    let to = p.a.tip_with(&p.b);
     for node in &p.nodes.nodes {
         node.forget_requests();
     }
@@ -76,16 +78,11 @@ async fn a_receiver_that_never_added_the_token_is_not_credited_until_it_adopts()
     );
     // Adoption is state B holds, so the transfer is held before B reads
     // anything of A's register (Amendment A4, MR-DSM-0029).
-    for node in &p.nodes.nodes {
-        for request in node.requests() {
-            assert!(
-                !request.starts_with("GET /api/v2/cell/"),
-                "{} was asked for a cell while B held a transfer of a token it never \
-                 adopted: {request}",
-                node.member_id
-            );
-        }
-    }
+    assert_eq!(
+        p.cells_read_besides_slots(&[from, to]),
+        Vec::<String>::new(),
+        "a member was asked for a cell while B held a transfer of a token it never adopted"
+    );
 
     // B adopts through the production route: the adoption leaf is committed
     // to B's head (root moves), no ERA is spent.
@@ -191,12 +188,12 @@ async fn a_token_is_sent_only_to_a_contact_that_has_added_it() {
 
 /// The full transfer with BOTH admissions, asserted at the economic layer:
 /// the sender's debit admitted at its position, the recipient's credit
-/// admitted at ITS position with the consumed-source leaf installed, the
-/// release row promoted (not held) after admission, and the peer cache
-/// carrying the Stored economic watermark.
+/// admitted at ITS position, and the recipient's countersign reply promoted
+/// (not held) after admission, waiting to ride with its next step to the
+/// sender.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn a_transfer_admits_on_both_sides_with_a_register_backed_release() {
+async fn a_transfer_admits_on_both_sides_and_its_reply_waits_unheld() {
     let p = Pair::boot(100, 0).await;
     let rel = p.a.rel_key_with(&p.b);
 
@@ -207,7 +204,7 @@ async fn a_transfer_admits_on_both_sides_with_a_register_backed_release() {
     assert_eq!(p.b.era_balance(), 10, "credited once");
 
     // Recipient side: credit ADMITTED at position 1 (fresh activation),
-    // unfenced, with the release promoted to deliverable.
+    // unfenced, with the countersign reply promoted to deliverable.
     p.b.enter();
     let (b_pos, _root) = client_db::economic_lineage::get_admitted_coordinate()
         .unwrap()
@@ -222,26 +219,38 @@ async fn a_transfer_admits_on_both_sides_with_a_register_backed_release() {
             .is_none(),
         "unfenced after admission"
     );
-    let (held, release): (i64, Option<Vec<u8>>) = {
+    let held: i64 = {
         let binding = client_db::get_connection().unwrap();
         let conn = binding.lock().unwrap_or_else(|e| e.into_inner());
         conn.query_row(
-            "SELECT held, release_bytes FROM recipient_outbound_reply
-             WHERE relationship_key = ?1",
+            "SELECT held FROM recipient_outbound_reply WHERE relationship_key = ?1",
             rusqlite::params![rel.as_slice()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .unwrap()
     };
     assert_eq!(held, 0, "the terminal admission promoted the held reply");
-    let release = release.expect("the reply carries the signed release");
-    let facts = dsm::economic::release::verify_recipient_economic_release(&release, &p.b.ak_pk)
-        .expect("the frozen release verifies under the recipient AK");
-    assert_eq!(facts.recipient_economic_position, 1);
-    assert_eq!(facts.recipient_devid, p.b.device_id);
+    let waiting = client_db::recipient_receipt_fold::pending_outbound_replies(
+        client_db::recipient_receipt_fold::RepliesOf::PaymentsFrom(p.a.device_id),
+    )
+    .expect("the replies owed to the sender");
+    assert_eq!(
+        waiting.len(),
+        1,
+        "the countersign waits for B's next step to A, deliverable"
+    );
+    assert_eq!(waiting[0].relationship_key, rel);
+    assert!(
+        client_db::recipient_receipt_fold::pending_outbound_replies(
+            client_db::recipient_receipt_fold::RepliesOf::RelationshipSteps,
+        )
+        .expect("relationship-step replies")
+        .iter()
+        .all(|r| r.commitment != waiting[0].commitment),
+        "a payment's reply is not sent as a relationship step's"
+    );
 
-    // Sender side: finalized on the release (generation semantics), and its
-    // own debit admitted.
+    // Sender side: final on delivery, its own debit admitted.
     p.a.enter();
     let (a_pos, _) = client_db::economic_lineage::get_admitted_coordinate()
         .unwrap()

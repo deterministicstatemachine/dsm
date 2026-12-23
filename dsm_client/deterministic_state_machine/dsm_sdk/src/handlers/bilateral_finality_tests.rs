@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
-//! Bilateral finality barrier — protocol tests over the two-device harness.
+//! Online bilateral finality — protocol tests over the two-device harness.
 //!
 //! Every test drives PRODUCTION code end to end: the real `wallet.send`, the
 //! real `storage.sync` on each side, the network's pinned set of storage
@@ -8,14 +8,12 @@
 //! one device active at a time — every assertion helper below reads the
 //! database of whichever device is currently entered).
 //!
-//! # The R-tests
-//!
-//! Each `rN_…` test states one rule of the finality barrier and was written
-//! RED before the commit that made it green (the named mutation turns it red
-//! again): R1 role reversal, R2a/R2b the recipient gate and its release by
-//! the certificate, R3 the sender gate until checkpoint quorum, R4 ACK ≠
-//! release, R7 byte-identical checkpoint replay, R11 one deleter for the gate.
-//! R5/R6 live beside the code they pin (`storage_routes` / `core_sdk`).
+//! An online payment is final at its sender once a storage quorum takes it
+//! into the recipient's inbox; nothing comes back to finish it. The
+//! recipient's countersign rides with the recipient's next step to the
+//! sender, which records the recipient's heads from it before taking that
+//! step up. R1 (role reversal) pins that. R5/R6 live beside the code they pin
+//! (`storage_routes` / `core_sdk`).
 
 use crate::economic_fixtures::whole_era;
 use crate::storage::client_db as cdb;
@@ -151,27 +149,10 @@ fn send_status(peer: &TestDevice) -> generated::RelationshipSendStatus {
     crate::handlers::relationship_status::derive_local_send_status_for_device_id(&peer.device_id)
 }
 
-fn pending_catchup() -> i32 {
-    generated::RelationshipSendBlockReason::PendingCatchup as i32
-}
-
-/// The id of the finality certificate the ENTERED sender froze for `rel`.
-fn frozen_certificate_id(rel: &[u8; 32]) -> String {
-    let binding = cdb::get_connection().expect("conn");
-    let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-    conn.query_row(
-        "SELECT submission_id FROM sender_outbox_artifacts \
-         WHERE relationship_key = ?1 AND role = 'relationship_finalized'",
-        rusqlite::params![rel.as_slice()],
-        |r| r.get(0),
-    )
-    .expect("certificate id")
-}
-
-/// One complete generation `from → to`: the real send, the recipient's sync
-/// (stage → verify → apply → converge → ACK → delta) and the sender's sync
-/// (finalize on the delta). Asserts each step so a later failure is never
-/// mistaken for a fixture that never got this far.
+/// One complete generation `from → to`: the real send — final at the sender
+/// once it reaches the recipient's inbox — the recipient's sync (stage →
+/// verify → apply → converge) and the sender's sync. Asserts each step so a
+/// later failure is never mistaken for a fixture that never got this far.
 async fn generation(from: &TestDevice, to: &TestDevice, amount: u64) {
     let rel = from.rel_key_with(to);
     let from_before = from.era_balance();
@@ -197,10 +178,23 @@ async fn generation(from: &TestDevice, to: &TestDevice, amount: u64) {
         "{} debited once",
         from.slot
     );
-    assert!(
-        gate_present(to),
-        "{}'s gate is armed after the send",
+    from.enter();
+    let statuses = proposal_statuses(&rel);
+    assert_eq!(statuses.len(), proposals_before + 1);
+    assert_eq!(
+        statuses.last().map(String::as_str),
+        Some(cdb::PROPOSAL_FINALIZED),
+        "{}'s proposal is final once delivered",
         from.slot
+    );
+    assert!(
+        !gate_present(to),
+        "{}'s gate went with the delivery",
+        from.slot
+    );
+    assert_eq!(
+        outbox_statuses(&rel).last().map(String::as_str),
+        Some(cdb::OUTBOX_GC_PENDING)
     );
 
     let to_sync = to.sync().await;
@@ -220,33 +214,11 @@ async fn generation(from: &TestDevice, to: &TestDevice, amount: u64) {
 
     let from_sync = from.sync().await;
     assert!(from_sync.success, "{:?}", from_sync.errors);
-    let statuses = proposal_statuses(&rel);
-    assert_eq!(statuses.len(), proposals_before + 1);
     assert_eq!(
-        statuses.last().map(String::as_str),
-        Some(cdb::PROPOSAL_FINALIZED),
-        "{}'s proposal finalized on the recipient's countersignature",
+        from.era_balance(),
+        from_before - amount,
+        "{}'s sync moves nothing more",
         from.slot
-    );
-    // The same sync shipped the finality certificate to quorum: the sender's
-    // gate is released and the outbox is collecting.
-    assert!(
-        !gate_present(to),
-        "{}'s gate released once the checkpoint reached quorum",
-        from.slot
-    );
-    assert_eq!(
-        outbox_statuses(&rel).last().map(String::as_str),
-        Some(cdb::OUTBOX_GC_PENDING)
-    );
-
-    // The recipient absorbs the certificate on its next poll and is released.
-    let to_sync = to.sync().await;
-    assert!(to_sync.success, "{:?}", to_sync.errors);
-    assert!(
-        !cdb::relationship_awaits_peer_finalization(&rel).expect("await"),
-        "{} verified the certificate; its barrier is resolved",
-        to.slot
     );
 }
 
@@ -317,8 +289,22 @@ async fn harness_carries_one_generation_a_to_b_through_production_code() {
 // seed while B's local lineage had advanced B0→B1→B2 by applying A's two
 // transfers — B signed parent=B2, A saw Conflict, B's 5 ERA were stuck. Now
 // the peer's head is ONE authority (`counterparty_canonical_heads`) advanced
-// from both roles: A learns B1 and B2 from B's sig_b-authenticated deltas.
+// from both roles: A learns B1 and B2 from B's sig_b-authenticated deltas,
+// which ride with B's reverse step and are taken in before it.
 // =====================================================================
+
+/// How many of its peer's countersigns the ENTERED device recorded on `rel`.
+fn countersigns_recorded(rel: &[u8; 32]) -> i64 {
+    let binding = cdb::get_connection().expect("conn");
+    let conn = binding.lock().expect("lock");
+    conn.query_row(
+        "SELECT COUNT(*) FROM sender_outbox_artifacts \
+         WHERE relationship_key = ?1 AND role = 'countersign_b'",
+        rusqlite::params![rel.as_slice()],
+        |r| r.get(0),
+    )
+    .expect("countersign rows")
+}
 
 /// The ENTERED device's pinned canonical head for its peer on `rel`.
 fn peer_head(rel: &[u8; 32]) -> Option<[u8; 32]> {
@@ -347,8 +333,8 @@ fn last_applied_pair(rel: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
 
 /// R1: the peer's canonical head is authenticated on every generation, so
 /// B→A after A→B ×2 applies exactly once on A and finalizes on B. Mutation M1
-/// (skip the peer-pair CAS in the sender's finalize) turns this red: A would
-/// still pin the genesis seed for B.
+/// (skip the peer-pair CAS in the sender's countersign record) turns this
+/// red: A would still pin the genesis seed for B.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn r1_role_reversal_applies_once_on_a_and_finalizes_on_b() {
@@ -362,18 +348,22 @@ async fn r1_role_reversal_applies_once_on_a_and_finalizes_on_b() {
     generation(&p.a, &p.b, 10).await;
     assert_eq!(p.b.era_balance(), whole_era(100) + 20);
 
-    // A pins B's head at exactly the child B journaled on its second apply —
-    // learned from B's delta, authenticated by sig_b — and that is the parent
-    // B will sign under.
+    // B's head after its second apply is the parent B will sign under. A
+    // has not learned it yet: B's deltas wait for B's next step to A.
     let b_pair_2 = {
         p.b.enter();
         last_applied_pair(&rel)
     };
     p.a.enter();
-    assert_eq!(
+    assert_ne!(
         peer_head(&rel),
         Some(b_pair_2.1),
-        "A's pinned head for B == B's applied_child_tip_b of apply #2"
+        "A learns B's head only from B's deltas"
+    );
+    assert_eq!(
+        countersigns_recorded(&rel),
+        0,
+        "no countersign of B's reached A before B's next step"
     );
     // And B pins A's head at A's signed child of send #2 (learned on apply).
     let a_child_2 = {
@@ -401,6 +391,11 @@ async fn r1_role_reversal_applies_once_on_a_and_finalizes_on_b() {
     p.a.enter();
     assert_eq!(rows_for_relationship("canonical_apply_identity", &rel), 1);
     assert_eq!(
+        countersigns_recorded(&rel),
+        2,
+        "both of B's countersigns, taken in with B's reverse step"
+    );
+    assert_eq!(
         staging_states(),
         Vec::<String>::new(),
         "the applied pair was finished and released in the same pass"
@@ -422,160 +417,42 @@ async fn r1_role_reversal_applies_once_on_a_and_finalizes_on_b() {
 }
 
 // =====================================================================
-// R2 — REVERSE BEFORE PEER FINALITY. B applied A's transfer and posted its
-// delta, but A has NOT finalized (no certificate). B may not originate.
+// R3 — NOT FINAL SHORT OF THE DELIVERY QUORUM. A's send reaches fewer spools
+// than the quorum: it is debited, left to the re-drive, NOT final, and A's
+// gate toward B stays armed, so a second A→B is refused, and refused as a
+// step in flight, never as a lost head. Once the fleet returns, A's sweep
+// delivers the frozen send once and it is final; the next send goes.
+// (Mutation: finalize before the quorum answers, or drop the pending-head
+// term from wallet.send's head-loss check → red.)
 // =====================================================================
-
-/// Commit 4: `relationship_status` blocks PendingCatchup while an accepted
-/// journal on this side has `peer_finalized = 0`, and `wallet.send` consults
-/// the authority and refuses before any mutation. Mutations M5 (flip
-/// peer_finalized on delta submit) / M7 (bypass the authority) → red.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
-async fn r2a_recipient_cannot_originate_before_the_peer_finalized() {
+async fn r3_a_send_short_of_the_delivery_quorum_stays_unfinal_and_gated() {
     let p = Pair::boot(1_000, 0).await;
     let rel = p.a.rel_key_with(&p.b);
-    let sent = p.a.send(&p.b, 10).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let b_sync = p.b.sync().await;
-    assert!(b_sync.success, "{:?}", b_sync.errors);
-    assert_eq!(p.b.era_balance(), 10, "B applied");
-    // A deliberately does NOT sync: no finalize, no certificate.
-
-    p.b.enter();
-    let status = send_status(&p.a);
-    assert!(!status.send_ready, "B must not be send-ready: {status:?}");
-    assert_eq!(status.send_block_reason, pending_catchup());
-
-    let refused = p.b.send(&p.a, 5).await;
-    assert!(!refused.success, "B's reverse send must be refused");
-    // Refused by the AUTHORITY, before any mutation was attempted — not by
-    // the in-tx defense in depth (which also holds; see below).
-    assert!(
-        refused
-            .error_message
-            .as_deref()
-            .unwrap_or("")
-            .contains("not send-ready"),
-        "refusal must come from the send-ready authority: {:?}",
-        refused.error_message
-    );
-    assert_eq!(p.b.era_balance(), 10, "zero balance change");
-    p.b.enter();
-    assert_eq!(proposal_statuses(&rel).len(), 0, "zero proposal change");
-    assert_eq!(outbox_statuses(&rel).len(), 0, "zero outbox change");
-    assert!(!gate_present(&p.a), "no gate armed on B");
-    assert_eq!(
-        rows_for_relationship("canonical_apply_identity", &rel),
-        1,
-        "zero canonical change"
-    );
-}
-
-/// Commit 5: once A's `RelationshipFinalizedV1` reaches quorum and B verifies
-/// it (`peer_finalized = 1`), B is send-ready and its reverse send applies on A.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn r2b_the_certificate_releases_the_recipient() {
-    // B's reverse send needs its own admitted funding (see r1).
-    let p = Pair::boot(1_000, 100).await;
-    generation(&p.a, &p.b, 10).await;
-    // A's finalize sync above also ships the checkpoint; B absorbs it here.
-    let b_sync = p.b.sync().await;
-    assert!(b_sync.success, "{:?}", b_sync.errors);
-    p.b.enter();
-    let status = send_status(&p.a);
-    assert!(
-        status.send_ready,
-        "B released by the certificate: {status:?}"
-    );
-    generation(&p.b, &p.a, 5).await;
-    assert_eq!(p.a.era_balance(), whole_era(1_000) - 10 + 5);
-}
-
-// =====================================================================
-// R3 — SAME DIRECTION UNTIL CHECKPOINT QUORUM. A finalized on B's delta but
-// its certificate has not reached storage quorum: A's gate stays armed and
-// a second A→B is refused. Once the fleet accepts (204×K) the sweep clears
-// the gate in ONE tx and the outbox moves to gc_pending.
-// =====================================================================
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn r3_sender_stays_gated_until_the_checkpoint_reaches_quorum() {
-    let p = Pair::boot(1_000, 0).await;
-    let rel = p.a.rel_key_with(&p.b);
-    let sent = p.a.send(&p.b, 10).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let b_sync = p.b.sync().await;
-    assert!(b_sync.success, "{:?}", b_sync.errors);
-
-    // Three members' spools fail. A reads B's delta from the two whose spools
-    // serve and finalizes — every cell it reads to verify the release still
-    // serves — but the checkpoint reaches only two spools, below quorum.
-    // (Mutation M3 — clear the gate in the local finalize → red.)
     let down = crate::economic_fixtures::members_to_break_quorum();
-    p.nodes.fail_spools(&down).await;
-    let a_sync = p.a.sync().await;
-    assert_incomplete(&a_sync);
-    p.a.enter();
-    assert_eq!(
-        proposal_statuses(&rel),
-        vec![cdb::PROPOSAL_FINALIZED.to_string()]
-    );
-    assert!(
-        gate_present(&p.b),
-        "gate stays armed while the checkpoint is unsent"
-    );
-    let status = send_status(&p.b);
-    assert!(!status.send_ready);
-    assert_eq!(status.send_block_reason, pending_catchup());
-    let refused = p.a.send(&p.b, 1).await;
-    assert!(!refused.success, "second A->B must be refused");
-    assert_eq!(p.a.era_balance(), whole_era(1_000) - 10, "no second debit");
-
-    // Fleet back: the sweep replays the exact certificate, quorum, release.
-    p.nodes.restore_spools(&down).await;
-    let a_sync = p.a.sync().await;
-    assert!(a_sync.success, "{:?}", a_sync.errors);
-    p.a.enter();
-    assert!(
-        !gate_present(&p.b),
-        "gate cleared by the post-quorum release"
-    );
-    assert_eq!(
-        outbox_statuses(&rel),
-        vec![cdb::OUTBOX_GC_PENDING.to_string()]
-    );
-    assert!(send_status(&p.b).send_ready);
-    let ok = p.a.send(&p.b, 1).await;
-    assert!(ok.success, "{:?}", ok.error_message);
-}
-
-/// A step in flight is not a lost head. A's first transfer is signed with a
-/// per-step EK that waits, pending, for the step's finalization; until then A
-/// has no Local head for the relationship. A second send in that window is
-/// refused by the catch-up gate — and the relationship is never marked as
-/// needing a cert-chain resync, which would block it until a joint resync.
-/// Once the step finalizes, A sends again. (Mutation: drop the pending-head
-/// term from wallet.send's head-loss check → the second send marks a resync
-/// and this goes red.)
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn a_send_before_the_previous_step_finalizes_is_gated_never_marked_for_resync() {
-    let p = Pair::boot(1_000, 0).await;
-    let rel = p.a.rel_key_with(&p.b);
+    p.nodes.refuse_spool_writes(&down).await;
     let sent = p.a.send(&p.b, 10).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-
-    let early = p.a.send(&p.b, 1).await;
+    let said = crate::test_support::two_device::committed_send_message(&sent);
     assert!(
-        !early.success,
-        "the second send waits for the first to finalize"
+        p.a.send_left_to_the_redrive(&p.b),
+        "debited, its delivery left to the re-drive: {said}"
     );
-    let msg = early.error_message.unwrap_or_default();
+    p.a.enter();
+    assert_ne!(
+        proposal_statuses(&rel),
+        vec![cdb::PROPOSAL_FINALIZED.to_string()],
+        "not final short of the quorum"
+    );
+    assert!(gate_present(&p.b), "the gate stays armed");
+    assert!(!send_status(&p.b).send_ready);
+
+    let refused = p.a.send(&p.b, 1).await;
+    assert!(!refused.success, "a second A->B waits for the first");
+    let msg = refused.error_message.expect("a refusal says why");
     assert!(
         !msg.contains("resync"),
-        "a pending step is not a lost head: {msg}"
+        "a step in flight is not a lost head: {msg}"
     );
     p.a.enter();
     assert!(
@@ -584,83 +461,170 @@ async fn a_send_before_the_previous_step_finalizes_is_gated_never_marked_for_res
     );
     assert_eq!(p.a.era_balance(), whole_era(1_000) - 10, "no second debit");
 
-    // The step finalizes; the relationship sends again.
-    let b_sync = p.b.sync().await;
-    assert!(b_sync.success, "{:?}", b_sync.errors);
-    let a_sync = p.a.sync().await;
-    assert!(a_sync.success, "{:?}", a_sync.errors);
-    let released = p.b.sync().await;
-    assert!(released.success, "{:?}", released.errors);
-    let again = p.a.send(&p.b, 1).await;
-    assert!(again.success, "{:?}", again.error_message);
-}
-
-// =====================================================================
-// R4 — CALIBRATION IS NOT A RELEASE. B applied the transfer; A asks the
-// calibration route what it can observe. Only a verified countersignature
-// and a certificate at quorum release the gate.
-// =====================================================================
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn r4_calibration_cannot_release_the_sender_gate() {
-    let p = Pair::boot(1_000, 0).await;
-    let sent = p.a.send(&p.b, 10).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let b_sync = p.b.sync().await;
-    assert!(b_sync.success, "{:?}", b_sync.errors);
-    assert_eq!(p.b.era_balance(), 10, "B applied the transfer");
-
-    p.a.enter();
-    let calibrated =
-        p.a.router()
-            .calibrate_local_relationship_send_status(&p.b.device_id)
-            .await;
-    assert!(
-        gate_present(&p.b),
-        "calibration alone must not clear the gate"
-    );
-    assert!(!calibrated.send_ready, "{calibrated:?}");
-    assert_eq!(calibrated.send_block_reason, pending_catchup());
-    // Calibrating again changes nothing: it is read-only.
-    p.a.router()
-        .calibrate_local_relationship_send_status(&p.b.device_id)
-        .await;
-    assert!(gate_present(&p.b));
-
-    // Positive, and the anti-vacuity: the delta B spooled finalizes A on its
-    // next sync, the certificate reaches quorum, and ONLY THEN is the gate
-    // gone — with the certificate on the members to prove which event did it.
-    let rel = p.a.rel_key_with(&p.b);
+    p.nodes.take_spool_writes(&down).await;
     let a_sync = p.a.sync().await;
     assert!(a_sync.success, "{:?}", a_sync.errors);
     p.a.enter();
     assert_eq!(
         proposal_statuses(&rel),
-        vec![cdb::PROPOSAL_FINALIZED.to_string()]
+        vec![cdb::PROPOSAL_FINALIZED.to_string()],
+        "final once the quorum took it"
     );
-    assert!(!gate_present(&p.b));
+    assert!(!gate_present(&p.b), "the gate cleared at delivery");
     assert_eq!(
         outbox_statuses(&rel),
         vec![cdb::OUTBOX_GC_PENDING.to_string()]
     );
-    let certificate = frozen_certificate_id(&rel);
+    let ok = p.a.send(&p.b, 1).await;
+    assert!(ok.success, "{:?}", ok.error_message);
+    // The second rides the route of the tip the first one made: B reads it
+    // on the sync after the one that applied the first.
+    for _ in 0..2 {
+        let b_sync = p.b.sync().await;
+        assert!(b_sync.success, "{:?}", b_sync.errors);
+    }
+    assert_eq!(p.b.era_balance(), 11, "B applied both, once each");
+}
+
+// =====================================================================
+// R4 — CALIBRATION IS NOT A RELEASE. With A's send left to the re-drive,
+// asking the calibration route what it can observe, twice, clears nothing:
+// only the delivery to a quorum does.
+// =====================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn r4_calibration_cannot_release_the_sender_gate() {
+    let p = Pair::boot(1_000, 0).await;
+    let rel = p.a.rel_key_with(&p.b);
+    let down = crate::economic_fixtures::members_to_break_quorum();
+    p.nodes.refuse_spool_writes(&down).await;
+    let sent = p.a.send(&p.b, 10).await;
+    let said = crate::test_support::two_device::committed_send_message(&sent);
+    assert!(p.a.send_left_to_the_redrive(&p.b), "{said}");
+
+    p.a.enter();
+    for _ in 0..2 {
+        let calibrated =
+            p.a.router()
+                .calibrate_local_relationship_send_status(&p.b.device_id)
+                .await;
+        assert!(gate_present(&p.b), "calibration must not clear the gate");
+        assert!(!calibrated.send_ready, "{calibrated:?}");
+    }
+    assert_ne!(
+        proposal_statuses(&rel),
+        vec![cdb::PROPOSAL_FINALIZED.to_string()]
+    );
+
+    p.nodes.take_spool_writes(&down).await;
+    let a_sync = p.a.sync().await;
+    assert!(a_sync.success, "{:?}", a_sync.errors);
+    p.a.enter();
+    assert!(!gate_present(&p.b), "the delivery cleared it");
     assert_eq!(
-        p.holders_of(&certificate).await,
-        crate::economic_fixtures::delivery_quorum(),
-        "the certificate is held by exactly the delivery quorum, under one id"
+        proposal_statuses(&rel),
+        vec![cdb::PROPOSAL_FINALIZED.to_string()]
     );
 }
 
 // =====================================================================
-// THE HARNESS HOLDS THE BACKGROUND POLLER OFF. R4 failed on CI when the
-// process's background poller — started by an earlier test's send, woken by
-// the calibration's `resume_poller` — ran a sync of A between A's own sync and
-// the read of the state it left, and collected A's outbox row
+// R9 — RELATIONSHIP-LOCAL, NEVER WALLET-GLOBAL. A's gate toward B, armed by
+// a send left to the re-drive, leaves A↔C and B↔C free. (Mutation: make the
+// gate's status wallet-global → red.)
+// =====================================================================
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn r9_the_gate_is_relationship_local() {
+    let p = Pair::boot(1_000, 500).await;
+    let mut c = TestDevice::create("C", 0x0C);
+    c.boot(&p.fleet).await;
+    // Value moves only on an established relationship (DSM Amendment A33).
+    for (x, y) in [(&p.a, &c), (&p.b, &c)] {
+        x.add_and_establish(y).await;
+        y.add_and_establish(x).await;
+    }
+    let c_sync = c.sync().await;
+    assert!(c_sync.success, "{:?}", c_sync.errors);
+
+    let down = crate::economic_fixtures::members_to_break_quorum();
+    p.nodes.refuse_spool_writes(&down).await;
+    let sent = p.a.send(&p.b, 10).await;
+    let said = crate::test_support::two_device::committed_send_message(&sent);
+    assert!(p.a.send_left_to_the_redrive(&p.b), "{said}");
+    p.a.enter();
+    assert!(gate_present(&p.b), "A's gate toward B is armed");
+    assert!(!send_status(&p.b).send_ready, "A is blocked toward B");
+    assert!(send_status(&c).send_ready, "A is free toward C");
+    p.b.enter();
+    assert!(send_status(&c).send_ready, "B is free toward C");
+
+    p.nodes.take_spool_writes(&down).await;
+    let a_sync = p.a.sync().await;
+    assert!(a_sync.success, "{:?}", a_sync.errors);
+    let b_sync = p.b.sync().await;
+    assert!(b_sync.success, "{:?}", b_sync.errors);
+    p.a.enter();
+    assert!(!gate_present(&p.b), "A's send to B is final once delivered");
+    generation(&p.a, &c, 3).await;
+    generation(&p.b, &c, 2).await;
+    assert_eq!(c.era_balance(), 5);
+}
+
+/// A delivered step is not a lost head. A's first transfer is signed with a
+/// per-step EK that waits, pending, until the step is final; the delivery
+/// that makes it final promotes it to A's Local head in the same
+/// transaction. A second send right after the first chains from that key —
+/// the relationship is never marked as needing a cert-chain resync, which
+/// would block it until a joint resync — and B applies both, once each.
+/// (Mutation: leave the pending key unpromoted at delivery → the second send
+/// finds no Local head, marks a resync and this goes red.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_send_right_after_a_delivered_step_chains_from_its_key_never_marked_for_resync() {
+    let p = Pair::boot(1_000, 0).await;
+    let rel = p.a.rel_key_with(&p.b);
+    let sent = p.a.send(&p.b, 10).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+
+    let next = p.a.send(&p.b, 1).await;
+    assert!(next.success, "{:?}", next.error_message);
+    p.a.enter();
+    assert!(
+        !cdb::cert_resync_blocks_send(&rel).expect("resync state"),
+        "the relationship is not marked for resync"
+    );
+    assert_eq!(
+        proposal_statuses(&rel),
+        vec![cdb::PROPOSAL_FINALIZED.to_string(); 2],
+        "both sends final on delivery"
+    );
+    assert_eq!(
+        p.a.era_balance(),
+        whole_era(1_000) - 11,
+        "each debited once"
+    );
+
+    // The second rides the route of the tip the first one made: B reads it
+    // on the sync after the one that applied the first.
+    for _ in 0..2 {
+        let b_sync = p.b.sync().await;
+        assert!(b_sync.success, "{:?}", b_sync.errors);
+    }
+    assert_eq!(p.b.era_balance(), 11, "B applied both, once each");
+    p.b.enter();
+    assert_eq!(rows_for_relationship("canonical_apply_identity", &rel), 2);
+}
+
+// =====================================================================
+// THE HARNESS HOLDS THE BACKGROUND POLLER OFF. A test once failed on CI when
+// the process's background poller — started by an earlier test's send, woken
+// by a calibration's `resume_poller` — ran a sync of A between A's own sync
+// and the read of the state it left, and collected A's outbox row
 // (gc_pending → complete).
 // =====================================================================
 /// While a pair lives, a wake of the background poller starts no sync: the
-/// send's wake and a wake inside the window after A's sync are deferred, and
-/// the state A's sync left is the state read. Released, the deferred start
+/// send's wake and a wake inside the window after A's send are deferred, and
+/// the state A's send left is the state read. Released, the deferred start
 /// runs: the poller's first cycle syncs the entered device and collects the
 /// row — the wake was deferred, not lost.
 /// MUTATION CONTROL: letting `start_poller` run while the hold stands turns
@@ -683,15 +647,13 @@ async fn the_harness_defers_the_background_poller_while_a_pair_lives() {
     );
     let b_sync = p.b.sync().await;
     assert!(b_sync.success, "{:?}", b_sync.errors);
-    let a_sync = p.a.sync().await;
-    assert!(a_sync.success, "{:?}", a_sync.errors);
     p.a.enter();
     assert_eq!(
         outbox_statuses(&rel),
         vec![cdb::OUTBOX_GC_PENDING.to_string()]
     );
 
-    // The wake a calibration issues, in the window between A's sync and the
+    // The wake a calibration issues, in the window between A's send and the
     // read of the state it left.
     resume_poller();
     assert!(!poller_running(), "a poller started inside the window");
@@ -721,326 +683,17 @@ async fn the_harness_defers_the_background_poller_while_a_pair_lives() {
     );
 }
 
-// =====================================================================
-// R11 — ONLY THE POST-QUORUM SWEEP DELETES THE SENDER GATE. With the
-// certificate unshipped, none of the other historical clearers may touch it.
-// =====================================================================
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn r11_only_the_checkpoint_sweep_clears_the_gate() {
-    let p = Pair::boot(1_000, 0).await;
-    let rel = p.a.rel_key_with(&p.b);
-    let sent = p.a.send(&p.b, 10).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let b_sync = p.b.sync().await;
-    assert!(b_sync.success, "{:?}", b_sync.errors);
-    let down = crate::economic_fixtures::members_to_break_quorum();
-    p.nodes.fail_spools(&down).await;
-    let a_sync = p.a.sync().await;
-    assert_incomplete(&a_sync);
-    p.a.enter();
-    assert_eq!(
-        proposal_statuses(&rel),
-        vec![cdb::PROPOSAL_FINALIZED.to_string()]
-    );
-    assert!(gate_present(&p.b));
-
-    // Every historical clearer, in turn: none may delete the row.
-    let calibrated =
-        p.a.router()
-            .calibrate_local_relationship_send_status(&p.b.device_id)
-            .await;
-    assert!(gate_present(&p.b), "calibrate must not clear it");
-    assert_eq!(calibrated.send_block_reason, pending_catchup());
-    let stale = cdb::clear_stale_pending_online_gate(&p.b.device_id).expect("stale check");
-    assert!(
-        matches!(stale, cdb::StaleGateOutcome::StillPending),
-        "clear_stale_pending_online_gate must report StillPending, got {stale:?}"
-    );
-    assert!(gate_present(&p.b), "the stale-gate check must not clear it");
-    let a_sync = p.a.sync().await;
-    assert_incomplete(&a_sync);
-    p.a.enter();
-    assert!(
-        gate_present(&p.b),
-        "a sync that cannot ship the checkpoint must not clear it"
-    );
-    assert!(!send_status(&p.b).send_ready);
-
-    // Then the ONE deleter: fleet up, sweep replays, one tx clears + gc_pending.
-    p.nodes.restore_spools(&down).await;
-    let a_sync = p.a.sync().await;
-    assert!(a_sync.success, "{:?}", a_sync.errors);
-    p.a.enter();
-    assert!(!gate_present(&p.b));
-    assert_eq!(
-        outbox_statuses(&rel),
-        vec![cdb::OUTBOX_GC_PENDING.to_string()]
-    );
-}
-
-// =====================================================================
-// R7 — CRASH AFTER FINALIZE, BEFORE THE CHECKPOINT REACHED QUORUM. The
-// certificate is frozen in the finalize transaction; nothing rebuilds it.
-// When the fleet is back, the sweep replays the EXACT bytes under the SAME
-// deterministic id and route, releases the gate once, and no second debit or
-// proposal appears. The signing key is gone from the pending table the moment
-// the finalize committed, so a re-sign is impossible, not merely avoided.
-// =====================================================================
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn r7_a_frozen_checkpoint_is_replayed_byte_identically_after_the_fleet_returns() {
-    let p = Pair::boot(1_000, 0).await;
-    let rel = p.a.rel_key_with(&p.b);
-    let sent = p.a.send(&p.b, 10).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let b_sync = p.b.sync().await;
-    assert!(b_sync.success, "{:?}", b_sync.errors);
-
-    let down = crate::economic_fixtures::members_to_break_quorum();
-    p.nodes.fail_spools(&down).await;
-    let a_sync = p.a.sync().await;
-    assert_incomplete(&a_sync);
-    p.a.enter();
-    assert_eq!(
-        proposal_statuses(&rel),
-        vec![cdb::PROPOSAL_FINALIZED.to_string()]
-    );
-    assert_eq!(
-        outbox_statuses(&rel),
-        vec![cdb::OUTBOX_FINALIZATION_CHECKPOINT_PENDING.to_string()]
-    );
-    let (frozen_id, frozen_route): (String, String) = {
-        let binding = cdb::get_connection().expect("conn");
-        let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-        conn.query_row(
-            "SELECT submission_id, routing_address FROM sender_outbox_artifacts \
-             WHERE relationship_key = ?1 AND role = 'relationship_finalized'",
-            rusqlite::params![rel.as_slice()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .expect("frozen certificate")
-    };
-    // The sealed bytes the finalize froze for delivery.
-    let frozen_seal = crate::sdk::b0x_sdk::kept_seal(&frozen_id).expect("the certificate's seal");
-    let pending_heads: i64 = {
-        let binding = cdb::get_connection().expect("conn");
-        let conn = binding.lock().unwrap_or_else(|p| p.into_inner());
-        conn.query_row(
-            "SELECT COUNT(*) FROM pending_local_cert_heads WHERE relationship_key = ?1",
-            rusqlite::params![rel.as_slice()],
-            |r| r.get(0),
-        )
-        .expect("count")
-    };
-    assert_eq!(
-        pending_heads, 0,
-        "the certificate's signing key was promoted and deleted"
-    );
-
-    // The fleet returns; the sweep replays.
-    p.nodes.restore_spools(&down).await;
-    let a_sync = p.a.sync().await;
-    assert!(a_sync.success, "{:?}", a_sync.errors);
-    p.a.enter();
-    assert!(
-        !gate_present(&p.b),
-        "released once the replay reached quorum"
-    );
-    assert_eq!(
-        outbox_statuses(&rel),
-        vec![cdb::OUTBOX_GC_PENDING.to_string()]
-    );
-    assert_eq!(proposal_statuses(&rel).len(), 1, "no second proposal");
-    assert_eq!(p.a.era_balance(), whole_era(1_000) - 10, "no second debit");
-    // The replay re-posts to members that already held the first delivery;
-    // a node deduplicates nothing (storage spec §8), so those hold it twice.
-    // What matters is that every copy anywhere is the frozen envelope under
-    // the frozen route, and that the delivery quorum holds it.
-    let mut holders = 0;
-    for node in &p.nodes.nodes {
-        let mut held = false;
-        for spooled in node.spool().await {
-            if spooled.message_id.as_deref() == Some(frozen_id.as_str()) {
-                held = true;
-                assert_eq!(
-                    spooled.envelope, frozen_seal,
-                    "byte-identical to the frozen envelope"
-                );
-                assert_eq!(spooled.address, frozen_route, "under the frozen route");
-            }
-        }
-        holders += usize::from(held);
-    }
-    assert_eq!(
-        holders,
-        crate::economic_fixtures::delivery_quorum(),
-        "the delivery quorum holds the frozen certificate"
-    );
-    // And B absorbs it and is released.
-    let b_sync = p.b.sync().await;
-    assert!(b_sync.success, "{:?}", b_sync.errors);
-    p.b.enter();
-    assert!(!cdb::relationship_awaits_peer_finalization(&rel).expect("await"));
-}
-
-// =====================================================================
-// R8 — REORDERED NEXT GENERATION. A's certificate for transfer #1 reached
-// quorum (A is free) but B has not seen it yet; A's transfer #2 reaches B
-// first. B stages #2 and HOLDS it at ready_to_verify — not applied, not
-// rejected — until the certificate lands; then the SAME row applies exactly
-// once. The reordering comes from failing spools: the certificate went out
-// while the first members' spools had failed, so it sits on the others;
-// transfer #2 went out with every spool serving, so it sits on the first
-// ones; B then reads only the first ones.
-// =====================================================================
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn r8_a_next_generation_transfer_is_held_until_the_certificate_lands() {
-    let p = Pair::boot(1_000, 0).await;
-    let rel = p.a.rel_key_with(&p.b);
-    let members = crate::economic_fixtures::canonical_member_ids();
-    let quorum = crate::economic_fixtures::delivery_quorum();
-    let (first, rest) = members.split_at(members.len() - quorum);
-    let (first, rest) = (first.to_vec(), rest.to_vec());
-
-    let sent = p.a.send(&p.b, 10).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let b_sync = p.b.sync().await;
-    assert!(b_sync.success, "{:?}", b_sync.errors);
-
-    // Certificate #1 goes out while the first members' spools have failed.
-    p.nodes.fail_spools(&first).await;
-    let a_sync = p.a.sync().await;
-    assert!(a_sync.success, "{:?}", a_sync.errors);
-    p.a.enter();
-    assert!(!gate_present(&p.b), "certificate #1 at quorum: A is free");
-    let certificate = frozen_certificate_id(&rel);
-    p.nodes.restore_spools(&first).await;
-    assert_eq!(p.holders_of(&certificate).await, quorum);
-
-    // A's second transfer, with every member serving.
-    let sent2 = p.a.send(&p.b, 7).await;
-    assert!(sent2.success, "{:?}", sent2.error_message);
-
-    // The other members' spools fail: B reads only the first members, so
-    // transfer #2 reaches it and the certificate does not.
-    p.nodes.fail_spools(&rest).await;
-    for pass in 0..2 {
-        let b_sync = p.b.sync().await;
-        assert_incomplete(&b_sync);
-        assert!(
-            b_sync
-                .errors
-                .iter()
-                .any(|e| e.contains("awaits the peer's finality certificate")),
-            "pass {pass}: the hold is reported: {:?}",
-            b_sync.errors
-        );
-        assert_eq!(p.b.era_balance(), 10, "pass {pass}: held, not applied");
-        p.b.enter();
-        assert_eq!(rows_for_relationship("canonical_apply_identity", &rel), 1);
-        assert_eq!(
-            staging_states(),
-            vec!["bound".to_string()],
-            "generation #1 finished and released; #2 held bound — not rejected, not accepted"
-        );
-        assert!(cdb::relationship_awaits_peer_finalization(&rel).expect("await"));
-    }
-    p.a.enter();
-    assert!(
-        gate_present(&p.b),
-        "A's gate #2 is still armed (no delta yet)"
-    );
-
-    // The certificate lands: the SAME row proceeds and applies exactly once.
-    p.nodes.restore_spools(&rest).await;
-    let b_sync = p.b.sync().await;
-    assert!(b_sync.success, "{:?}", b_sync.errors);
-    assert_eq!(p.b.era_balance(), 17, "applied once after the certificate");
-    p.b.enter();
-    assert_eq!(rows_for_relationship("canonical_apply_identity", &rel), 2);
-    assert_eq!(
-        staging_states(),
-        Vec::<String>::new(),
-        "both generations finished and released"
-    );
-    // And generation #2 finalizes normally on both sides.
-    let a_sync = p.a.sync().await;
-    assert!(a_sync.success, "{:?}", a_sync.errors);
-    p.a.enter();
-    assert_eq!(
-        proposal_statuses(&rel),
-        vec![
-            cdb::PROPOSAL_FINALIZED.to_string(),
-            cdb::PROPOSAL_FINALIZED.to_string()
-        ]
-    );
-    assert!(!gate_present(&p.b));
-    let b_sync = p.b.sync().await;
-    assert!(b_sync.success, "{:?}", b_sync.errors);
-    p.b.enter();
-    assert!(!cdb::relationship_awaits_peer_finalization(&rel).expect("await"));
-}
-
-// =====================================================================
-// R9 — RELATIONSHIP-LOCAL, NEVER WALLET-GLOBAL. A↔B pending on BOTH sides
-// (A's gate armed, B awaiting A's certificate) must not touch A↔C or B↔C.
-// Mutation M7' (make either barrier condition wallet-global) turns this red.
-// =====================================================================
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn r9_the_barrier_is_relationship_local() {
-    let p = Pair::boot(1_000, 500).await;
-    let mut c = TestDevice::create("C", 0x0C);
-    c.boot(&p.fleet).await;
-    // Value moves only on an established relationship (DSM Amendment A33).
-    for (x, y) in [(&p.a, &c), (&p.b, &c)] {
-        x.add_and_establish(y).await;
-        y.add_and_establish(x).await;
-    }
-    let c_sync = c.sync().await;
-    assert!(c_sync.success, "{:?}", c_sync.errors);
-
-    // A↔B pending both ways: A sent, B applied, A has NOT finalized.
-    let sent = p.a.send(&p.b, 10).await;
-    assert!(sent.success, "{:?}", sent.error_message);
-    let b_sync = p.b.sync().await;
-    assert!(b_sync.success, "{:?}", b_sync.errors);
-    p.a.enter();
-    assert!(gate_present(&p.b), "A's gate toward B is armed");
-    p.b.enter();
-    assert!(!send_status(&p.a).send_ready, "B is blocked toward A");
-
-    // A→C and B→C are free.
-    p.a.enter();
-    assert!(send_status(&c).send_ready, "A is free toward C");
-    p.b.enter();
-    assert!(send_status(&c).send_ready, "B is free toward C");
-    generation(&p.a, &c, 3).await;
-    generation(&p.b, &c, 2).await;
-    assert_eq!(c.era_balance(), 5);
-
-    // A↔B settled along the way (A's syncs inside the generations consumed
-    // B's delta and shipped the certificate; B's synced too).
-    p.a.enter();
-    assert!(!gate_present(&p.b));
-    p.b.enter();
-    assert!(send_status(&p.a).send_ready);
-}
-
 /// Two online sends that cross both settle (owner ruling, 2026-10-29: "both
 /// settle"). A sends to B and B sends to A, each before either device sees
 /// the other's transfer: every spool has failed, so neither preflight pulls
 /// anything and each send's delivery is left to the re-drive. Each transfer
-/// consumes its own sender's parent. Once the spools serve again, both
-/// transfers apply, both senders finalize on the countersignatures made
-/// after their counterparties' own sends, both certificates are verified and
-/// both gates release; each balance moved by both amounts, both devices hold
-/// one relationship tip, and the relationship takes the next transfer in
-/// each direction. (The defect this pins: both transfers applied and every
-/// finalization was refused on every sync, so neither gate released and the
-/// relationship took no further step, online or offline.)
+/// consumes its own sender's parent. Once the spools serve again, each
+/// re-drive delivers its send — final at its sender, its gate released —
+/// and both transfers apply; each balance moved by both amounts, both
+/// devices hold one relationship tip, and the relationship takes the next
+/// transfer in each direction. (The defect this pins: both transfers applied
+/// and neither side's step settled, so the relationship took no further
+/// step, online or offline.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn two_online_sends_that_cross_both_settle_and_the_relationship_moves_on() {
@@ -1049,7 +702,7 @@ async fn two_online_sends_that_cross_both_settle_and_the_relationship_moves_on()
     let members = crate::economic_fixtures::canonical_member_ids();
     let (a0, b0) = (p.a.era_balance(), p.b.era_balance());
 
-    p.nodes.fail_spools(&members).await;
+    p.nodes.refuse_spool_writes(&members).await;
     for (from, to, amount) in [(&p.a, &p.b, 10), (&p.b, &p.a, 7)] {
         let sent = from.send(to, amount).await;
         let said = crate::test_support::two_device::committed_send_message(&sent);
@@ -1059,17 +712,13 @@ async fn two_online_sends_that_cross_both_settle_and_the_relationship_moves_on()
             from.slot
         );
     }
-    p.nodes.restore_spools(&members).await;
+    p.nodes.take_spool_writes(&members).await;
 
     let mut rounds = 0;
     loop {
         let a_sync = p.a.sync().await;
         let b_sync = p.b.sync().await;
-        let settled = [(&p.a, &p.b), (&p.b, &p.a)].iter().all(|(me, peer)| {
-            me.enter();
-            !gate_present(peer) && !cdb::relationship_awaits_peer_finalization(&rel).expect("await")
-        });
-        if settled {
+        if crossing_settled(&p, &rel) {
             break;
         }
         rounds += 1;
@@ -1118,12 +767,12 @@ async fn two_online_sends_that_cross_both_settle_and_the_relationship_moves_on()
 // once.
 // =====================================================================
 
-/// A sends `a_amount` to B and B sends `b_amount` to A while every spool has
-/// failed, so neither preflight sees the other's transfer; the spools serve
-/// again on return.
+/// A sends `a_amount` to B and B sends `b_amount` to A while every spool
+/// refuses new entries, so each preflight reads its inboxes and finds nothing
+/// of the other's transfer; the spools take entries again on return.
 async fn crossed(p: &Pair, a_amount: u64, b_amount: u64) {
     let members = crate::economic_fixtures::canonical_member_ids();
-    p.nodes.fail_spools(&members).await;
+    p.nodes.refuse_spool_writes(&members).await;
     for (from, to, amount) in [(&p.a, &p.b, a_amount), (&p.b, &p.a, b_amount)] {
         let sent = from.send(to, amount).await;
         let said = crate::test_support::two_device::committed_send_message(&sent);
@@ -1133,16 +782,145 @@ async fn crossed(p: &Pair, a_amount: u64, b_amount: u64) {
             from.slot
         );
     }
-    p.nodes.restore_spools(&members).await;
+    p.nodes.take_spool_writes(&members).await;
 }
 
-/// Whether both of the crossing's gates are released and both barriers
-/// resolved.
+/// Whether both of the crossing's sends are final at their senders, with
+/// their gates released, and each device applied the other's transfer.
 fn crossing_settled(p: &Pair, rel: &[u8; 32]) -> bool {
     [(&p.a, &p.b), (&p.b, &p.a)].iter().all(|(me, peer)| {
         me.enter();
-        !gate_present(peer) && !cdb::relationship_awaits_peer_finalization(rel).expect("await")
+        !gate_present(peer)
+            && proposal_statuses(rel) == vec![cdb::PROPOSAL_FINALIZED.to_string()]
+            && rows_for_relationship("canonical_apply_identity", rel) == 1
     })
+}
+
+/// B's send waits undelivered while A sends twice, each final at its delivery:
+/// B's transfer was composed two tips behind A's. All three still apply, once
+/// each, and the relationship moves on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_send_that_crosses_two_final_sends_still_settles() {
+    let p = Pair::boot(1_000, 1_000).await;
+    let members = crate::economic_fixtures::canonical_member_ids();
+    let (a0, b0) = (p.a.era_balance(), p.b.era_balance());
+
+    p.nodes.refuse_spool_writes(&members).await;
+    let sent = p.b.send(&p.a, 7).await;
+    let said = crate::test_support::two_device::committed_send_message(&sent);
+    assert!(p.b.send_left_to_the_redrive(&p.a), "{said}");
+    p.nodes.take_spool_writes(&members).await;
+
+    for amount in [10, 20] {
+        let sent = p.a.send(&p.b, amount).await;
+        assert!(sent.success, "{:?}", sent.error_message);
+    }
+    let mut said = Vec::new();
+    for _ in 0..6 {
+        let b = p.b.sync().await;
+        let a = p.a.sync().await;
+        said.push((a.errors, b.errors));
+    }
+    assert_eq!(
+        (p.a.era_balance(), p.b.era_balance()),
+        (a0 - 30 + 7, b0 + 30 - 7),
+        "all three applied once each: {said:?}"
+    );
+    for (me, peer) in [(&p.a, &p.b), (&p.b, &p.a)] {
+        me.enter();
+        assert_eq!(
+            cdb::relationship_slots::open_step_parents(&peer.device_id).expect("the steps to read"),
+            Vec::<[u8; 32]>::new(),
+            "{} has read every step it moved past",
+            me.slot
+        );
+    }
+    generation(&p.a, &p.b, 5).await;
+    generation(&p.b, &p.a, 3).await;
+}
+
+/// A pays B three times before B reads once: each is final at delivery, and
+/// B takes them in their order, the later ones waiting on the spool for the
+/// one before. None is passed over. (Mutation: judge a later payment's key
+/// against the head before the first → it is passed over for good.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn payments_sent_before_the_receiver_reads_are_each_credited_in_order() {
+    let p = Pair::boot(1_000, 0).await;
+    let (a0, b0) = (p.a.era_balance(), p.b.era_balance());
+    for amount in [10, 20, 30] {
+        let sent = p.a.send(&p.b, amount).await;
+        assert!(sent.success, "{:?}", sent.error_message);
+    }
+    assert_eq!(p.a.era_balance(), a0 - 60, "each is final at A");
+    let mut credited = Vec::new();
+    for _ in 0..3 {
+        let synced = p.b.sync().await;
+        assert!(synced.success, "{:?}", synced.errors);
+        credited.push(p.b.era_balance() - b0);
+    }
+    assert_eq!(credited, vec![10, 30, 60], "one step a read, in order");
+}
+
+/// A send whose inbox could not be read is refused before anything is debited
+/// (owner, 2026-12-21: "you sync, and you can't be behind people"), and goes
+/// once the members answer again. (Mutation: send past an incomplete preflight
+/// sync → red.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_send_that_could_not_catch_up_is_refused_with_nothing_debited() {
+    let p = Pair::boot(1_000, 0).await;
+    let before = p.a.era_balance();
+    let down = crate::economic_fixtures::members_to_break_quorum();
+    p.nodes.fail_spools(&down).await;
+    let refused = p.a.send(&p.b, 10).await;
+    assert!(!refused.success, "sent without having caught up");
+    let why = refused.error_message.expect("a refusal says why");
+    assert!(why.contains("could not catch up first"), "{why}");
+    p.a.enter();
+    assert!(!gate_present(&p.b), "no gate was armed");
+    assert!(!p.a.admission_held(), "nothing was staged");
+    assert_eq!(p.a.era_balance(), before, "nothing was debited");
+
+    p.nodes.restore_spools(&down).await;
+    let sent = p.a.send(&p.b, 10).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    assert_eq!(p.a.era_balance(), before - 10);
+}
+
+/// A slot A took for a step it never made holds nobody up: B's payment takes
+/// the next slot, A moves past its own empty step and reads B's payment, and
+/// the relationship goes on both ways. (Mutation: `follow` leaving this
+/// device's own abandoned step in place → A never reads the payment.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_slot_taken_for_a_step_never_made_holds_nobody_up() {
+    let p = Pair::boot(1_000, 1_000).await;
+    let before = p.a.era_balance();
+    p.a.enter();
+    let set = crate::sdk::storage_set::canonical_set(crate::economic_fixtures::NETWORK)
+        .expect("the pinned set");
+    let tip = cdb::get_contact_chain_tip(&p.b.device_id)
+        .expect("read the tip")
+        .expect("B is a contact");
+    crate::sdk::relationship_slot::take_for_step(&set, &p.b.device_id, &tip, &[0x5A; 32])
+        .await
+        .expect("A takes the slot");
+
+    let sent = p.b.send(&p.a, 7).await;
+    assert!(sent.success, "B waits for nobody: {:?}", sent.error_message);
+    let mut said = Vec::new();
+    for _ in 0..3 {
+        said.push(p.a.sync().await.errors);
+    }
+    assert_eq!(
+        p.a.era_balance(),
+        before + 7,
+        "A read the payment: {said:?}"
+    );
+    generation(&p.a, &p.b, 3).await;
+    generation(&p.b, &p.a, 2).await;
 }
 
 /// Syncs `first` then `second`, round after round, until the crossing settles.
@@ -1203,13 +981,12 @@ fn assert_crossing_settled(p: &Pair, rel: &[u8; 32], before: (u64, u64), amounts
     assert_eq!(tips[0], tips[1], "both devices hold one relationship tip");
 }
 
-/// Every copy of a transfer half, an evidence half and a certificate one
-/// device's polls have read, each kept once by the id the spool holds it by.
+/// Every copy of a transfer half and an evidence half one device's polls
+/// have read, each kept once by the id the spool holds it by.
 #[derive(Default)]
 struct Copies {
     transfers: Vec<crate::sdk::b0x_sdk::B0xEntry>,
     evidence: Vec<(crate::sdk::b0x_sdk::EvidenceArtifact, String)>,
-    certificates: Vec<crate::sdk::b0x_sdk::RelationshipFinalizedMessage>,
 }
 
 impl Copies {
@@ -1234,25 +1011,12 @@ impl Copies {
                 self.evidence.push((artifact, route));
             }
         }
-        for certificate in arrived.certificates {
-            if self
-                .certificates
-                .iter()
-                .all(|kept| kept.message_id != certificate.message_id)
-            {
-                self.certificates.push(certificate);
-            }
-        }
     }
 
     /// Deliver every kept copy to `me` again through its own boundary — each
-    /// half into its ingestion, each certificate into its handler — as a
-    /// network that repeats itself does.
-    async fn deliver_again(&self, me: &TestDevice) {
+    /// half into its ingestion — as a network that repeats itself does.
+    fn deliver_again(&self, me: &TestDevice) {
         use crate::handlers::recipient_dispatch::{ingest_evidence_half, ingest_transfer_half};
-        use crate::handlers::relationship_finalized::{
-            apply_relationship_finalized, RelationshipFinalizedOutcome,
-        };
         me.enter();
         for transfer in &self.transfers {
             if let Err(e) = ingest_transfer_half(
@@ -1273,24 +1037,11 @@ impl Copies {
                 panic!("{}: an evidence copy failed the device: {e}", me.slot);
             }
         }
-        for certificate in &self.certificates {
-            let outcome = apply_relationship_finalized(&certificate.body).await;
-            assert!(
-                matches!(
-                    outcome,
-                    RelationshipFinalizedOutcome::Applied
-                        | RelationshipFinalizedOutcome::AlreadyFinalized
-                ),
-                "{}: a certificate copy: {outcome:?}",
-                me.slot
-            );
-        }
     }
 }
 
 /// Reversed delivery order and copies: B, not A, syncs first in every round,
-/// so each device meets the other's transfer, acknowledgment and certificate
-/// in the other order. Before each sync the device's arrivals are kept, and
+/// so each device meets the other's transfer in the other order. Before each sync the device's arrivals are kept, and
 /// after it every copy kept so far is delivered to it again — mid-settlement,
 /// while its reconciliation is under way — and once more after the crossing
 /// settles, followed by two more rounds of syncs. Nothing moves twice: each
@@ -1310,7 +1061,7 @@ async fn crossing_sends_settle_in_the_reversed_order_and_their_copies_change_not
             kept.read(me, &p).await;
             let synced = me.sync().await;
             errors.push((me.slot, synced.errors));
-            kept.deliver_again(me).await;
+            kept.deliver_again(me);
         }
         if crossing_settled(&p, &rel) {
             break;
@@ -1324,12 +1075,7 @@ async fn crossing_sends_settle_in_the_reversed_order_and_their_copies_change_not
             "{}: the peer's transfer halves were read and kept",
             me.slot
         );
-        assert!(
-            !kept.certificates.is_empty(),
-            "{}: the peer's certificate was read and kept",
-            me.slot
-        );
-        kept.deliver_again(me).await;
+        kept.deliver_again(me);
     }
     for _ in 0..2 {
         let b_sync = p.b.sync().await;
@@ -1344,10 +1090,9 @@ async fn crossing_sends_settle_in_the_reversed_order_and_their_copies_change_not
     assert_crossing_settled(&p, &rel, before, (10, 7));
 }
 
-/// Lost acknowledgments: while B applies A's transfer, enough members' spools
-/// fail that B's acknowledgment reaches no quorum; while A applies B's, the
-/// same. Each acknowledgment is sent again once the members serve, and both
-/// sends settle.
+/// Members lost mid-settlement: while B applies A's transfer, enough members'
+/// spools fail that B's sync reaches no quorum; while A applies B's, the
+/// same. Once the members serve, both sends settle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn crossing_sends_settle_when_their_acknowledgments_are_lost_and_sent_again() {
@@ -1381,8 +1126,8 @@ async fn crossing_sends_settle_when_their_acknowledgments_are_lost_and_sent_agai
 }
 
 /// A restart during reconciliation: after B has applied A's transfer and
-/// before either send has finalized, B restarts — a new router over its own
-/// database — and the settlement goes on from what it holds.
+/// before A has applied B's, B restarts — a new router over its own database
+/// — and the settlement goes on from what it holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn crossing_sends_settle_across_a_restart_mid_reconciliation() {
@@ -1396,78 +1141,17 @@ async fn crossing_sends_settle_across_a_restart_mid_reconciliation() {
     assert!(b_sync.success, "{:?}", b_sync.errors);
     p.b.enter();
     assert_eq!(rows_for_relationship("canonical_apply_identity", &rel), 1);
+    p.a.enter();
     assert_eq!(
-        proposal_statuses(&rel),
-        vec![cdb::PROPOSAL_SUBMITTED.to_string()]
+        rows_for_relationship("canonical_apply_identity", &rel),
+        0,
+        "A has not applied B's transfer yet"
     );
 
     p.b.boot(&p.fleet).await;
     settle(&p, &rel, &p.a, &p.b).await;
     assert_crossing_settled(&p, &rel, before, (10, 7));
     generation(&p.a, &p.b, 5).await;
-}
-
-/// A tampered certificate of a crossing step releases nothing: once A has
-/// finalized its send, its certificate is read off the members before B's
-/// poll, and each field altered, then applied by hand on B — every one is
-/// refused and B still awaits A's finality. The certificate as A signed it
-/// then releases B, and both sends settle.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn a_tampered_certificate_of_a_crossing_step_releases_nothing() {
-    use prost::Message as _;
-    let p = Pair::boot(1_000, 1_000).await;
-    let rel = p.a.rel_key_with(&p.b);
-    let before = (p.a.era_balance(), p.b.era_balance());
-    crossed(&p, 10, 7).await;
-    let mut certificate = None;
-    for _ in 0..6 {
-        let a_sync = p.a.sync().await;
-        assert!(a_sync.success, "{:?}", a_sync.errors);
-        p.a.enter();
-        if proposal_statuses(&rel) == vec![cdb::PROPOSAL_FINALIZED.to_string()] {
-            certificate = crate::test_support::arrivals::arrivals_for(&p.b, &p.fleet)
-                .await
-                .certificates
-                .pop();
-            break;
-        }
-        let b_sync = p.b.sync().await;
-        assert!(b_sync.success, "{:?}", b_sync.errors);
-    }
-    let Some(certificate) = certificate else {
-        panic!("A never finalized its crossing send");
-    };
-    let good = dsm::types::proto::RelationshipFinalizedV1::decode(certificate.body.as_slice())
-        .expect("the certificate");
-    p.b.enter();
-    for field in 0..4 {
-        let mut forged = good.clone();
-        match field {
-            0 => forged.sender_child_tip_a[0] ^= 1,
-            1 => forged.recipient_parent_tip_b[0] ^= 1,
-            2 => forged.recipient_child_tip_b[0] ^= 1,
-            _ => forged.signature_a[0] ^= 1,
-        }
-        let out = crate::handlers::relationship_finalized::apply_relationship_finalized(
-            &forged.encode_to_vec(),
-        )
-        .await;
-        assert!(
-            matches!(
-                out,
-                crate::handlers::relationship_finalized::RelationshipFinalizedOutcome::Rejected(_)
-                    | crate::handlers::relationship_finalized::RelationshipFinalizedOutcome::NoJournal
-            ),
-            "field {field}: {out:?}"
-        );
-        assert!(
-            cdb::relationship_awaits_peer_finalization(&rel).expect("await"),
-            "field {field}: B still awaits A's finality"
-        );
-    }
-    settle(&p, &rel, &p.a, &p.b).await;
-    assert_crossing_settled(&p, &rel, before, (10, 7));
 }
 
 /// A send `device` froze for `rel` and could not deliver: its transfer
@@ -1587,7 +1271,7 @@ fn opened(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_second_transfer_from_the_same_parent_never_applies_beside_a_crossing() {
-    let mut p = Pair::boot(1_000, 1_000).await;
+    let p = Pair::boot(1_000, 1_000).await;
     let rel = p.a.rel_key_with(&p.b);
     let before = (p.a.era_balance(), p.b.era_balance());
     let mut copy = p.a.backed_up_into("A_COPY");
@@ -1599,15 +1283,16 @@ async fn a_second_transfer_from_the_same_parent_never_applies_beside_a_crossing(
     // transfer: its spools have failed, as A's had.
     copy.boot(&p.fleet).await;
     let members = crate::economic_fixtures::canonical_member_ids();
-    p.nodes.fail_spools(&members).await;
+    p.nodes.refuse_spool_writes(&members).await;
     // The copy's payment is staged and its admission held (DSM Amendment
-    // A45): the fleet is below quorum while it sends.
+    // A45): too few members take its admission's objects while it sends, so
+    // it never comes to read who holds the position.
     let down = crate::economic_fixtures::members_to_break_quorum();
-    p.nodes.take_down(&down).await;
+    p.nodes.refuse_object_writes(&down).await;
     let forked = copy.send(&p.b, 4).await;
     let fork = forged_send(&copy, &p.b);
-    p.nodes.bring_up(&down).await;
-    p.nodes.restore_spools(&members).await;
+    p.nodes.accept_object_writes(&down).await;
+    p.nodes.take_spool_writes(&members).await;
     // The copy's own admission finds the position held: its payment is
     // discarded, and the send's row says why.
     copy.enter();
@@ -1716,7 +1401,7 @@ async fn a_second_transfer_from_the_same_parent_never_applies_beside_a_crossing(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_lone_transfer_half_from_a_copy_holds_nothing() {
-    let mut p = Pair::boot(1_000, 1_000).await;
+    let p = Pair::boot(1_000, 1_000).await;
     let rel = p.a.rel_key_with(&p.b);
     let before = (p.a.era_balance(), p.b.era_balance());
     let mut copy = p.a.backed_up_into("A_COPY");
@@ -1725,15 +1410,16 @@ async fn a_lone_transfer_half_from_a_copy_holds_nothing() {
     assert!(a_sync.success, "{:?}", a_sync.errors);
     copy.boot(&p.fleet).await;
     let members = crate::economic_fixtures::canonical_member_ids();
-    p.nodes.fail_spools(&members).await;
+    p.nodes.refuse_spool_writes(&members).await;
     // The copy's payment is staged and its admission held (DSM Amendment
-    // A45): the fleet is below quorum while it sends.
+    // A45): too few members take its admission's objects while it sends, so
+    // it never comes to read who holds the position.
     let down = crate::economic_fixtures::members_to_break_quorum();
-    p.nodes.take_down(&down).await;
+    p.nodes.refuse_object_writes(&down).await;
     let forked = copy.send(&p.b, 4).await;
     let fork = forged_send(&copy, &p.b);
-    p.nodes.bring_up(&down).await;
-    p.nodes.restore_spools(&members).await;
+    p.nodes.accept_object_writes(&down).await;
+    p.nodes.take_spool_writes(&members).await;
     // The copy's own admission finds the position held: its payment is
     // discarded, and the send's row says why.
     copy.enter();
@@ -1796,4 +1482,3 @@ async fn a_lone_transfer_half_from_a_copy_holds_nothing() {
 
 mod held_admissions;
 mod many_devices;
-mod model_correspondence;

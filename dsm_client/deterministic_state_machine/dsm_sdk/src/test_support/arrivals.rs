@@ -6,9 +6,7 @@
 //! real send, and derive hostile arrivals from them.
 
 use crate::economic_fixtures::FleetGuard;
-use crate::sdk::b0x_sdk::{
-    B0xEntry, B0xSDK, CountersignDelta, EvidenceArtifact, RelationshipFinalizedMessage,
-};
+use crate::sdk::b0x_sdk::{B0xEntry, B0xSDK, CountersignDelta, EvidenceArtifact};
 use crate::storage::client_db;
 use crate::test_support::two_device::TestDevice;
 
@@ -20,10 +18,9 @@ pub struct Arrived {
     /// Evidence copies with the id the spool holds each by, and the route it
     /// was read from.
     pub evidence: Vec<(EvidenceArtifact, String)>,
-    /// Recipients' countersign deltas for this device's sends.
+    /// Recipients' countersign deltas for this device's sends: those their
+    /// payments name, and those spooled on their own.
     pub deltas: Vec<CountersignDelta>,
-    /// Senders' finality certificates for transitions this device accepted.
-    pub certificates: Vec<RelationshipFinalizedMessage>,
 }
 
 /// Read `device`'s inbox on `fleet` the way its poll does — every rotated
@@ -41,7 +38,6 @@ pub async fn arrivals_for(device: &TestDevice, fleet: &FleetGuard) -> Arrived {
         transfers: Vec::new(),
         evidence: Vec::new(),
         deltas: Vec::new(),
-        certificates: Vec::new(),
     };
     for tagged in crate::handlers::app_router_impl::collect_tagged_inbox_addresses(
         device.genesis,
@@ -61,12 +57,12 @@ pub async fn arrivals_for(device: &TestDevice, fleet: &FleetGuard) -> Arrived {
         );
         arrived.transfers.extend(outcome.entries);
         for artifact in b0x.take_evidence_artifacts() {
+            arrived.deltas.extend(
+                crate::sdk::payment_adjacency::read_named(&artifact.evidence.adjacency_addrs).await,
+            );
             arrived.evidence.push((artifact, tagged.address.clone()));
         }
         arrived.deltas.extend(b0x.take_countersign_deltas());
-        arrived
-            .certificates
-            .extend(b0x.take_relationship_finalized());
     }
     arrived
 }

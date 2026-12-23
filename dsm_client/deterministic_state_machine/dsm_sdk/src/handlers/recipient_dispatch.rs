@@ -117,6 +117,9 @@ pub enum ReceiptRecognition {
     Accepted,
     /// A receipt verified now.
     Verified(Box<RecognizedReceipt>),
+    /// Its key cannot be judged yet: it follows a step of its signer's that
+    /// this device has not taken in.
+    Waits(String),
     /// Why the half is not a receipt this device can take.
     NotRecognized(String),
 }
@@ -132,11 +135,12 @@ pub enum Ingested {
     /// its content: the id it was read under is not the object's, and is
     /// never consumed for it.
     Decided,
-    /// Not checked: the contact it names already holds
+    /// Not judged: the contact it names already holds
     /// `MAX_UNBOUND_PER_SENDER` unbound staged objects of its kind here, and
-    /// this copy is of none of them (SA-100). Nothing is staged or recorded;
-    /// the copy stays on the spool, and is taken once that backlog binds or
-    /// is decided.
+    /// this copy is of none of them (SA-100), or it follows a step of that
+    /// contact's not taken in here yet. Nothing is staged or recorded; the
+    /// copy stays on the spool, and is taken once that backlog binds or is
+    /// decided, or that step is taken.
     Held(String),
     /// Not recognized. Nothing is recorded about it.
     NotRecognized(String),
@@ -167,7 +171,7 @@ pub struct IngestOutcome {
 }
 
 impl IngestOutcome {
-    fn only(ingested: Ingested) -> Self {
+    pub(crate) fn only(ingested: Ingested) -> Self {
         Self {
             ingested,
             unreadable_candidates: Vec::new(),
@@ -527,6 +531,18 @@ fn verify_candidate_receipt(
     // verify
     if let Err(e) = super::storage_routes::verify_inbound_receipt_sig_a(&receipt, &commitment, &ak)?
     {
+        let taken = recipient_staging::step_decided(&relationship_key, &receipt.parent_tip)
+            .map_err(|e| format!("reading the canonical apply identities: {e}"))?;
+        if !taken {
+            if let Some(why) = super::storage_routes::waits_for_an_earlier_step(
+                &relationship_key,
+                &receipt.devid_b,
+                &receipt.devid_a,
+                &receipt.parent_tip,
+            )? {
+                return Ok(ReceiptRecognition::Waits(why));
+            }
+        }
         return Ok(NotRecognized(format!(
             "the receipt's sig_a chain does not verify: {e}"
         )));
@@ -730,6 +746,7 @@ pub fn ingest_evidence_half(
     let recognized = match verify_candidate_receipt(candidate, full_receipt_bytes)? {
         ReceiptRecognition::Verified(r) => *r,
         ReceiptRecognition::Accepted => return Ok(IngestOutcome::only(Ingested::Decided)),
+        ReceiptRecognition::Waits(why) => return Ok(IngestOutcome::only(Ingested::Held(why))),
         ReceiptRecognition::NotRecognized(why) => {
             return Ok(IngestOutcome::only(Ingested::NotRecognized(why)))
         }
@@ -808,6 +825,7 @@ pub fn classify_stale_receipt_copy(full_receipt_bytes: &[u8]) -> Result<StaleCop
     let recognized = match recognize_receipt(full_receipt_bytes)? {
         ReceiptRecognition::Verified(r) => r,
         ReceiptRecognition::Accepted => return Ok(StaleCopy::Decided),
+        ReceiptRecognition::Waits(_) => return Ok(StaleCopy::Undecided),
         ReceiptRecognition::NotRecognized(why) => return Ok(StaleCopy::NotRecognized(why)),
     };
     let decided = recipient_staging::step_decided(
@@ -842,12 +860,20 @@ mod tests {
     /// A sends B 10; B has not polled. The transfer as B's poll reads it,
     /// with B entered.
     async fn sent() -> (Pair, OneTransfer) {
+        let (p, one, _) = sent_from().await;
+        (p, one)
+    }
+
+    /// As [`sent`], with A's chain head secret as it stood before the send:
+    /// the key that certifies the payment's step. A's head moves on with it.
+    async fn sent_from() -> (Pair, OneTransfer, Vec<u8>) {
         let p = Pair::boot(100, 0).await;
+        let head = p.a.chain_head_sk(&p.b);
         let sent = p.a.send(&p.b, 10).await;
         assert!(sent.success, "{:?}", sent.error_message);
         let one = the_one_transfer(&p.b, &p.fleet).await;
         p.b.enter();
-        (p, one)
+        (p, one, head)
     }
 
     /// A member that holds `bytes` on `route` of its own accord: written into
@@ -1474,7 +1500,7 @@ mod tests {
         use dsm::types::receipt_types::{
             compute_receipt_challenge_response_target, ReceiptLeaf, ReceiptWrite,
         };
-        let (p, one) = sent().await;
+        let (p, one, a_head) = sent_from().await;
         let op = match recognize_transfer(&one.transfer_bytes, &one.header_sender)
             .expect("recognition")
         {
@@ -1493,7 +1519,6 @@ mod tests {
         // by A's chain head on the relationship (after the ESTABLISH step,
         // never its AK: DSM Amendment A33), answering the commitment bound to
         // itself.
-        let a_head = p.a.chain_head_sk(&p.b);
         p.b.enter();
         let signed_by_a = |mut r: StitchedReceiptV2| -> Vec<u8> {
             let commitment = r.compute_commitment().expect("the commitment");
@@ -1904,7 +1929,7 @@ mod tests {
         use crate::test_support::receipts::Party;
         use dsm::types::receipt_types::compute_receipt_challenge_response_target;
         let cap = recipient_staging::MAX_UNBOUND_PER_SENDER;
-        let (p, one) = sent().await;
+        let (p, one, a_head) = sent_from().await;
         let tip = a_view_of_b(&p);
         let extra = 3;
         let mut transfers = Vec::new();
@@ -1956,7 +1981,6 @@ mod tests {
         let (a, b) = (Party::from_seed(0x0A), Party::from_seed(0x0B));
         // A's step is certified by A's chain head, not its AK, after the
         // ESTABLISH step (DSM Amendment A33).
-        let a_head = p.a.chain_head_sk(&p.b);
         p.b.enter();
         let signed_by_a = |mut r: StitchedReceiptV2| -> Vec<u8> {
             let commitment = r.compute_commitment().expect("the commitment");
@@ -2430,22 +2454,35 @@ mod tests {
         );
         digest.update(&body);
         // The class's envelope as its production builder lays it out, with
-        // the junk in its object's place; another class differs only in the
+        // the junk as its invoke's object; another class differs only in the
         // method its invoke names.
-        let built = crate::sdk::b0x_sdk::B0xSDK::build_relationship_finalized_envelope(
-            &from.device_id,
-            &from.genesis,
-            &body,
-            digest.finalize().as_bytes(),
+        let enc = crate::util::text_id::encode_base32_crockford;
+        let built = crate::sdk::b0x_sdk::B0xSDK::evidence_envelope_of(
+            &enc(&from.device_id),
+            &enc(&to.device_id),
+            &enc(&to.genesis),
             &id,
+            &dsm::crypto::spool_address::ArtifactRole::EvidenceA.content_digest(&body),
+            &body,
+            &[],
         )
         .expect("a class envelope");
         let mut inner =
             pb::Envelope::decode(built.bytes.as_slice()).expect("the built envelope decodes");
+        // Every reply class heads its envelope with its writer's own genesis.
+        if let Some(headers) = &mut inner.headers {
+            headers.genesis_hash = from.genesis.to_vec();
+        }
         if let Some(pb::envelope::Payload::UniversalTx(tx)) = &mut inner.payload {
             for op in &mut tx.ops {
+                op.op_id = Some(pb::Hash32 {
+                    v: digest.finalize().as_bytes().to_vec(),
+                });
                 if let Some(pb::universal_op::Kind::Invoke(invoke)) = &mut op.kind {
                     invoke.method = method.to_string();
+                    if let Some(args) = &mut invoke.args {
+                        args.body = body.clone();
+                    }
                 }
             }
         }
@@ -2481,40 +2518,6 @@ mod tests {
             .await
             .expect("the copy reaches the members");
         (route, id, copy_key)
-    }
-
-    /// Pre-audit item 11, MR-DSM-0332: bytes under the finality-certificate
-    /// class that are not a certificate never will be one. A posts to B,
-    /// through its own spool client, an envelope of that class carrying junk.
-    /// B's first sync reads it and passes it over by its content, consuming
-    /// no id and reporting nothing; its next sync does not take it up again.
-    ///
-    /// MUTATION CONTROL: reporting a certificate that does not decode and
-    /// leaving it, as the poll did, turns this red: every sync reports it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial]
-    async fn junk_under_the_finality_certificate_class_is_passed_over_once_read() {
-        let p = Pair::boot(0, 0).await;
-        let (route, id, copy_key) = posted_under_a_class(
-            &p,
-            &p.a,
-            &p.b,
-            crate::sdk::b0x_sdk::RELATIONSHIP_FINALIZED_METHOD,
-            b"not a certificate".to_vec(),
-            0x6C,
-        )
-        .await;
-        clean(&p.b.sync().await);
-        p.b.enter();
-        assert!(
-            client_db::b0x_consumed::is_passed_over(&route, &copy_key).expect("passed over"),
-            "passed over by its content"
-        );
-        assert!(
-            !client_db::b0x_consumed::is_consumed(&route, &id).expect("consumed"),
-            "its id consumed nothing"
-        );
-        clean(&p.b.sync().await);
     }
 
     /// Pre-audit item 11, MR-DSM-0332: bytes under the countersign-delta class

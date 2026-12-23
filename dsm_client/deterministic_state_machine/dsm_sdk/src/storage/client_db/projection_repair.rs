@@ -268,7 +268,7 @@ pub fn reconcile_projections_with_head(
 /// accepted transition's projection_parent while `local_bilateral_chain_tip`
 /// correctly advanced to its projection_target (8XK's residue). A send from the
 /// stale `chain_tip` then fails the gate's "would overwrite a divergent local
-/// bilateral chain tip" check. `finalize_on_acceptance_atomically` prevents this
+/// bilateral chain tip" check. `finalize_on_delivery_atomically` prevents this
 /// going forward; this heals PRE-EXISTING data.
 ///
 /// It converges ONLY when a FINALIZED proposal attests the exact

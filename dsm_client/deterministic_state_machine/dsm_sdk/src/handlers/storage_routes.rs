@@ -179,6 +179,53 @@ pub(crate) fn counterparty_ek_predecessor(
     )
 }
 
+/// Why the key of a step `counterparty` took from `parent` cannot be judged on
+/// this device yet, if it cannot. Each step's key is certified by the key of
+/// the step before it, so it is checked against the head this device holds for
+/// the counterparty, and only a step from that head can be: one from another
+/// head follows a step not taken in here yet, and one read while the last
+/// step's acceptance is still being completed meets a key head that has not
+/// moved past it. A sender is final at delivery and does not wait, so its next
+/// steps can be read together with the one they follow (owner, 2026-12-21:
+/// "Missing evidence means pending, not invalid.").
+pub(crate) fn waits_for_an_earlier_step(
+    rel_key: &[u8; 32],
+    this_device: &[u8; 32],
+    counterparty: &[u8; 32],
+    parent: &[u8; 32],
+) -> Result<Option<String>, String> {
+    let (resync, _epoch) = crate::storage::client_db::cert_resync_status(rel_key)
+        .map_err(|e| format!("the relationship's key restart state is unreadable: {e}"))?;
+    if resync != crate::storage::client_db::RESYNC_CLEAR {
+        return Ok(Some(
+            "this device lost its record of the counterparty's keys and is restarting them"
+                .to_string(),
+        ));
+    }
+    let pinned = match crate::storage::client_db::pinned_counterparty_a_head(rel_key)
+        .map_err(|e| format!("the counterparty's pinned head is unreadable: {e}"))?
+    {
+        Some(pinned) => pinned,
+        // No row is a fresh relationship: its one tip both sides derive.
+        None => dsm::core::bilateral_transaction_manager::initial_chain_tip_from_device_ids(
+            this_device,
+            counterparty,
+        ),
+    };
+    if pinned != *parent {
+        return Ok(Some(format!(
+            "it steps from {}.., and this device has taken the counterparty's steps up to {}..",
+            crate::util::text_id::encode_base32_crockford(&parent[..4]),
+            crate::util::text_id::encode_base32_crockford(&pinned[..4]),
+        )));
+    }
+    let completing = crate::storage::client_db::get_incomplete_acceptance_journals()
+        .map_err(|e| format!("the acceptance journal is unreadable: {e}"))?
+        .iter()
+        .any(|journal| journal.relationship_key == *rel_key);
+    Ok(completing.then(|| "the step before it is still being completed here".to_string()))
+}
+
 /// What one B-side countersign delta did on the sender. Every arm is a
 /// distinct, testable fact — "nothing changed" is never the whole answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,8 +235,8 @@ pub(crate) enum CountersignOutcome {
     WireRejected(String),
     /// No proposal for that commitment — not ours; nothing written.
     NoProposal,
-    /// Already finalized — idempotent no-op.
-    AlreadyFinalized,
+    /// Already recorded — idempotent no-op.
+    AlreadyRecorded,
     /// The proposal has NO frozen evidence_a row. On a clean install this
     /// cannot happen (the artifact commits with the proposal); it is an
     /// invariant violation, not a transient, and the step cannot finalize.
@@ -204,21 +251,26 @@ pub(crate) enum CountersignOutcome {
     Unverifiable(String),
     /// The reconstructed receipt failed the acceptance verifier; parked.
     Rejected(String),
-    /// Verified and finalized atomically.
-    Finalized,
-    /// Verified, but the atomic commit failed; retried on the next poll.
-    FinalizeFailed(String),
+    /// It cannot be judged yet: the recipient's step it accepts with follows
+    /// one this device has not taken in. Nothing written; read again.
+    Waits(String),
+    /// Verified, and the recipient's heads recorded atomically.
+    Recorded,
+    /// Verified, but the atomic commit failed; read again on the next poll.
+    RecordFailed(String),
 }
 
-/// Sender-side finalization from an ADR 0003 B-side countersign delta.
+/// The recipient's ADR 0003 B-side countersign delta, taken in whenever it
+/// arrives. It finalizes nothing: the send was final when it reached the
+/// recipient's inbox. It tells this device the recipient's EK and canonical
+/// heads, which it needs only to check the recipient's NEXT step to it.
 ///
 /// The recipient never ships the whole countersigned receipt (218 KB, over the
 /// node cap). It ships `ReceiptCountersignB`; this overlays it onto the A-side
-/// receipt the sender froze at send time and runs Core's acceptance verifier
-/// and the UNCHANGED atomic finalization. That reconstruction is the
-/// load-bearing binding — B material is only ever judged against the A side the
-/// sender itself authored.
-async fn finalize_from_countersign_delta(
+/// receipt the sender froze at send time and runs Core's acceptance verifier.
+/// That reconstruction is the load-bearing binding — B material is only ever
+/// judged against the A side the sender itself authored.
+pub(crate) async fn finalize_from_countersign_delta(
     delta: &crate::sdk::b0x_sdk::CountersignDelta,
 ) -> CountersignOutcome {
     use crate::handlers::online_finalize::{
@@ -226,9 +278,7 @@ async fn finalize_from_countersign_delta(
     };
     use crate::storage::client_db::sender_outbox::SenderOutboxArtifact;
     use dsm::crypto::spool_address::ArtifactRole;
-    use crate::storage::client_db::sender_proposal::{
-        get_sender_proposal_by_commitment, PROPOSAL_FINALIZED,
-    };
+    use crate::storage::client_db::sender_proposal::get_sender_proposal_by_commitment;
 
     let wire = match dsm::types::receipt_types::decode_receipt_countersign_b_wire(&delta.body) {
         Ok(w) => w,
@@ -265,11 +315,26 @@ async fn finalize_from_countersign_delta(
         }
     };
 
-    if proposal.status == PROPOSAL_FINALIZED {
-        log::info!(
-            "[storage.sync] ADR 0003 countersign delta {short}.. already finalized — idempotent no-op"
-        );
-        return CountersignOutcome::AlreadyFinalized;
+    match crate::storage::client_db::load_sender_outbox_artifacts(
+        &proposal.relationship_key,
+        &proposal.canonical_parent,
+        &proposal.nonce_hash,
+    ) {
+        Ok(artifacts)
+            if artifacts
+                .iter()
+                .any(|a| a.role == ArtifactRole::CountersignB) =>
+        {
+            log::info!(
+                "[storage.sync] ADR 0003 countersign delta {short}.. already recorded — \
+                 idempotent no-op"
+            );
+            return CountersignOutcome::AlreadyRecorded;
+        }
+        Ok(_) => {}
+        Err(e) => {
+            return CountersignOutcome::Unverifiable(format!("artifact lookup: {e}"));
+        }
     }
 
     let retained = match load_retained_evidence_a(&proposal) {
@@ -342,13 +407,24 @@ async fn finalize_from_countersign_delta(
     // The recipient's chain as this device holds it: its EK head, or at the
     // relationship's first step its AK. A head that could not be read is no
     // verdict; the delta is read again.
-    let expected_prev_pk_b = match counterparty_ek_predecessor(
-        &dsm::core::bilateral_transaction_manager::compute_smt_key(
-            &self_device_id,
-            &proposal.counterparty_device_id,
-        ),
-        &recipient_ak_pk,
+    //
+    // A step this device already recorded in the recipient's chain is checked
+    // against the key before it there, not the head: a key restart takes in
+    // the recipient's steps up to its latest, and their acceptances follow.
+    let recorded_b = match crate::storage::client_db::economic_lineage::recorded_ek_step(
+        &proposal.relationship_key,
+        &proposal.counterparty_device_id,
+        &bound.receipt.ek_pk_b,
     ) {
+        Ok(recorded) => recorded,
+        Err(e) => return CountersignOutcome::Unverifiable(format!("ek step chain (B): {e}")),
+    };
+    let predecessor = match &recorded_b {
+        Some((_, Some(before))) => Ok(before.clone()),
+        Some((_, None)) => Ok(recipient_ak_pk.clone()),
+        None => counterparty_ek_predecessor(&proposal.relationship_key, &recipient_ak_pk),
+    };
+    let expected_prev_pk_b = match predecessor {
         Ok(key) => key,
         Err(e) => {
             log::error!(
@@ -383,6 +459,16 @@ async fn finalize_from_countersign_delta(
             // credited the transfer, so nothing is un-spent or reverted; the step
             // is simply marked as awaiting a VALID replacement artifact for the
             // same commitment, which can still finalize it.
+            match waits_for_an_earlier_step(
+                &proposal.relationship_key,
+                &self_device_id,
+                &proposal.counterparty_device_id,
+                &bound.b_parent_tip,
+            ) {
+                Ok(Some(why)) => return CountersignOutcome::Waits(why),
+                Ok(None) => {}
+                Err(e) => return CountersignOutcome::Unverifiable(e),
+            }
             log_refused_artifact(&short, &reason);
             return CountersignOutcome::Rejected(reason);
         }
@@ -394,145 +480,10 @@ async fn finalize_from_countersign_delta(
         }
     }
 
-    // ====================================================================
-    // THE RELEASE GATE (3.5b PR4). `sig_b` above is acceptance PROVENANCE —
-    // it is published inside the recipient's admission evidence before
-    // ECON_ADMITTED and proves acceptance, not admission. Finalization
-    // authority is the recipient-signed RecipientEconomicReleaseV1, bound to
-    // this exact commitment and recipient identity, and then checked
-    // INDEPENDENTLY against the recipient's registered economic root — a
-    // hostile recipient's private "admitted" flag is never trusted.
-    // ====================================================================
-    // A relationship's lifecycle step (Amendment A33) moves no value: its
-    // countersignature carries no release, and finalizes on the signature
-    // alone. A transfer's never does.
-    if proposal.is_lifecycle_step() {
-        if !wire.recipient_economic_release_addr.is_empty() {
-            let reason = "countersign delta of a relationship step carries a release".to_string();
-            log_refused_artifact(&short, &reason);
-            return CountersignOutcome::Rejected(reason);
-        }
-    } else if wire.recipient_economic_release_addr.is_empty() {
-        let reason = "countersign delta carries no recipient economic release — bare sig_b \
-                      cannot finalize the sender"
-            .to_string();
-        log_refused_artifact(&short, &reason);
-        return CountersignOutcome::Rejected(reason);
-    }
-    if !proposal.is_lifecycle_step() {
-        let Ok(release_addr) =
-            <[u8; 32]>::try_from(wire.recipient_economic_release_addr.as_slice())
-        else {
-            let reason = "recipient economic release addr is not 32 bytes".to_string();
-            log_refused_artifact(&short, &reason);
-            return CountersignOutcome::Rejected(reason);
-        };
-        // Fetch the exact release bytes by content address (re-hash verified by
-        // the fetch boundary). Not-yet-published is an outage shape, not an
-        // attack: the recipient's post-admit publish may still be in flight.
-        let set = match crate::sdk::economic_admission_flow::committed_network_id()
-            .and_then(|network| crate::sdk::storage_set::canonical_set(&network))
-        {
-            Ok(set) => set,
-            Err(e) => {
-                return CountersignOutcome::Unverifiable(format!("no pinned storage set: {e}"))
-            }
-        };
-        let release_bytes = match crate::sdk::storage_io::fetch_immutable(
-            &set,
-            dsm::common::domain_tags::TAG_DSM_RECIPIENT_ECONOMIC_RELEASE,
-            &release_addr,
-        )
-        .await
-        {
-            Ok(Some(b)) => b,
-            Ok(None) => {
-                log::warn!(
-                    "[storage.sync] ADR 0003 countersign delta {short}..: release object not yet \
-                 fetchable — finalize deferred"
-                );
-                return CountersignOutcome::Unverifiable("release object not yet fetchable".into());
-            }
-            Err(e) => {
-                log::warn!(
-                    "[storage.sync] ADR 0003 countersign delta {short}..: release fetch failed \
-                 ({e}) — finalize deferred"
-                );
-                return CountersignOutcome::Unverifiable(format!("release fetch: {e}"));
-            }
-        };
-        let release = match dsm::economic::release::verify_recipient_economic_release(
-            &release_bytes,
-            &recipient_ak_pk,
-        ) {
-            Ok(f) => f,
-            Err(e) => {
-                let reason = format!("recipient economic release refused: {e}");
-                log_refused_artifact(&short, &reason);
-                return CountersignOutcome::Rejected(reason);
-            }
-        };
-        if release.receipt_commitment != commitment
-            || release.recipient_devid != proposal.counterparty_device_id
-        {
-            let reason =
-                "recipient economic release is bound to a different transition or recipient"
-                    .to_string();
-            log_refused_artifact(&short, &reason);
-            return CountersignOutcome::Rejected(reason);
-        }
-        // The release's genesis must be the PINNED contact identity — otherwise a
-        // hostile recipient could point the register check at an accomplice's
-        // cell under a different genesis.
-        match crate::storage::client_db::get_contact_by_device_id(&proposal.counterparty_device_id)
-        {
-            Ok(Some(c)) if c.genesis_hash.as_slice() == release.recipient_genesis.as_slice() => {}
-            Ok(Some(..)) | Ok(None) => {
-                let reason =
-                    "recipient economic release names a genesis that is not the pinned contact's"
-                        .to_string();
-                log_refused_artifact(&short, &reason);
-                return CountersignOutcome::Rejected(reason);
-            }
-            Err(e) => {
-                return CountersignOutcome::Unverifiable(format!("contact lookup failed: {e}"));
-            }
-        }
-        match crate::sdk::economic_admission_flow::verify_release_against_register(&release).await {
-            Ok(()) => {}
-            Err(crate::sdk::economic_admission_flow::ReleaseRegisterCheck::Unavailable(m)) => {
-                // An outage is never an attack: gate retained, retried next poll.
-                log::warn!(
-                    "[storage.sync] ADR 0003 countersign delta {short}..: release register read \
-                 unavailable ({m}) — finalize deferred"
-                );
-                return CountersignOutcome::Unverifiable(format!("release register read: {m}"));
-            }
-            Err(crate::sdk::economic_admission_flow::ReleaseRegisterCheck::Mismatch(m)) => {
-                let reason = format!("release does not match the registered economic root: {m}");
-                log_refused_artifact(&short, &reason);
-                return CountersignOutcome::Rejected(reason);
-            }
-        }
-    }
-
-    // ====================================================================
-    // DEFECT 1 — ONE ATOMIC FINALIZATION.
-    //
-    // Verified. Everything this acceptance proof authorises now commits in a
-    // SINGLE transaction: projection tip advance, Local EK-head promotion,
-    // Counterparty EK-head advance, proposal finalization, gate release, the
-    // outbox moving to `gc_pending`, and the delta persisted as the sender's
-    // countersign_b artifact.
-    //
-    // The previous code finalized the proposal and deleted the gate HERE, and
-    // left the tip advance and head promotion to the §5.4 ACK sweep — which
-    // iterates the very gate this had just deleted, making them unreachable.
-    // That is why every SECOND transfer on a relationship failed ("divergent
-    // local bilateral chain tip") and re-chained from the root AK
-    // (`used_root_ak=true`). Splitting this sequence is the defect, so it is
-    // not split.
-    // ====================================================================
+    // Verified. What it records is the recipient's own heads, in ONE
+    // transaction: its EK head, its canonical head, the delta as the
+    // countersign_b artifact, and both signers' EK steps. The sender's own
+    // finality was decided when the send reached the recipient's inbox.
     let expected_counterparty_head = match crate::storage::client_db::load_cert_chain_head_pubkey(
         &proposal.relationship_key,
         crate::storage::client_db::CertChainSide::Counterparty,
@@ -543,7 +494,7 @@ async fn finalize_from_countersign_delta(
                 "[storage.sync] §16.6 could not read counterparty head for {short}.. — \
                  refusing to finalize (retry from the durable outbox): {e}"
             );
-            return CountersignOutcome::FinalizeFailed(format!("counterparty head read: {e}"));
+            return CountersignOutcome::RecordFailed(format!("counterparty head read: {e}"));
         }
     };
 
@@ -575,7 +526,7 @@ async fn finalize_from_countersign_delta(
                 "[storage.sync] §16.6 could not read the peer canonical head for {short}.. — \
                  refusing to finalize (retry from the durable outbox): {e}"
             );
-            return CountersignOutcome::FinalizeFailed(format!("peer canonical head read: {e}"));
+            return CountersignOutcome::RecordFailed(format!("peer canonical head read: {e}"));
         }
     }
 
@@ -591,32 +542,6 @@ async fn finalize_from_countersign_delta(
         routing_address: None,
     };
 
-    // ====================================================================
-    // FINALITY CERTIFICATE (finality barrier). Built and signed HERE, before
-    // the finalize transaction, with the PENDING A per-step EK for this
-    // commitment — the key the recipient chained `ek_pk_a` for and will verify
-    // under (its journal's `new_counterparty_a_head`). The transaction below
-    // promotes and deletes that pending row, so the signer must be read first.
-    // The exact envelope bytes are frozen with their own route (the recipient's,
-    // at the projection target it converged to); the checkpoint sweep replays
-    // them until quorum, and only THEN is the sender's gate released.
-    // ====================================================================
-    let finalized_artifact = match build_relationship_finalized_artifact(
-        &proposal,
-        &self_device_id,
-        bound.b_pair(),
-        &receipt.ek_pk_a,
-    ) {
-        Ok(a) => a,
-        Err(e) => {
-            log::error!(
-                "[storage.sync] finality certificate for {short}.. could not be built — \
-                 refusing to finalize (retry from the durable outbox): {e}"
-            );
-            return CountersignOutcome::FinalizeFailed(format!("finality certificate: {e}"));
-        }
-    };
-
     // Both signers' EK step objects for THIS step (3.5b PR4) — byte-identical
     // to the recipient's derivation (same deterministic inputs), so both
     // devices' tracking tables converge on the same content addresses. The
@@ -630,7 +555,7 @@ async fn finalize_from_countersign_delta(
         ) {
             Ok(v) => v.map(|(_, addr, _)| addr),
             Err(e) => {
-                return CountersignOutcome::FinalizeFailed(format!("ek step chain (A): {e}"));
+                return CountersignOutcome::RecordFailed(format!("ek step chain (A): {e}"));
             }
         };
         let b_prior = match crate::storage::client_db::economic_lineage::latest_ek_step(
@@ -639,7 +564,7 @@ async fn finalize_from_countersign_delta(
         ) {
             Ok(v) => v.map(|(_, addr, _)| addr),
             Err(e) => {
-                return CountersignOutcome::FinalizeFailed(format!("ek step chain (B): {e}"));
+                return CountersignOutcome::RecordFailed(format!("ek step chain (B): {e}"));
             }
         };
         let a_step_bytes = dsm::types::proto::EkCertStepV1 {
@@ -673,7 +598,7 @@ async fn finalize_from_countersign_delta(
             Ok(Some(addr)) => addr,
             Ok(None) => dsm::economic::peer_acceptance::ek_cert_step_addr(&a_step_bytes),
             Err(e) => {
-                return CountersignOutcome::FinalizeFailed(format!("ek step chain (A): {e}"));
+                return CountersignOutcome::RecordFailed(format!("ek step chain (A): {e}"));
             }
         };
         vec![
@@ -685,37 +610,37 @@ async fn finalize_from_countersign_delta(
             ),
             (
                 proposal.counterparty_device_id,
-                dsm::economic::peer_acceptance::ek_cert_step_addr(&b_step_bytes),
+                match &recorded_b {
+                    Some((addr, _)) => *addr,
+                    None => dsm::economic::peer_acceptance::ek_cert_step_addr(&b_step_bytes),
+                },
                 receipt.ek_pk_b.clone(),
                 b_step_bytes,
             ),
         ]
     };
 
-    match crate::storage::client_db::finalize_on_acceptance_atomically(
-        &crate::storage::client_db::AcceptanceFinalization {
+    match crate::storage::client_db::record_countersign_atomically(
+        &crate::storage::client_db::CountersignRecord {
             relationship_key: &proposal.relationship_key,
-            canonical_parent: &proposal.canonical_parent,
-            proposal_nonce: &proposal.nonce_hash,
-            commitment: &proposal.commitment,
             counterparty_device_id: &proposal.counterparty_device_id,
-            projection_parent: &proposal.projection_parent,
-            projection_target: &proposal.projection_target,
+            commitment: &proposal.commitment,
             expected_counterparty_head: expected_counterparty_head.as_deref(),
-            new_counterparty_head: &receipt.ek_pk_b,
+            // A step recorded already is behind the head or at it: the head stays.
+            new_counterparty_head: match (&recorded_b, &expected_counterparty_head) {
+                (Some(_), Some(head)) => head,
+                _ => &receipt.ek_pk_b,
+            },
             peer_pair: bound.b_pair(),
             genesis_seed,
             countersign_b: &countersign_artifact,
-            finalized: &finalized_artifact,
             ek_steps: &ek_steps,
         },
     ) {
         Ok(()) => {
             log::info!(
-                "[storage.sync] §16.6 FINALIZED atomically on acceptance proof: \
-                 commitment={short}.. tx={} (tip advanced, both cert heads promoted, peer \
-                 head pinned, certificate frozen, outbox finalization_checkpoint_pending; \
-                 gate retained until the checkpoint reaches quorum)",
+                "[storage.sync] countersign recorded: commitment={short}.. tx={} (the \
+                 recipient's EK and canonical heads pinned for its next step)",
                 proposal.tx_id
             );
             // A relationship step's countersignature is the other side's
@@ -731,17 +656,14 @@ async fn finalize_from_countersign_delta(
                     );
                 }
             }
-            // The retired §5.4 sweep emitted this on tip advance; the tip now
-            // advances here, so the refresh belongs here.
-            emit_authoritative_wallet_refresh();
-            CountersignOutcome::Finalized
+            CountersignOutcome::Recorded
         }
         Err(e) => {
             log::error!(
-                "[storage.sync] §16.6 atomic finalization failed for {short}.. — NOTHING \
-                 committed, retries from the durable outbox row: {e}"
+                "[storage.sync] countersign record failed for {short}.. — nothing \
+                 committed, read again on the next sync: {e}"
             );
-            CountersignOutcome::FinalizeFailed(e.to_string())
+            CountersignOutcome::RecordFailed(e.to_string())
         }
     }
 }
@@ -756,372 +678,78 @@ fn log_refused_artifact(short: &str, reason: &str) {
     );
 }
 
-/// Build and sign the `RelationshipFinalizedV1` for a verified acceptance,
-/// frozen as an outbox artifact with its own route. PURE apart from DB reads:
-/// the pending A EK (signer), the recipient's genesis (route), the local
-/// genesis (envelope headers). Refuses if the pending EK's public key is not
-/// the `ek_pk_a` the recipient chained — that is the key it will verify under.
-fn build_relationship_finalized_artifact(
-    proposal: &crate::storage::client_db::sender_proposal::SenderOnlineProposal,
-    self_device_id: &[u8; 32],
-    b_pair: ([u8; 32], [u8; 32]),
-    receipt_ek_pk_a: &[u8],
-) -> Result<crate::storage::client_db::SenderOutboxArtifact, String> {
-    use crate::storage::client_db::sender_outbox::SenderOutboxArtifact;
-    use dsm::crypto::spool_address::ArtifactRole;
-    use prost::Message;
-
-    let wrap_key = crate::init::current_chain_head_at_rest_key()
-        .map_err(|e| format!("chain-head key unavailable (wallet locked?): {e}"))?;
-    let (ek_pk_a, ek_sk_a) = crate::storage::client_db::pending_local_head_signer(
-        &proposal.relationship_key,
-        &proposal.commitment,
-        &wrap_key,
-    )
-    .map_err(|e| format!("pending Local EK head read: {e}"))?
-    .ok_or_else(|| "no pending Local EK head for this commitment".to_string())?;
-    if ek_pk_a != receipt_ek_pk_a {
-        return Err(
-            "pending Local EK head is not the ek_pk_a the recipient chained — refusing to sign \
-             a certificate the recipient could not verify"
-                .to_string(),
-        );
-    }
-    let mut cert = dsm::types::proto::RelationshipFinalizedV1 {
-        relationship_key: proposal.relationship_key.to_vec(),
-        transition_commitment: proposal.commitment.to_vec(),
-        sender_device_id: self_device_id.to_vec(),
-        recipient_device_id: proposal.counterparty_device_id.to_vec(),
-        sender_child_tip_a: proposal.canonical_child.to_vec(),
-        recipient_parent_tip_b: b_pair.0.to_vec(),
-        recipient_child_tip_b: b_pair.1.to_vec(),
-        signature_a: Vec::new(),
-    };
-    let target = dsm::types::receipt_types::relationship_finalized_signing_target(&cert);
-    cert.signature_a = dsm::crypto::sphincs::sphincs_sign(&ek_sk_a, &target)
-        .map_err(|e| format!("certificate signing: {e}"))?;
-    let wire = cert.encode_to_vec();
-    // Self-check through the strict codec the recipient will apply.
-    dsm::types::receipt_types::decode_relationship_finalized_wire(&wire)
-        .map_err(|e| format!("certificate fails its own wire codec: {e}"))?;
-
-    let content_digest = ArtifactRole::RelationshipFinalized.content_digest(&wire);
-    let submission_id = dsm::crypto::spool_address::artifact_submission_id(&content_digest);
-
-    // Frozen route: the recipient polls at the tip it converged to — the
-    // proposal's projection target — under ITS genesis and device.
-    let recipient_genesis: [u8; 32] =
-        match crate::storage::client_db::get_contact_by_device_id(&proposal.counterparty_device_id)
-        {
-            Ok(Some(c)) => c
-                .genesis_hash
-                .as_slice()
-                .try_into()
-                .map_err(|_| "recipient contact genesis is not 32 bytes".to_string())?,
-            Ok(None) => return Err("no contact for the recipient".to_string()),
-            Err(e) => return Err(format!("recipient contact lookup: {e}")),
-        };
-    let route = crate::sdk::spool_write::counterparty_inbox_address(
-        &proposal.counterparty_device_id,
-        &recipient_genesis,
-        &proposal.projection_target,
-    )
-    .map_err(|e| format!("the certificate's route: {e}"))?;
-    let local_genesis: [u8; 32] = crate::sdk::app_state::AppState::get_genesis_hash()
-        .and_then(|g| <[u8; 32]>::try_from(g.as_slice()).ok())
-        .ok_or_else(|| "local genesis unavailable".to_string())?;
-    let built = crate::sdk::b0x_sdk::B0xSDK::build_relationship_finalized_envelope(
-        self_device_id,
-        &local_genesis,
-        &wire,
-        &content_digest,
-        &submission_id,
-    )
-    .map_err(|e| format!("certificate envelope: {e}"))?;
-    // DSM Amendment A7: the spool carries it sealed to the recipient, sealed
-    // once here and kept, so every delivery sends the same bytes.
-    crate::sdk::b0x_sdk::seal_for(
-        &proposal.counterparty_device_id,
-        &submission_id,
-        &built.bytes,
-    )
-    .map_err(|e| format!("certificate seal: {e}"))?;
-
-    Ok(SenderOutboxArtifact {
-        relationship_key: proposal.relationship_key,
-        canonical_parent: proposal.canonical_parent,
-        proposal_nonce: proposal.nonce_hash,
-        role: ArtifactRole::RelationshipFinalized,
-        submission_id,
-        envelope_bytes: built.bytes,
-        content_digest,
-        routing_address: Some(route),
-    })
-}
-
-/// Finality-barrier checkpoint sweep: replay every frozen
-/// `RelationshipFinalizedV1` whose outbox row is `finalization_checkpoint_pending`
-/// under its own frozen route and deterministic id until it reaches storage
-/// quorum, then — the ONE deleter — release the sender's gate and move the row
-/// to `gc_pending` in one transaction. Failure leaves the row for the next
-/// sweep; nothing is rebuilt.
-async fn deliver_pending_finalization_checkpoints(
+/// Deliver this device's held acceptance replies of one kind (`which`).
+///
+/// A relationship step's reply goes out from the sync sweep, addressed to the
+/// tip the step's sender polls (the projection parent captured at PREPARE). A
+/// payment's acceptance comes here only when such a reply follows it, and goes
+/// to that reply's tip, or before a request to restart this device's keys, and
+/// goes to that request's (`at_tip`); otherwise it rides this device's next
+/// step to that payer, by reference (`sdk::payment_adjacency`). Nothing about the payment waits on it (owner,
+/// 2026-12-21: "It doesn't need to be done to finalize or at all during the
+/// end of the current transaction. It's done at the beginning and the setup
+/// of the one coming up.").
+///
+/// The sender's identity comes from the STORED contact (genesis + device id),
+/// never from wire material. Returns how many were delivered; the first
+/// failure is returned as an error, the reply left unmarked for the next try.
+pub(crate) async fn deliver_acceptance_replies(
     storage_endpoints: &[String],
     core_sdk: std::sync::Arc<crate::sdk::core_sdk::CoreSDK>,
-) -> Result<u32, String> {
-    use crate::storage::client_db::{
-        finalization_checkpoint_pending_sender_outbox, get_sender_proposal_by_commitment,
-        load_sender_outbox_artifacts, release_gate_on_finalization_checkpoint_atomically,
-    };
-    use dsm::crypto::spool_address::ArtifactRole;
+    which: crate::storage::client_db::RepliesOf,
+    at_tip: Option<&[u8; 32]>,
+) -> Result<usize, String> {
+    use crate::storage::client_db::{mark_reply_submitted, pending_outbound_replies};
 
-    let rows = finalization_checkpoint_pending_sender_outbox().map_err(|e| e.to_string())?;
-    if rows.is_empty() {
+    let pending = pending_outbound_replies(which).map_err(|e| e.to_string())?;
+    if pending.is_empty() {
         return Ok(0);
     }
     let local_device_b32 = match crate::sdk::app_state::AppState::get_device_id() {
         Some(d) if d.len() == 32 => crate::util::text_id::encode_base32_crockford(&d),
-        _ => return Err("local device_id unavailable for the checkpoint sweep".to_string()),
+        _ => return Err("local device_id unavailable for reply delivery".to_string()),
     };
     let mut b0x =
         crate::sdk::b0x_sdk::B0xSDK::new(local_device_b32, core_sdk, storage_endpoints.to_vec())
-            .map_err(|e| format!("B0xSDK init: {e}"))?;
-    let retry = crate::sdk::b0x_sdk::B0xRetryConfig::default();
-
-    let mut released = 0u32;
-    for row in rows {
-        let artifacts = match load_sender_outbox_artifacts(
-            &row.relationship_key,
-            &row.canonical_parent,
-            &row.proposal_nonce,
-        ) {
-            Ok(a) => a,
-            Err(e) => {
-                log::warn!(
-                    "[storage.sync] checkpoint sweep: {} artifacts unreadable; retry next sweep: {e}",
-                    row.submission_id
-                );
-                continue;
-            }
-        };
-        let Some(checkpoint) = artifacts
-            .into_iter()
-            .find(|a| a.role == ArtifactRole::RelationshipFinalized)
-        else {
-            log::error!(
-                "[storage.sync] checkpoint sweep: {} is finalization_checkpoint_pending with NO \
-                 frozen certificate — invariant violated; leaving for inspection",
-                row.submission_id
-            );
-            continue;
-        };
-        let Some(route) = checkpoint.routing_address.as_deref() else {
-            log::error!(
-                "[storage.sync] checkpoint sweep: certificate {} has no frozen route — invariant \
-                 violated; leaving for inspection",
-                checkpoint.submission_id
-            );
-            continue;
-        };
-        let proposal = match get_sender_proposal_by_commitment(&row.commitment) {
-            Ok(Some(p)) => p,
-            Ok(None) => {
-                log::error!(
-                    "[storage.sync] checkpoint sweep: no proposal for {} — leaving for inspection",
-                    row.submission_id
-                );
-                continue;
-            }
-            Err(e) => {
-                log::warn!(
-                    "[storage.sync] checkpoint sweep: proposal lookup for {} failed; retry next \
-                     sweep: {e}",
-                    row.submission_id
-                );
-                continue;
-            }
-        };
-        match b0x
-            .submit_stored_envelope_with_retry(
-                &proposal.counterparty_device_id,
-                route,
-                &checkpoint.submission_id,
-                &retry,
-            )
-            .await
-        {
-            Ok(()) => {}
-            Err(e) => {
-                log::warn!(
-                    "[storage.sync] checkpoint sweep: certificate {} below quorum (will retry): {e}",
-                    checkpoint.submission_id
-                );
-                continue;
-            }
-        }
-        match release_gate_on_finalization_checkpoint_atomically(
-            &row.relationship_key,
-            &row.canonical_parent,
-            &row.proposal_nonce,
-            &proposal.counterparty_device_id,
-            &row.projection_parent,
-            &row.projection_target,
-        ) {
-            Ok(true) => {
-                released += 1;
-                log::info!(
-                    "[storage.sync] finality checkpoint {} at quorum — gate released, outbox gc_pending",
-                    checkpoint.submission_id
-                );
-                emit_authoritative_wallet_refresh();
-            }
-            Ok(false) => {}
-            Err(e) => log::error!(
-                "[storage.sync] checkpoint sweep: release after quorum FAILED for {}: {e}",
-                checkpoint.submission_id
-            ),
-        }
-    }
-    Ok(released)
-}
-
-/// reply-window delivery sweep.
-///
-/// Hands every durably-countersigned-but-undelivered acceptance receipt back to
-/// its original sender. Each reply is addressed to the tip the SENDER polls (the
-/// projection parent captured at PREPARE, carried in the journal) — NOT to this
-/// device's own projection, which has already advanced past it by the time the
-/// fold completes.
-///
-/// The sender's identity comes from the STORED contact (genesis + device id),
-/// never from wire material. A reply whose counterparty contact is missing is
-/// skipped and retried next sweep rather than guessed at.
-async fn deliver_pending_acceptance_replies(
-    storage_endpoints: &[String],
-    core_sdk: std::sync::Arc<crate::sdk::core_sdk::CoreSDK>,
-) -> Result<(), String> {
-    use crate::storage::client_db::{mark_reply_submitted, pending_outbound_replies};
-
-    let pending = pending_outbound_replies().map_err(|e| e.to_string())?;
-    if pending.is_empty() {
-        return Ok(());
-    }
-    log::info!(
-        "[storage.sync] §16.6 reply window: {} undelivered acceptance repl{}",
-        pending.len(),
-        if pending.len() == 1 { "y" } else { "ies" }
-    );
-
-    let local_device_b32 = match crate::sdk::app_state::AppState::get_device_id() {
-        Some(d) if d.len() == 32 => crate::util::text_id::encode_base32_crockford(&d),
-        _ => return Err("local device_id unavailable for reply delivery".to_string()),
-    };
-
-    for reply in pending {
-        let contact = match crate::storage::client_db::get_contact_by_device_id(
-            &reply.counterparty_device_id,
-        ) {
-            Ok(Some(c)) => c,
-            _ => {
-                log::warn!(
-                    "[storage.sync] §16.6 reply skipped: no contact for counterparty {}.. (retry next sweep)",
-                    crate::util::text_id::encode_base32_crockford(&reply.counterparty_device_id[..4]),
-                );
-                continue;
-            }
-        };
-        let sender_genesis: [u8; 32] = match contact.genesis_hash.as_slice().try_into() {
-            Ok(g) => g,
-            Err(_) => {
-                log::warn!("[storage.sync] §16.6 reply skipped: contact genesis not 32 bytes");
-                continue;
-            }
-        };
-
-        // The post-admission RELEASE (3.5b PR4): the sweep only sees promoted
-        // rows, so a row carries its release by construction. A row without one
-        // is a local defect — the sender refuses a bare delta — and stays
-        // unmarked and visible rather than going out with an empty release.
-        // A relationship step's reply (Amendment A33) carries no release:
-        // the step moved nothing, and the sender finalizes on sig_b alone.
-        let release_bytes: &[u8] = if reply.moves_value {
-            match reply.release_bytes.as_deref() {
-                Some(release) => release,
-                None => {
-                    log::error!(
-                        "[storage.sync] §16.6 reply for commitment {}.. has no post-admission \
-                         release — local defect, left unmarked",
-                        crate::util::text_id::encode_base32_crockford(&reply.commitment[..4]),
-                    );
-                    continue;
-                }
-            }
-        } else {
-            match reply.release_bytes.as_deref() {
-                None => &[],
-                Some(_) => {
-                    log::error!(
-                        "[storage.sync] §16.6 reply for commitment {}.. is a relationship \
-                         step's and holds a release — local defect, left unmarked",
-                        crate::util::text_id::encode_base32_crockford(&reply.commitment[..4]),
-                    );
-                    continue;
-                }
-            }
-        };
-
-        // NOTE: the envelope is built from `dsm::types::proto`, which is a SEPARATE
-        // prost generation from `crate::generated` — same schema, distinct Rust types.
-        let mut b0x = match crate::sdk::b0x_sdk::B0xSDK::new(
-            local_device_b32.clone(),
-            core_sdk.clone(),
-            storage_endpoints.to_vec(),
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                log::warn!("[storage.sync] §16.6 reply skipped: B0xSDK init failed: {e}");
-                continue;
-            }
+            .map_err(|e| format!("B0xSDK init for replies: {e}"))?;
+    let mut delivered = 0usize;
+    for (i, reply) in pending.iter().enumerate() {
+        let short = crate::util::text_id::encode_base32_crockford(&reply.commitment[..4]);
+        let contact =
+            crate::storage::client_db::get_contact_by_device_id(&reply.counterparty_device_id)
+                .map_err(|e| format!("reply {short}..: contact unreadable: {e}"))?
+                .ok_or_else(|| format!("reply {short}..: its sender is not a contact"))?;
+        let sender_genesis = <[u8; 32]>::try_from(contact.genesis_hash.as_slice())
+            .map_err(|e| format!("reply {short}..: contact genesis is not 32 bytes: {e}"))?;
+        let step = pending[i..]
+            .iter()
+            .find(|r| !r.moves_value && r.counterparty_device_id == reply.counterparty_device_id);
+        let tip = match (at_tip, step) {
+            (Some(tip), _) => *tip,
+            (None, Some(step)) => step.projection_parent_tip,
+            (None, None) => reply.projection_parent_tip,
         };
         // The stored row keeps the FULL countersigned receipt; only the B-side
-        // delta derived from it goes on the wire (ADR 0003 return leg). A row
-        // the builder refuses is a local defect, not a transport condition — it
-        // is logged at error and left unmarked so it stays visible.
-        match b0x
+        // delta derived from it goes on the wire (ADR 0003).
+        let msg_id = b0x
             .submit_acceptance_reply(
                 &sender_genesis,
                 &reply.counterparty_device_id,
-                &reply.projection_parent_tip,
+                &tip,
                 &reply.commitment,
                 &reply.receipt_bytes,
                 (reply.applied_parent_tip_b, reply.applied_child_tip_b),
-                release_bytes,
             )
             .await
-        {
-            Ok(msg_id) => {
-                mark_reply_submitted(&reply.commitment).map_err(|e| e.to_string())?;
-                log::info!(
-                    "[storage.sync] §16.6 countersign delta delivered msg={}.. commitment={}..",
-                    &msg_id[..8.min(msg_id.len())],
-                    crate::util::text_id::encode_base32_crockford(&reply.commitment[..4]),
-                );
-            }
-            Err(e) if matches!(e, dsm::types::error::DsmError::Network { .. }) => {
-                // Left unmarked on purpose — retried on the next sweep.
-                log::warn!("[storage.sync] §16.6 reply delivery failed (will retry): {e}");
-            }
-            Err(e) => {
-                log::error!(
-                    "[storage.sync] §16.6 reply for commitment {}.. could not be built from the \
-                     stored receipt ({} bytes) — local defect, left unmarked: {e}",
-                    crate::util::text_id::encode_base32_crockford(&reply.commitment[..4]),
-                    reply.receipt_bytes.len(),
-                );
-            }
-        }
+            .map_err(|e| format!("reply {short}.. not delivered: {e}"))?;
+        mark_reply_submitted(&reply.commitment).map_err(|e| e.to_string())?;
+        delivered += 1;
+        log::info!(
+            "[storage.sync] acceptance delivered msg={}.. commitment={short}..",
+            &msg_id[..8.min(msg_id.len())],
+        );
     }
-    Ok(())
+    Ok(delivered)
 }
 
 /// Upper bound on frozen sends re-driven per poll, so a dead network cannot pin
@@ -1158,10 +786,8 @@ impl AppRouterImpl {
         storage_endpoints: &[String],
     ) -> Result<u32, String> {
         use crate::storage::client_db::{
-            advance_sender_outbox_status_if, bind_sender_outbox_message_ids,
-            load_sender_outbox_artifacts, mark_sender_proposal_submitted_if_proposed,
-            unsettled_sender_outbox, DeliveryInFlight, OUTBOX_PENDING_SUBMIT,
-            OUTBOX_SUBMISSION_UNCERTAIN, OUTBOX_SUBMITTED, OUTBOX_SUBMITTING,
+            bind_sender_outbox_message_ids, load_sender_outbox_artifacts,
+            mark_sender_proposal_submitted_if_proposed, unsettled_sender_outbox, DeliveryInFlight,
         };
 
         let rows =
@@ -1197,8 +823,7 @@ impl AppRouterImpl {
             };
 
             // Only the INITIAL-send artifacts are replayed here (the A-side
-            // evidence). The finality certificate has its own frozen route and
-            // sweep; a received delta is never re-sent. An unsettled row cannot
+            // evidence); a received delta is never re-sent. An unsettled row cannot
             // hold either yet, but the resubmit sweep can race a finalize — so
             // it must never see non-initial roles.
             let artifacts: Vec<_> = match load_sender_outbox_artifacts(
@@ -1231,42 +856,24 @@ impl AppRouterImpl {
                 &row.routing_address[..row.routing_address.len().min(12)]
             );
 
-            match b0x
-                .deliver_frozen_logical_send(&row, &artifacts, &retry)
-                .await
+            // The acceptances this step opens with, to quorum, then the step
+            // whose key chains to the newest of them, as on its first attempt.
+            let mut opened_with = Vec::new();
+            let delivery = match crate::sdk::payment_adjacency::publish_for(&row, &artifacts).await
             {
+                Ok(published) => {
+                    opened_with = published;
+                    b0x.deliver_frozen_logical_send(&row, &artifacts, &retry)
+                        .await
+                }
+                Err(e) => Err(dsm::types::error::DsmError::network(
+                    format!("the acceptances this step opens with: {e}"),
+                    None::<std::io::Error>,
+                )),
+            };
+            match delivery {
                 Ok(_) => {
-                    // The row may have moved on while we were on the wire
-                    // (recipient replied fast, another sync finalized it). CAS
-                    // from the unsettled states only; anything else is left.
-                    match advance_sender_outbox_status_if(
-                        &row.relationship_key,
-                        &row.canonical_parent,
-                        &row.proposal_nonce,
-                        &[
-                            OUTBOX_PENDING_SUBMIT,
-                            OUTBOX_SUBMITTING,
-                            OUTBOX_SUBMISSION_UNCERTAIN,
-                        ],
-                        OUTBOX_SUBMITTED,
-                    ) {
-                        Ok(true) => {
-                            delivered += 1;
-                            log::info!(
-                                "[storage.sync] ✅ outbox resubmit: {} now submitted",
-                                row.submission_id
-                            );
-                        }
-                        Ok(false) => log::info!(
-                            "[storage.sync] outbox resubmit: {} delivered but the row already \
-                             progressed past the unsettled states; leaving it",
-                            row.submission_id
-                        ),
-                        Err(e) => log::warn!(
-                            "[storage.sync] outbox resubmit: {} delivered but status CAS failed: {e}",
-                            row.submission_id
-                        ),
-                    }
+                    crate::sdk::payment_adjacency::mark_delivered(&opened_with);
                     // Metadata binds. Guarded / non-authoritative; failure here
                     // never un-delivers anything.
                     if let Err(e) = mark_sender_proposal_submitted_if_proposed(
@@ -1292,6 +899,30 @@ impl AppRouterImpl {
                                 row.submission_id
                             );
                         }
+                    }
+                    // A storage quorum took it into the recipient's inbox:
+                    // the send is final here.
+                    match crate::storage::client_db::finalize_on_delivery_atomically(&row) {
+                        Ok(crate::storage::client_db::DeliveryFinality::Finalized) => {
+                            delivered += 1;
+                            log::info!(
+                                "[storage.sync] ✅ outbox resubmit: {} delivered and final",
+                                row.submission_id
+                            );
+                            emit_authoritative_wallet_refresh();
+                        }
+                        Ok(crate::storage::client_db::DeliveryFinality::AlreadyFinal) => {
+                            log::info!(
+                                "[storage.sync] outbox resubmit: {} delivered but the row already \
+                             progressed past the unsettled states; leaving it",
+                                row.submission_id
+                            )
+                        }
+                        Err(e) => log::warn!(
+                            "[storage.sync] outbox resubmit: {} delivered but its finalization \
+                             failed; the next sweep replays it: {e}",
+                            row.submission_id
+                        ),
                     }
                 }
                 Err(e) => {
@@ -1340,6 +971,34 @@ impl AppRouterImpl {
     /// returned to be marked consumed. The pair is released only once those
     /// markers land.
     ///
+    /// The tip a staged step from `sender` was composed on
+    /// ([`tip_composed_on`]).
+    ///
+    /// [`tip_composed_on`]: crate::handlers::app_router_impl::tip_composed_on
+    pub(crate) async fn staged_step_parent(
+        &self,
+        pair: &crate::storage::client_db::recipient_staging::StagedPair,
+        sender: &[u8; 32],
+    ) -> Result<[u8; 32], String> {
+        let contact = crate::storage::client_db::get_contact_by_device_id(sender)
+            .map_err(|e| format!("the sender contact is unreadable: {e}"))?
+            .ok_or_else(|| "the sender is not a contact".to_string())?;
+        let genesis = self
+            .core_sdk
+            .local_genesis_hash()
+            .await
+            .map_err(|e| format!("local genesis unavailable: {e}"))?;
+        let genesis = <[u8; 32]>::try_from(genesis.as_slice())
+            .map_err(|e| format!("local genesis is not 32 bytes: {e}"))?;
+        let read_on = crate::storage::client_db::recipient_staging::observed_ids_of_pair(pair)
+            .map_err(|e| format!("where its copies were read: {e}"))?;
+        crate::handlers::app_router_impl::tip_composed_on(
+            (&self.device_id_bytes, &genesis),
+            &contact,
+            &read_on,
+        )
+    }
+
     /// Returns the `(address, message_id)` pairs to mark consumed, the pairs to
     /// release once they are, and every failure the pass met.
     pub(crate) async fn complete_staged_pairs(
@@ -1455,31 +1114,6 @@ impl AppRouterImpl {
                 }
             }
             if pair.state == PairState::Bound {
-                // FINALITY BARRIER — reordering hold. A next-generation transfer
-                // may be TRANSPORTED before this device has processed the
-                // sender's certificate for the predecessor it applied, but it
-                // may not be canonically APPLIED until then: while any accepted
-                // journal on this relationship still has `peer_finalized = 0`,
-                // the pair stays bound (no apply, nothing consumed; its routes
-                // stay polled). This pass re-runs every poll and certificates
-                // are drained BEFORE it, so once the certificate lands the same
-                // pair proceeds through the normal pin.
-                match crate::storage::client_db::relationship_awaits_peer_finalization(&rel_key) {
-                    Ok(awaiting) => {
-                        if awaiting {
-                            failures.push(format!(
-                                "split transfer {name}: held: a prior acceptance on this \
-                                 relationship awaits the peer's finality certificate"
-                            ));
-                            continue;
-                        }
-                    }
-                    Err(e) => {
-                        failures.push(format!("split transfer {name}: barrier read failed: {e}"));
-                        continue;
-                    }
-                }
-
                 let sender_ak = match resolve_trusted_sender_ak(&sender_b32) {
                     Ok(k) => k,
                     Err(e) => {
@@ -1659,6 +1293,14 @@ impl AppRouterImpl {
                 // Relationship exclusion across prepare → apply → converge.
                 let rel_lock = rr::relationship_lock(&rel_key);
                 let _rel_guard = rel_lock.lock_owned().await;
+                // The tip this transfer steps from: the one it was composed on.
+                let projection_parent = match self.staged_step_parent(&pair, &sender_device).await {
+                    Ok(tip) => tip,
+                    Err(e) => {
+                        failures.push(format!("split transfer {name}: {e}"));
+                        continue;
+                    }
+                };
 
                 let sender_b32_for_apply = sender_b32.clone();
                 let decision = accept_bound_pair(&v, |v| {
@@ -1684,31 +1326,14 @@ impl AppRouterImpl {
                         &transition_entropy,
                     )
                     .map_err(|e| format!("the signed step's C_pre: {e}"))?;
-                    // The projection moves on from the tip this device holds,
-                    // whatever it holds: the signed pair alone decides the
-                    // apply (AWYPCNK8), a transfer crossing this device's own
-                    // send included (owner ruling, 2026-10-29: "both settle").
-                    let projection_parent: [u8; 32] =
-                        crate::storage::client_db::get_contact_chain_tip(&sender_device)
-                            .map_err(|e| {
-                                format!("the sender's relationship tip is unreadable: {e}")
-                            })?
-                            .ok_or_else(|| "the sender is not a contact".to_string())?;
-                    let projection_target: [u8; 32] = {
-                        let sigma_sym =
-                            dsm::core::bilateral_transaction_manager::compute_precommit(
-                                &projection_parent,
-                                &v.canonical_operation_bytes,
-                                &transition_entropy,
-                            )
-                            .map_err(|e| format!("the projected step's C_pre: {e}"))?;
-                        dsm::core::bilateral_transaction_manager::compute_successor_tip(
-                            &projection_parent,
-                            &v.canonical_operation_bytes,
-                            &transition_entropy,
-                            &sigma_sym,
-                        )
-                    };
+                    // The signed pair alone decides the apply (AWYPCNK8); the
+                    // projection steps from `projection_parent`, above.
+                    let projection_target = crate::sdk::relationship_slot::reached(
+                        &projection_parent,
+                        &v.canonical_operation_bytes,
+                        &transition_entropy,
+                    )
+                    .map_err(|e| format!("the tip the step reaches: {e}"))?;
 
                     // APPLY — the one production canonical apply, STAGED: the
                     // B artifacts are generated in the pre-write window from the
@@ -1788,7 +1413,7 @@ impl AppRouterImpl {
                                         rel_key,
                                         signed_parent,
                                         (projection_parent, projection_target),
-                                        Some(built.release_bytes.clone()),
+                                        rr::AcceptedStep::Transfer,
                                     ),
                                 )
                                 .map_err(|e| {
@@ -1918,16 +1543,7 @@ impl AppRouterImpl {
                         built.parts.manifest,
                         crate::sdk::economic_admission_flow::AdmittedSubstrate::Dsm,
                         pending,
-                        // The RELEASE object: frozen only in the admit
-                        // transaction, published right after.
-                        vec![(
-                            crate::sdk::economic_registers::immutable_object_key(
-                                dsm::common::domain_tags::TAG_DSM_RECIPIENT_ECONOMIC_RELEASE,
-                                &built.release_bytes,
-                            ),
-                            built.release_bytes.clone(),
-                            "recipient-economic-release",
-                        )],
+                        Vec::new(),
                     )
                     .await
                     {
@@ -2263,10 +1879,11 @@ fn take_in_copy(
         // honest copy another message holds under it (SA-66; storage spec §8:
         // the recipient takes a payload's content only on the signature that
         // content carries). So the copy is passed over by its content, as a
-        // finality certificate or countersign delta reached unverified is.
+        // countersign delta reached unverified is.
         Ingested::Decided => taken.pass_over(address, copy_key),
-        // Its sender's backlog is full (SA-100): neither consumed nor passed
-        // over, so it is taken on a later sync once that backlog clears.
+        // Its sender's backlog is full (SA-100), or the step before it is not
+        // taken in yet: neither consumed nor passed over, so it is taken on a
+        // later sync.
         Ingested::Held(why) => log::info!(
             "[storage.sync] copy {message_id} on {}.. is held: {why}",
             short_route(address)
@@ -2290,46 +1907,9 @@ fn take_in_copy(
     }
 }
 
-/// Act on what became of one finality certificate read at `address`. Only a
-/// certificate this device verified and applied consumes the message id it
-/// was read under. One that named a transition this device already finalized,
-/// or none it journaled, was reached with no signature checked, and anyone
-/// can seal a certificate under an honest message's id: consuming that id hid
-/// the honest copy for good (SA-66). Such a copy is passed over by its
-/// content, as junk is.
-fn take_in_finality_certificate(
-    outcome: crate::handlers::relationship_finalized::RelationshipFinalizedOutcome,
-    address: &str,
-    certificate: &crate::sdk::b0x_sdk::RelationshipFinalizedMessage,
-    taken: &mut CopiesTaken,
-    report: &mut StorageSyncReport,
-) {
-    use crate::handlers::relationship_finalized::RelationshipFinalizedOutcome as O;
-    match outcome {
-        O::Applied => {
-            report.processed += 1;
-            taken.consume(address, &certificate.message_id);
-        }
-        O::AlreadyFinalized | O::NoJournal => taken.pass_over(address, &certificate.copy_key),
-        // Bytes that are not a certificate never will be one: passed over by
-        // their content after this read, never read and refused again.
-        O::WireRejected(why) => {
-            log::info!(
-                "[storage.sync] finality checkpoint {} is not a certificate: {why}",
-                certificate.message_id
-            );
-            taken.pass_over(address, &certificate.copy_key);
-        }
-        other => report.errors.push(format!(
-            "finality checkpoint {}: {other:?}",
-            certificate.message_id
-        )),
-    }
-}
-
 /// Act on what became of one countersign delta read at `address`. A delta the
-/// acceptance verifier finalized on consumes its message id. One naming a
-/// proposal already finalized was reached with nothing verified, so it is
+/// acceptance verifier verified and recorded consumes its message id. One
+/// already recorded was reached with nothing verified, so it is
 /// passed over by its content rather than consuming an id another message may
 /// hold (SA-66).
 fn take_in_countersign_delta(
@@ -2340,11 +1920,11 @@ fn take_in_countersign_delta(
     report: &mut StorageSyncReport,
 ) {
     match outcome {
-        CountersignOutcome::Finalized => {
+        CountersignOutcome::Recorded => {
             report.processed += 1;
             taken.consume(address, &delta.message_id);
         }
-        CountersignOutcome::AlreadyFinalized => taken.pass_over(address, &delta.copy_key),
+        CountersignOutcome::AlreadyRecorded => taken.pass_over(address, &delta.copy_key),
         // A body that is not a countersign delta, or a delta for no proposal
         // of this device's, never will be one it finalizes on: passed over by
         // its content after this read, never read and refused again.
@@ -2362,6 +1942,10 @@ fn take_in_countersign_delta(
             );
             taken.pass_over(address, &delta.copy_key);
         }
+        CountersignOutcome::Waits(why) => log::info!(
+            "[storage.sync] countersign delta {} waits: {why}",
+            delta.message_id
+        ),
         other => report
             .errors
             .push(format!("countersign delta {}: {other:?}", delta.message_id)),
@@ -2502,6 +2086,9 @@ impl AppRouterImpl {
         if request.push_pending {
             self.push_owed(&mut report, &storage_endpoints, &device_id_b32, path)
                 .await;
+            if path == SyncPath::Ordinary {
+                self.follow_relationship_order(&mut report).await;
+            }
             // The head's carry job, when the process stopped before one ran for it.
             #[cfg(feature = "econ-proof")]
             crate::sdk::econ_proof::resume_head(&self.core_sdk);
@@ -2605,11 +2192,10 @@ impl AppRouterImpl {
                 window.into_iter().zip(readers).zip(retrievals)
             {
                 // Replies ride the same spool as forward transfers, as distinct
-                // payloads; they are drained whether or not this route yielded
-                // transfers, since a reply alone can release a pending gate.
+                // payloads; they are drained before this route's transfers, so a
+                // recipient's next step that follows its countersign finds the
+                // heads the countersign records already pinned.
                 self.process_countersign_deltas(&mut route_sdk, &tagged.address, &mut report)
-                    .await;
-                self.process_finality_checkpoints(&mut route_sdk, &tagged.address, &mut report)
                     .await;
                 // §5.2: the route fixes the tip an item was composed on — the
                 // inbox address hashes the relationship's tip (storage node spec
@@ -2625,11 +2211,34 @@ impl AppRouterImpl {
                         )
                         .map(StaleOrIngested::Stale)
                     } else {
-                        crate::handlers::recipient_dispatch::ingest_evidence_half(
-                            &artifact.evidence.full_receipt_bytes,
-                            &tagged.address,
-                            &artifact.message_id,
+                        // The acceptances the payment opens with first, by the
+                        // addresses it names: its key chains to the newest.
+                        use crate::sdk::payment_adjacency::TakenIn;
+                        match crate::sdk::payment_adjacency::take_in(
+                            &artifact.evidence.adjacency_addrs,
                         )
+                        .await
+                        {
+                            TakenIn::Ready => {
+                                crate::handlers::recipient_dispatch::ingest_evidence_half(
+                                    &artifact.evidence.full_receipt_bytes,
+                                    &tagged.address,
+                                    &artifact.message_id,
+                                )
+                            }
+                            TakenIn::Pending(why) => {
+                                Ok(crate::handlers::recipient_dispatch::IngestOutcome::only(
+                                    crate::handlers::recipient_dispatch::Ingested::Held(why),
+                                ))
+                            }
+                            TakenIn::Invalid(why) => {
+                                Ok(crate::handlers::recipient_dispatch::IngestOutcome::only(
+                                    crate::handlers::recipient_dispatch::Ingested::NotRecognized(
+                                        why,
+                                    ),
+                                ))
+                            }
+                        }
                         .map(StaleOrIngested::Ingested)
                     };
                     take_in_copy(
@@ -2841,17 +2450,22 @@ impl AppRouterImpl {
                 "[storage.sync] §16.6 acceptance recovery waits for the wallet: {locked}"
             ),
         }
-        // reply window: every countersigned receipt persisted but not
-        // yet delivered to its sender.
-        if let Err(e) =
-            deliver_pending_acceptance_replies(storage_endpoints, self.core_sdk.clone()).await
+        // A relationship step's acceptance, persisted but not yet delivered to
+        // its sender. A payment's goes with this device's next step to it.
+        if let Err(e) = deliver_acceptance_replies(
+            storage_endpoints,
+            self.core_sdk.clone(),
+            crate::storage::client_db::RepliesOf::RelationshipSteps,
+            None,
+        )
+        .await
         {
             report
                 .errors
                 .push(format!("acceptance reply delivery: {e}"));
         }
-        // §5.4: a row reaches gc_pending only once the recipient's verified
-        // countersigned acceptance finalized it; nothing is asked of a node.
+        // §5.4: a row reaches gc_pending once a storage quorum took it into the
+        // recipient's inbox; nothing is asked of a node.
         match crate::storage::client_db::gc_pending_sender_outbox() {
             Ok(collectable) => {
                 for row in &collectable {
@@ -2952,30 +2566,6 @@ impl AppRouterImpl {
         record_copies_taken(b0x_sdk, taken, report).await;
     }
 
-    /// Finality certificates (the finality barrier), before split-transfer
-    /// completion so a pair held behind one proceeds in the same pass.
-    async fn process_finality_checkpoints(
-        &self,
-        b0x_sdk: &mut crate::sdk::b0x_sdk::B0xSDK,
-        route: &str,
-        report: &mut StorageSyncReport,
-    ) {
-        let mut taken = CopiesTaken::default();
-        for checkpoint in b0x_sdk.take_relationship_finalized() {
-            let outcome = crate::handlers::relationship_finalized::apply_relationship_finalized(
-                &checkpoint.body,
-            )
-            .await;
-            log::info!(
-                "[storage.sync] finality checkpoint {} -> {:?}",
-                checkpoint.message_id,
-                outcome
-            );
-            take_in_finality_certificate(outcome, route, &checkpoint, &mut taken, report);
-        }
-        record_copies_taken(b0x_sdk, taken, report).await;
-    }
-
     /// Every relationship the send gate marked REQUIRED gets its resync
     /// request sent (which moves it to PENDING), and every PENDING one is
     /// asked again under a later epoch, recovering a message lost on the way;
@@ -3054,6 +2644,21 @@ impl AppRouterImpl {
         }
     }
 
+    /// Move each relationship past the contact's step that holds its next slot
+    /// (`relationship_slot::follow`): a step first in the order whose delivery
+    /// never came does not hide the ones after it.
+    async fn follow_relationship_order(&self, report: &mut StorageSyncReport) {
+        let set = crate::sdk::economic_admission_flow::committed_network_id()
+            .and_then(|network| crate::sdk::storage_set::canonical_set(&network));
+        match (set, crate::storage::client_db::get_all_contacts()) {
+            (Ok(set), Ok(contacts)) => report
+                .errors
+                .extend(crate::sdk::relationship_slot::follow(&set, &contacts).await),
+            (Err(e), _) => report.errors.push(format!("the order of steps: {e}")),
+            (_, Err(e)) => report.errors.push(format!("the order of steps: {e}")),
+        }
+    }
+
     /// The liveness sweeps: resubmit uncertain sends, replay frozen
     /// certificates and publication artifacts, and finish an economic
     /// admission held for resume that no running handler holds.
@@ -3072,12 +2677,6 @@ impl AppRouterImpl {
             Err(e) => report
                 .errors
                 .push(format!("outbox resubmit sweep failed: {e}")),
-        }
-        match deliver_pending_finalization_checkpoints(storage_endpoints, self.core_sdk.clone())
-            .await
-        {
-            Ok(n) => report.pushed += n,
-            Err(e) => report.errors.push(format!("checkpoint sweep failed: {e}")),
         }
         // DSM Amendment A30: what this device's contacts are owed of its offline
         // boundaries, a failed delivery and a contact added since alike.
@@ -3312,25 +2911,16 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
     }
 
-    /// SA-66. A finality certificate or countersign delta reached with no
-    /// signature checked (one naming no journal here, or a transition or
-    /// proposal this device already finalized) is passed over by its
-    /// content. Only one this device verified consumes the message id it was
-    /// read under: anyone can seal a certificate under an honest message's id,
-    /// and consuming that id hid the honest copy on every member for good.
-    /// MUTATION CONTROL: consuming the id of a `NoJournal` certificate, as
-    /// the poll did, turns this red.
+    /// SA-66. A countersign delta reached with no signature checked (one
+    /// this device already recorded) is passed over by its content. Only one
+    /// this device verified consumes the message id it was read under: anyone
+    /// can seal a delta under an honest message's id, and consuming that id
+    /// hid the honest copy on every member for good.
+    /// MUTATION CONTROL: consuming the id of an `AlreadyRecorded` delta turns
+    /// this red.
     #[test]
     fn only_a_verified_artifact_consumes_the_id_it_was_read_under() {
-        use super::{
-            take_in_countersign_delta, take_in_finality_certificate, CopiesTaken, StorageSyncReport,
-        };
-        use crate::handlers::relationship_finalized::RelationshipFinalizedOutcome as O;
-        let certificate = |id: &str, key: &str| crate::sdk::b0x_sdk::RelationshipFinalizedMessage {
-            message_id: id.to_string(),
-            body: vec![0x01],
-            copy_key: key.to_string(),
-        };
+        use super::{take_in_countersign_delta, CopiesTaken, StorageSyncReport};
         let delta = |id: &str, key: &str| crate::sdk::b0x_sdk::CountersignDelta {
             message_id: id.to_string(),
             envelope_bytes: vec![0x02],
@@ -3347,39 +2937,33 @@ mod tests {
             more_pending: Vec::new(),
         };
 
-        // Junk sealed under the id of an honest message, and a certificate
-        // naming a transition already finalized: neither verified anything.
-        take_in_finality_certificate(
-            O::NoJournal,
-            "ROUTE",
-            &certificate("HONEST-TRANSFER-ID", "JUNK-CERTIFICATE"),
-            &mut taken,
-            &mut report,
-        );
-        take_in_finality_certificate(
-            O::AlreadyFinalized,
-            "ROUTE",
-            &certificate("HONEST-RECEIPT-ID", "REPLAYED-CERTIFICATE"),
-            &mut taken,
-            &mut report,
-        );
+        // A delta sealed under the id of an honest message and naming a step
+        // already recorded: it verified nothing.
         take_in_countersign_delta(
-            CountersignOutcome::AlreadyFinalized,
+            CountersignOutcome::AlreadyRecorded,
             "ROUTE",
             &delta("HONEST-REPLY-ID", "REPLAYED-DELTA"),
             &mut taken,
             &mut report,
         );
-        // What this device verified and applied.
-        take_in_finality_certificate(
-            O::Applied,
+        // Junk, and a delta for no proposal of this device's.
+        take_in_countersign_delta(
+            CountersignOutcome::WireRejected("not a delta".to_string()),
             "ROUTE",
-            &certificate("CERTIFICATE-ID", "CERTIFICATE"),
+            &delta("HONEST-TRANSFER-ID", "JUNK-DELTA"),
             &mut taken,
             &mut report,
         );
         take_in_countersign_delta(
-            CountersignOutcome::Finalized,
+            CountersignOutcome::NoProposal,
+            "ROUTE",
+            &delta("HONEST-RECEIPT-ID", "FOREIGN-DELTA"),
+            &mut taken,
+            &mut report,
+        );
+        // What this device verified and recorded.
+        take_in_countersign_delta(
+            CountersignOutcome::Recorded,
             "ROUTE",
             &delta("DELTA-ID", "DELTA"),
             &mut taken,
@@ -3388,24 +2972,24 @@ mod tests {
 
         assert_eq!(
             taken.consume.get("ROUTE").cloned(),
-            Some(vec!["CERTIFICATE-ID".to_string(), "DELTA-ID".to_string()])
+            Some(vec!["DELTA-ID".to_string()])
         );
         assert_eq!(
             taken.pass_over.get("ROUTE").cloned(),
             Some(vec![
-                "JUNK-CERTIFICATE".to_string(),
-                "REPLAYED-CERTIFICATE".to_string(),
                 "REPLAYED-DELTA".to_string(),
+                "JUNK-DELTA".to_string(),
+                "FOREIGN-DELTA".to_string(),
             ])
         );
-        assert_eq!(report.processed, 2);
+        assert_eq!(report.processed, 1);
         assert!(report.errors.is_empty(), "{:?}", report.errors);
     }
     use super::resolve_trusted_sender_ak;
     use crate::sdk::b0x_sdk::CountersignDelta;
     use crate::storage::client_db;
     use crate::storage::client_db::sender_proposal::{
-        get_sender_proposal_by_commitment, PROPOSAL_FINALIZED, PROPOSAL_SUBMITTED,
+        get_sender_proposal_by_commitment, PROPOSAL_FINALIZED,
     };
     use crate::test_support::two_device::Pair;
     use prost::Message;
@@ -3434,23 +3018,30 @@ mod tests {
     }
 
     // =====================================================================
-    // SENDER FINALIZATION FROM A RECIPIENT'S DELTA (#658, R5, 3.5b PR4).
+    // THE RECIPIENT'S COUNTERSIGN DELTA AT THE SENDER (#658, R5, 3.5b PR4).
     //
-    // Every step is a real send from A to B on the nodes. B's real delta is
-    // read from the members exactly as A's poll reads it; hostile variants
-    // are that delta with fields a middlebox or a malicious recipient can
-    // change, handed to the handler A's poll hands deltas to. Receipt fields
-    // 12-20 sit outside every signature and the delta's commitment is an
-    // unsigned lookup reference, so each of these is a delta that arrives.
+    // The send is final at the sender once it reaches the recipient's inbox;
+    // the delta finalizes nothing. It tells the sender the recipient's heads,
+    // and only a delta Core's acceptance verifier passes may record them.
+    // Every step is a real send from A to B on the nodes; B's delta rides
+    // with B's next step to A. B's real delta is read from the members
+    // exactly as A's poll reads it; hostile variants are that delta with
+    // fields a middlebox or a malicious recipient can change, handed to the
+    // handler A's poll hands deltas to. Receipt fields 12-20 sit outside every
+    // signature and the delta's commitment is an unsigned lookup reference,
+    // so each of these is a delta that arrives.
     // =====================================================================
 
-    /// A sends `amount` to B and B applies and replies: B's delta for the
-    /// step, read from the members, and the step's commitment.
+    /// A sends `amount` to B and B applies it, then pays A one unit, which
+    /// opens with B's acceptance of A's step: B's delta for that step, read
+    /// from the members, and the step's commitment.
     async fn step_with_reply(p: &Pair, amount: u64) -> (CountersignDelta, [u8; 32]) {
         let sent = p.a.send(&p.b, amount).await;
         assert!(sent.success, "{:?}", sent.error_message);
         let applied = p.b.sync().await;
         assert!(applied.success, "{:?}", applied.errors);
+        let next = p.b.send(&p.a, 1).await;
+        assert!(next.success, "{:?}", next.error_message);
         let delta = crate::test_support::arrivals::arrivals_for(&p.a, &p.fleet)
             .await
             .deltas
@@ -3491,6 +3082,26 @@ mod tests {
             .status
     }
 
+    /// Whether A recorded B's countersign for the step, and the head of B's
+    /// it pins.
+    fn recorded(commitment: &[u8; 32]) -> (usize, Option<[u8; 32]>) {
+        let proposal = get_sender_proposal_by_commitment(commitment)
+            .expect("load proposal")
+            .expect("A holds the proposal");
+        let kept = client_db::load_sender_outbox_artifacts(
+            &proposal.relationship_key,
+            &proposal.canonical_parent,
+            &proposal.nonce_hash,
+        )
+        .expect("the step's artifacts")
+        .into_iter()
+        .filter(|a| a.role == dsm::crypto::spool_address::ArtifactRole::CountersignB)
+        .count();
+        let pinned = client_db::load_counterparty_canonical_head(&proposal.relationship_key)
+            .expect("the pinned head");
+        (kept, pinned)
+    }
+
     fn outbox_column(commitment: &[u8; 32], column: &str) -> String {
         let binding = crate::storage::client_db::get_connection().expect("conn");
         let conn = binding.lock().expect("lock");
@@ -3503,17 +3114,24 @@ mod tests {
     }
 
     /// A poisoned delta — B's countersignature over a DIFFERENT recipient
-    /// pair (R5), or naming A bytes this sender never retained, or carrying
-    /// no release — is refused and PARKS the step in a state it can leave;
-    /// the honest delta for the same step then finalizes it, and a
+    /// pair (R5), or naming A bytes this sender never retained — is refused
+    /// and records nothing: no countersign kept, B's head not pinned. The
+    /// send was final before any delta; the honest delta for the same step is
+    /// then recorded, pinning B's head at the pair it signed, and a
     /// redelivered honest delta is an idempotent no-op.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     #[serial_test::serial]
-    async fn a_poisoned_delta_records_nothing_and_the_honest_delta_still_finalizes() {
+    async fn a_poisoned_delta_records_nothing_and_the_honest_delta_is_still_recorded() {
         let p = Pair::boot(100, 0).await;
         let (honest, commitment) = step_with_reply(&p, 10).await;
         p.a.enter();
-        assert_eq!(status(&commitment), PROPOSAL_SUBMITTED);
+        assert_eq!(
+            status(&commitment),
+            PROPOSAL_FINALIZED,
+            "final at the sender on delivery, before any delta"
+        );
+        let before = recorded(&commitment);
+        assert_eq!(before.0, 0, "nothing of B's recorded yet");
 
         // R5: the recipient pair substituted — sig_b covers the pair it
         // signed, so it cannot verify over another.
@@ -3528,10 +3146,20 @@ mod tests {
             other => panic!("a substituted pair must be Rejected, got {other:?}"),
         }
         assert_eq!(
-            status(&commitment),
-            PROPOSAL_SUBMITTED,
-            "a refused artifact records nothing: the step stays submitted"
+            recorded(&commitment),
+            before,
+            "a refused artifact records nothing"
         );
+
+        // A step from a head this device does not hold for B follows one it has
+        // not taken in: no verdict, and nothing recorded. (Mutation: refuse it
+        // → an honest payment naming it is passed over for good.)
+        let ahead = tampered(&honest, |w| w.b_parent_tip = w.b_child_tip.clone());
+        assert!(matches!(
+            finalize_from_countersign_delta(&ahead).await,
+            CountersignOutcome::Waits(..)
+        ));
+        assert_eq!(recorded(&commitment), before);
 
         // A-bytes this sender never retained: refused before any signature
         // work.
@@ -3544,72 +3172,40 @@ mod tests {
             finalize_from_countersign_delta(&foreign_digest).await,
             CountersignOutcome::DigestMismatch(..)
         ));
-        assert_eq!(status(&commitment), PROPOSAL_SUBMITTED);
+        assert_eq!(recorded(&commitment), before);
 
-        // sig_b is acceptance provenance only: a delta with no recipient
-        // economic release cannot finalize the sender.
-        let no_release = tampered(&honest, |w| w.recipient_economic_release_addr.clear());
-        match finalize_from_countersign_delta(&no_release).await {
-            CountersignOutcome::Rejected(reason) => {
-                assert!(reason.contains("no recipient economic release"), "{reason}")
-            }
-            other => panic!("a delta without a release must be Rejected, got {other:?}"),
-        }
-        assert_eq!(status(&commitment), PROPOSAL_SUBMITTED);
-
-        // The honest delta for the SAME step finalizes it.
+        // The honest delta for the SAME step is recorded.
         assert_eq!(
             finalize_from_countersign_delta(&honest).await,
-            CountersignOutcome::Finalized
+            CountersignOutcome::Recorded
         );
-        assert_eq!(status(&commitment), PROPOSAL_FINALIZED);
+        let signed_child: [u8; 32] = wire(&honest)
+            .b_child_tip
+            .as_slice()
+            .try_into()
+            .expect("a 32-byte child tip");
         assert_eq!(
-            outbox_column(&commitment, "status"),
-            client_db::OUTBOX_FINALIZATION_CHECKPOINT_PENDING,
-            "finalized locally; the certificate still has to reach quorum"
+            recorded(&commitment),
+            (1, Some(signed_child)),
+            "the countersign kept, B's head pinned at the pair it signed"
+        );
+        let rel = get_sender_proposal_by_commitment(&commitment)
+            .expect("load")
+            .expect("present")
+            .relationship_key;
+        assert_eq!(
+            client_db::load_cert_chain_head_pubkey(&rel, client_db::CertChainSide::Counterparty)
+                .expect("B's EK head"),
+            Some(wire(&honest).ek_pk_b),
+            "B's EK head is the one it signed with"
         );
         assert_eq!(
             finalize_from_countersign_delta(&honest).await,
-            CountersignOutcome::AlreadyFinalized,
+            CountersignOutcome::AlreadyRecorded,
             "a redelivered honest delta is an idempotent no-op"
         );
-    }
-
-    /// A replayed release — B's real, signed release of an EARLIER step —
-    /// carried in the delta of a later step is bound to a different
-    /// transition and cannot finalize it.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    #[serial_test::serial]
-    async fn a_release_of_another_step_cannot_finalize_this_one() {
-        let p = Pair::boot(100, 0).await;
-        let (first, first_commitment) = step_with_reply(&p, 10).await;
-        p.a.enter();
-        assert_eq!(
-            finalize_from_countersign_delta(&first).await,
-            CountersignOutcome::Finalized
-        );
-        assert_eq!(status(&first_commitment), PROPOSAL_FINALIZED);
-        let shipped = p.a.sync().await;
-        assert!(shipped.success, "{:?}", shipped.errors);
-        let released = p.b.sync().await;
-        assert!(released.success, "{:?}", released.errors);
-
-        let (second, second_commitment) = step_with_reply(&p, 5).await;
-        let old_release = wire(&first).recipient_economic_release_addr;
-        let replayed = tampered(&second, |w| w.recipient_economic_release_addr = old_release);
-        p.a.enter();
-        match finalize_from_countersign_delta(&replayed).await {
-            CountersignOutcome::Rejected(reason) => assert!(
-                reason.contains("different transition"),
-                "the release is bound to its own step: {reason}"
-            ),
-            other => panic!("a replayed release must be Rejected, got {other:?}"),
-        }
-        assert_eq!(status(&second_commitment), PROPOSAL_SUBMITTED);
-        assert_eq!(
-            finalize_from_countersign_delta(&second).await,
-            CountersignOutcome::Finalized
-        );
+        assert_eq!(recorded(&commitment), (1, Some(signed_child)));
+        assert_eq!(status(&commitment), PROPOSAL_FINALIZED);
     }
 
     /// A whole receipt carried on the countersign method is refused at the
@@ -3633,15 +3229,17 @@ mod tests {
             body: full_receipt,
             copy_key: honest.copy_key.clone(),
         };
+        let before = recorded(&commitment);
         assert!(matches!(
             finalize_from_countersign_delta(&whole).await,
             CountersignOutcome::WireRejected(..)
         ));
-        assert_eq!(status(&commitment), PROPOSAL_SUBMITTED, "nothing written");
+        assert_eq!(recorded(&commitment), before, "nothing written");
+        assert_eq!(before.0, 0);
     }
 
-    /// A step whose frozen evidence_a is gone cannot finalize under any
-    /// delta: a terminal invariant violation, reported as such, never a
+    /// A step whose frozen evidence_a is gone cannot have any delta recorded
+    /// for it: a terminal invariant violation, reported as such, never a
     /// retry. The evidence goes the way it can go on a device — the row is
     /// lost from its database.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -3667,7 +3265,7 @@ mod tests {
             finalize_from_countersign_delta(&honest).await,
             CountersignOutcome::NoRetainedEvidence
         );
-        assert_eq!(status(&commitment), PROPOSAL_SUBMITTED);
+        assert_eq!(recorded(&commitment).0, 0, "nothing recorded");
     }
 
     /// A settled outbox row is never resubmitted: once the generation is
