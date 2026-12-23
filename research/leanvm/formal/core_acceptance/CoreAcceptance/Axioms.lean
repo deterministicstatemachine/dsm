@@ -1,6 +1,7 @@
 import CoreAcceptance.Theorems
 import CoreAcceptance.Transition
 import CoreAcceptance.TradeBinding
+import CoreAcceptance.VaultCreation
 
 /-! Each main theorem's axioms. Primitives are ideal by construction (`Model`), so no cryptographic
 axiom appears; anything beyond Lean's own `propext`, `Quot.sound`, `Classical.choice` would. -/
@@ -28,3 +29,7 @@ axiom appears; anything beyond Lean's own `propext`, `Quot.sound`, `Classical.ch
 #print axioms CoreAcceptance.TradeBinding.todays_run_carries_a_false_root
 #print axioms CoreAcceptance.TradeBinding.bound_run_valid
 #print axioms CoreAcceptance.TradeBinding.false_trade_refused
+#print axioms CoreAcceptance.VaultCreation.today_pays_from_a_made_up_vault
+#print axioms CoreAcceptance.VaultCreation.proof_only_pays_from_an_unlanded_creation
+#print axioms CoreAcceptance.VaultCreation.full_rule_valid
+#print axioms CoreAcceptance.VaultCreation.full_refuses_both
