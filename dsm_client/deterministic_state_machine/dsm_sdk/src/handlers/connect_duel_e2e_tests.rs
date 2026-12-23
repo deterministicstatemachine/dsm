@@ -157,6 +157,8 @@ async fn ask(
         reply(&invoke(r, "connect.app.respond", args_raw(answer)).await);
     }
     carried_out(wallet, sid, seq).await;
+    // The other player and the game read what this wallet did from its proof.
+    crate::test_support::two_device::carries_settled().await;
     status(r, sid, seq).await
 }
 

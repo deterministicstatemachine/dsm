@@ -1070,17 +1070,17 @@ mod tests {
             .optional()?)
     }
 
-    fn rec(nonce: u8) -> SenderOutboxRecord {
+    fn rec(which: u8) -> SenderOutboxRecord {
         SenderOutboxRecord {
             relationship_key: [0x11u8; 32],
             canonical_parent: [0x22u8; 32],
-            proposal_nonce: [nonce; 32],
+            proposal_nonce: [which; 32],
             canonical_child: [0x33u8; 32],
-            commitment: [0x44u8 ^ nonce; 32],
+            commitment: [0x44u8 ^ which; 32],
             projection_parent: [0xAAu8; 32],
             projection_target: [0xBBu8; 32],
             routing_address: "ROUTE".to_string(),
-            submission_id: dsm::crypto::spool_address::submission_id(&[0x44u8 ^ nonce; 32]),
+            submission_id: dsm::crypto::spool_address::submission_id(&[0x44u8 ^ which; 32]),
             envelope_bytes: vec![0xEEu8; 64],
             local_expected_prev: None,
             is_first_ek_step: true,

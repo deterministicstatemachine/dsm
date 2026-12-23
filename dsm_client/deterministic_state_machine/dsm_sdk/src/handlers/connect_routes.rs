@@ -497,14 +497,21 @@ fn position_state(state: crate::sdk::sofi_flow::PositionState) -> generated::Sof
 }
 
 /// Whether a payment to `app` can be constructed now. A relationship that is
-/// catching up is not a refusal: the payment waits for it.
+/// catching up is not a refusal: the payment waits for it. So does one whose
+/// application has not answered with its write grant yet: the grant is read on
+/// the relationship's next sync, moments after the two connect, and a payment
+/// asked for in between is carried out once it is held.
 fn payment_waits(app: &[u8; 32]) -> Option<String> {
     let status = super::relationship_status::derive_local_send_status_for_device_id(app);
     match (
         status.send_ready,
         generated::RelationshipSendBlockReason::try_from(status.send_block_reason),
     ) {
-        (ready, _) if ready => None,
+        (ready, _) if ready => match crate::sdk::spool_write::holds_grant(app) {
+            Ok(held) if held => None,
+            Ok(_) => Some("the application's write grant is not held yet".to_string()),
+            Err(e) => Some(e.to_string()),
+        },
         // Catching up, or the relationship's establishment (Amendment A33)
         // still under way: the payment waits for it.
         (

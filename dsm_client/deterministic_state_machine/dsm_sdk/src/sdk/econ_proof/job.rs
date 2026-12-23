@@ -201,7 +201,7 @@ static ADMITTED_NOTICE: Condvar = Condvar::new();
 /// Notified each time a job ends, for whoever waits on a position to be no longer queued ([`wait_unqueued`]).
 static FINISHED_NOTICE: Condvar = Condvar::new();
 /// Jobs queued and not waiting on their admission, of the current epoch.
-static RUNNABLE: AtomicU64 = AtomicU64::new(0);
+static RUNNABLE: Mutex<u64> = Mutex::new(0);
 /// Jobs of an earlier epoch are let go unworked (a test process pointing at a new fleet).
 static EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Records each store owes the storage nodes, by its database file.
@@ -224,6 +224,23 @@ pub fn epoch() -> u64 {
 
 fn current(job: &Job) -> bool {
     job.epoch == epoch()
+}
+
+/// One more job of `of` is runnable. A job of an earlier epoch counts for nothing: the epoch is read under the lock
+/// the count is kept under, and a new epoch starts its own count.
+fn runnable_more(of: u64) {
+    let mut runnable = held(&RUNNABLE);
+    if of == epoch() {
+        *runnable += 1;
+    }
+}
+
+/// One job of `of` fewer is runnable, as [`runnable_more`] counts them.
+fn runnable_less(of: u64) {
+    let mut runnable = held(&RUNNABLE);
+    if of == epoch() {
+        *runnable -= 1;
+    }
 }
 
 /// Whether `position` of the device whose store is `files` is queued or being worked on.
@@ -275,10 +292,11 @@ pub fn enqueue(job: Job) -> Result<(), String> {
     }
     let mut queues = held(&QUEUES);
     let send = prover_of(&mut queues, &job.store.db)?;
-    RUNNABLE.fetch_add(1, Ordering::SeqCst);
+    let of = job.epoch;
+    runnable_more(of);
     let db = job.store.db.clone();
     if let Err(e) = send.send(job) {
-        RUNNABLE.fetch_sub(1, Ordering::SeqCst);
+        runnable_less(of);
         held(&QUEUED).remove(&key);
         queues.remove(&db);
         return Err(format!("the econ-prover thread is gone: {e}"));
@@ -289,9 +307,7 @@ pub fn enqueue(job: Job) -> Result<(), String> {
 /// The job ended: it is no longer queued, nor runnable.
 fn finished(job: &Job) {
     held(&QUEUED).remove(&(job.store.db.clone(), job.position));
-    if current(job) {
-        RUNNABLE.fetch_sub(1, Ordering::SeqCst);
-    }
+    runnable_less(job.epoch);
     FINISHED_NOTICE.notify_all();
 }
 
@@ -313,7 +329,7 @@ pub fn wait_unqueued(files: &store::Files, position: u64) {
 /// payment to show: so the next device finds the carries published.
 #[cfg(test)]
 pub async fn settled() {
-    while RUNNABLE.load(Ordering::SeqCst) > 0 || owed_anywhere() > 0 {
+    while *held(&RUNNABLE) > 0 || owed_anywhere() > 0 {
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
 }
@@ -330,9 +346,14 @@ pub fn fail_publishes(count: u64) {
     *held(&FAILING_PUBLISHES) = count;
 }
 
-/// The store of `files` owes `count` records.
-fn note_owed(files: &store::Files, count: usize) {
+/// The store of `files` owes `count` records, as a job or a retry of the epoch `of` found it. What an earlier epoch
+/// finds owed is not counted: its records are published by nobody any more ([`Retry::again`] ends with the epoch), so
+/// a count of them would never go down.
+fn note_owed(of: u64, files: &store::Files, count: usize) {
     let mut owed = held(&OWED);
+    if of != epoch() {
+        return;
+    }
     if count == 0 {
         owed.remove(&files.db);
     } else {
@@ -363,14 +384,17 @@ pub fn withheld(device: &D32) -> Option<&'static str> {
 /// and its row goes to its own store, whose generation is gone).
 #[cfg(test)]
 pub fn abandon_all() {
-    EPOCH.fetch_add(1, Ordering::SeqCst);
+    {
+        let mut runnable = held(&RUNNABLE);
+        EPOCH.fetch_add(1, Ordering::SeqCst);
+        *runnable = 0;
+    }
     held(&QUEUES).clear();
     held(&QUEUED).clear();
     held(&ADMITTED).clear();
     held(&WITHHELD).clear();
     held(&OWED).clear();
     *held(&FAILING_PUBLISHES) = 0;
-    RUNNABLE.store(0, Ordering::SeqCst);
     ADMITTED_NOTICE.notify_all();
     FINISHED_NOTICE.notify_all();
 }
@@ -470,7 +494,7 @@ impl Retry {
         match store::at(&job.store, |s| s.owed()) {
             Ok(owed) if owed.is_empty() => None,
             Ok(owed) => {
-                note_owed(&job.store, owed.len());
+                note_owed(job.epoch, &job.store, owed.len());
                 Some(Retry {
                     set: job.set.clone(),
                     runtime: job.runtime.clone(),
@@ -510,7 +534,7 @@ impl Retry {
             }
         };
         let still = publish_each(&self.set, &self.runtime, &self.store, &owed);
-        note_owed(&self.store, still.len());
+        note_owed(self.epoch, &self.store, still.len());
         if still.is_empty() {
             log::info!("[econ-proof] every owed record is taken");
             return None;
@@ -631,7 +655,7 @@ fn publish_kept(job: &Job, records: Vec<store::Owed>) -> String {
     if still.is_empty() {
         String::new()
     } else {
-        note_owed(&job.store, still.len());
+        note_owed(job.epoch, &job.store, still.len());
         format!("kept; publishing again until taken: {}", still.join("; "))
     }
 }
@@ -964,8 +988,8 @@ fn wait_admitted(job: &Job, own: &Own) -> Result<(), Stop> {
     let mut parked = 0u64;
     loop {
         if let Some(found) = admitted.remove(&key) {
-            if parked > 0 && current(job) {
-                RUNNABLE.fetch_add(1, Ordering::SeqCst);
+            if parked > 0 {
+                runnable_more(job.epoch);
             }
             let (root, claim_ref) = found?;
             if (root, claim_ref) != (own.root, own.claim_ref()) {
@@ -980,7 +1004,7 @@ fn wait_admitted(job: &Job, own: &Own) -> Result<(), Stop> {
             return Err(Stop::LetGo("the SDK points at another fleet".into()));
         }
         if parked == ADMISSION_WAITS {
-            RUNNABLE.fetch_add(1, Ordering::SeqCst);
+            runnable_more(job.epoch);
             return Err(Stop::LetGo(format!(
                 "position {} not admitted after {ADMISSION_WAITS} waits: its admission makes the job again",
                 job.position
@@ -988,7 +1012,7 @@ fn wait_admitted(job: &Job, own: &Own) -> Result<(), Stop> {
         }
         if parked == 0 {
             log::info!("[econ-proof] admission-wait position={}", job.position);
-            RUNNABLE.fetch_sub(1, Ordering::SeqCst);
+            runnable_less(job.epoch);
         }
         parked += 1;
         admitted = match ADMITTED_NOTICE.wait_timeout(admitted, FETCH_SPACING) {
@@ -1784,4 +1808,39 @@ fn fetch_bound<T, R>(
             reasons.join("; ")
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A job of a fleet the tests left behind ends after the SDK points at the next one: what it still owes and what
+    /// it counted runnable are not the new fleet's, so [`settled`] answers for the new fleet at once.
+    /// MUTATION CONTROL: `note_owed` counting whatever epoch asks leaves a record nobody publishes any more, and
+    /// `settled` waits for it without end: red.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn a_job_of_an_earlier_fleet_leaves_nothing_the_next_one_waits_on() {
+        let files = store::Files {
+            db: PathBuf::from("an-earlier-fleet.db"),
+            tsv: PathBuf::from("an-earlier-fleet.tsv"),
+        };
+        abandon_all();
+        let earlier = epoch();
+        runnable_more(earlier);
+        abandon_all();
+
+        note_owed(earlier, &files, 2);
+        runnable_less(earlier);
+        runnable_more(earlier);
+        assert_eq!(owed_anywhere(), 0, "the earlier fleet's records");
+        tokio::time::timeout(std::time::Duration::from_secs(5), settled())
+            .await
+            .expect("nothing of the new fleet is owed or running");
+
+        note_owed(epoch(), &files, 2);
+        assert_eq!(owed_anywhere(), 2, "this fleet's records are waited on");
+        note_owed(epoch(), &files, 0);
+        assert_eq!(owed_anywhere(), 0);
+    }
 }
