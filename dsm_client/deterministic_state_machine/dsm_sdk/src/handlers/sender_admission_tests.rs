@@ -1124,6 +1124,9 @@ async fn a_transfer_its_policy_refuses_is_refused_before_the_senders_register_is
     );
 
     let tip_at_b = p.b.tip_with(&p.a);
+    // A device's prover reads cells of its own: what is asked from here on is
+    // the sync's.
+    crate::test_support::two_device::carries_settled().await;
     for node in &p.nodes.nodes {
         node.forget_requests();
     }

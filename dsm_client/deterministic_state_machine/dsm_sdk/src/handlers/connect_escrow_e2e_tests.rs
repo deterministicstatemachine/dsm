@@ -145,6 +145,9 @@ pub(super) async fn sync(wallet: &TestDevice, r: &TestDevice, relay: &ForwardRel
     let Reply::Sessions(synced) = reply(&invoke(wallet, "connect.sync", Vec::new()).await) else {
         panic!("connect.sync answered another reply");
     };
+    // The wallet's own process finishes its proof of what it did before
+    // another device is entered here, and the next to read it needs that proof.
+    crate::test_support::two_device::carries_settled().await;
     let answers = std::mem::take(&mut relay.held().responses);
     for answer in answers {
         reply(&invoke(r, "connect.app.respond", args_raw(answer)).await);
@@ -503,6 +506,8 @@ async fn a_match_nobody_joined_is_voided_and_the_stake_returns() {
         Payload::EscrowCreatedResponse(created) => created,
         other => panic!("escrow.create answered {other:?}"),
     };
+    // The vault's creation is read from the wallet's proof of it.
+    crate::test_support::two_device::carries_settled().await;
     adjudicate(&p.a, &own.vault_id, b"done").await;
     assert_eq!(balance(&p.a, &era()), whole_era(95));
     let foreign = request(&r, &relay, &sid_a, collect(&[&own.vault_id])).await;
@@ -614,6 +619,8 @@ async fn side_b_locks_only_against_a_stake_that_pays_it_on_b_wins() {
         Payload::EscrowCreatedResponse(created) => created,
         other => panic!("escrow.create answered {other:?}"),
     };
+    // The vault's creation is read from the wallet's proof of it.
+    crate::test_support::two_device::carries_settled().await;
 
     let against = request(
         &r,
@@ -986,6 +993,8 @@ async fn a_contribution_is_committed_under_the_grant_and_taken_back_by_its_owner
         Payload::EscrowCreatedResponse(created) => created,
         other => panic!("escrow.create answered {other:?}"),
     };
+    // The vault's creation is read from the wallet's proof of it.
+    crate::test_support::two_device::carries_settled().await;
     let foreign = request(&r, &relay, &sid, take_back(&[&own.vault_id])).await;
     assert_eq!(sync(&p.a, &r, &relay).await, "");
     failed(

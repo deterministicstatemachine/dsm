@@ -241,20 +241,20 @@ fn name_position_two(copy: &TestDevice) {
 /// the payer takes in between.
 ///
 /// As above, A pays B its whole payout (position 2) and restores a copy from
-/// before, naming position 2. This time the copy first takes a step no
-/// receiver takes: it creates a token, through the production route, as its
-/// position 3, standing on the root its claim left. Then it pays C what it
-/// holds, as position 4, standing on the root its own position 3 installed.
-/// C must be credited nothing: A paid that ERA to B.
+/// before, naming position 2. This time the copy first tries a step no
+/// receiver takes: it creates a token, through the production route, which
+/// would be its position 3, standing on the root its claim left. A step is
+/// proven from the step before it (DSM Amendment A47), and the copy never
+/// took position 2, so it has nothing to prove position 3 from and the step
+/// is refused. Then it pays C what it holds. C must be credited nothing: A
+/// paid that ERA to B.
 ///
-/// What a device holding nothing of A reads is reported with the result:
-/// whether the root position 4 stands on is the root registered one position
-/// back, and whether the root position 3 stands on is the root position 2
-/// installed.
+/// What a device holding nothing of A reads at positions 3 and 4 is reported
+/// with the result, and is a validated step at neither.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_spent_payout_funds_no_receiver_behind_the_payers_own_step() {
-    use super::node_e2e_tests::create_token;
+    use super::node_e2e_tests::ask_for_token;
     let payout = whole_era(100);
     let p = Pair::boot(100, 0).await;
     let mut c = TestDevice::create("C", 0x0C);
@@ -282,19 +282,28 @@ async fn a_spent_payout_funds_no_receiver_behind_the_payers_own_step() {
     assert_eq!(admitted(&copy), (1, after_the_claim));
     name_position_two(&copy);
 
-    // The copy's own step: a token, created through the production route.
-    create_token(&copy, "AGAIN", 1_000).await;
-    let (own_step_at, after_the_own_step) = admitted(&copy);
-    assert_eq!(own_step_at, 3, "the copy's token is A's position 3");
+    // The copy's own step: a token, asked for through the production route.
+    let own_step = ask_for_token(&copy, "AGAIN", 1_000).await;
+    let own_step_said = format!("{:?}", own_step.error_message);
+    assert!(
+        !own_step.success && own_step_said.contains("this device admitted nothing at 2"),
+        "the copy has no step at 2 to prove its next from: {own_step_said}"
+    );
+    assert_eq!(
+        admitted(&copy),
+        (2, after_the_claim),
+        "the copy took no step of its own"
+    );
     let held = copy.era_balance();
+    assert!(held > 0, "the copy still shows ERA that A paid B");
 
     // The copy pays C what it holds.
     let second = copy.send(&c, held).await;
     let second_said = settled(&c, &copy).await;
 
     d.enter();
-    let own_step = validated_from(&p.a, 3).await;
-    let to_c = validated_from(&p.a, 4).await;
+    let at_three = validated_from(&p.a, 3).await;
+    let at_four = validated_from(&p.a, 4).await;
     let released = releases_made();
     let root = |r: &[u8; 32]| crate::util::text_id::encode_base32_crockford(&r[..5]);
     let read = |step: &Result<([u8; 32], [u8; 32]), String>| match step {
@@ -305,40 +314,28 @@ async fn a_spent_payout_funds_no_receiver_behind_the_payers_own_step() {
         ),
         Err(refused) => format!("not validated: {refused}"),
     };
-    // Position 4's parent beside the root registered one position back, and
-    // position 3's parent beside the root position 2 installed.
-    let one_back = match (&to_c, &own_step) {
-        (Ok((stands_on, _)), Ok((_, installed))) if stands_on == installed => "the same root",
-        (Ok(_), Ok(_)) => "another root",
-        (Err(_refused), _) | (_, Err(_refused)) => "not read",
-    };
-    let two_back = match &own_step {
-        Ok((stands_on, _)) if *stands_on == after_paying_b => "the same root",
-        Ok(_) => "another root",
-        Err(_refused) => "not read",
-    };
-
     assert_eq!(
         (p.b.era_balance(), c.era_balance()),
         (payout, 0),
         "the reserve made {released} release of {payout} base units; B holds {payout} of it, and \
          C was credited {} more. The copy's send answered success={} ({:?}); the syncs said \
-         {second_said:?}. Roots: after A's claim {}; after A's payment to B (position 2) {}; \
-         after the copy's own step (position 3) {}. A device holding nothing of A reads \
-         position 3 as {}, and position 4 as {}. The root position 4 stands on, beside the root registered \
-         one position back: {}. The root position 3 stands on, beside the root position 2 \
-         installed: {}",
+         {second_said:?}. Roots: after A's claim {}; after A's payment to B (position 2) {}. A \
+         device holding nothing of A reads position 3 as {}, and position 4 as {}",
         c.era_balance(),
         second.success,
         second.error_message,
         root(&after_the_claim),
         root(&after_paying_b),
-        root(&after_the_own_step),
-        read(&own_step),
-        read(&to_c),
-        one_back,
-        two_back,
+        read(&at_three),
+        read(&at_four),
     );
+    for (position, step) in [(3, &at_three), (4, &at_four)] {
+        assert!(
+            matches!(step, Err(_refused)),
+            "position {position} of A is read as {}",
+            read(step)
+        );
+    }
 }
 
 /// What a payer with tooling of its own does to its restored copy: it adds

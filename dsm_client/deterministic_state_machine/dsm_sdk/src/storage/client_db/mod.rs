@@ -1514,8 +1514,7 @@ fn create_schema(conn: &Connection) -> Result<()> {
             CHECK (status IN (
                 'economic_admission_pending',
                 'pending_submit', 'submitting', 'submitted',
-                'submission_uncertain', 'finalization_checkpoint_pending',
-                'gc_pending', 'complete'
+                'submission_uncertain', 'gc_pending', 'complete'
             ))
         );
 
@@ -2950,7 +2949,7 @@ mod tests {
     }
 
     /// Finality-barrier staleness: the ONLY thing that keeps a gate alive is an
-    /// unsettled or checkpoint-pending online send behind it. Seeds a
+    /// unsettled online send behind it. Seeds a
     /// `sender_outbox` row for the local↔`cp` relationship in `status`.
     fn seed_outbox_row_for(
         local: [u8; 32],
@@ -3088,7 +3087,7 @@ mod tests {
         assert_eq!(gate.message_id, "new_msg");
     }
 
-    /// ANTI-VACUITY. A gate with NO unsettled or checkpoint-pending online send
+    /// ANTI-VACUITY. A gate with NO unsettled online send
     /// behind it is an orphan: cleared and admits. Without this, a decision that
     /// returned `StillPending` unconditionally would satisfy every refusal test.
     #[test]
@@ -3119,14 +3118,13 @@ mod tests {
         );
     }
 
-    /// A gate whose send is unsettled — OR locally finalized but not yet at
-    /// its checkpoint quorum — refuses and survives. The former "chain tip
-    /// moved off the gate's parent" rule is gone: after finalization the tip
-    /// HAS moved (it sits at the target) while the send is not yet final for
-    /// the peer, and that must not admit an offline transfer.
+    /// A gate whose send is unsettled refuses and survives, also where the
+    /// contact's tip already sits at the gate's target: the tip decides
+    /// nothing, and a send whose delivery is uncertain must not admit an
+    /// offline transfer.
     #[test]
     #[serial]
-    fn a_live_gate_refuses_and_survives_including_checkpoint_pending() {
+    fn a_live_gate_refuses_and_survives_with_the_tip_at_its_target() {
         crate::economic_fixtures::use_test_storage_dir();
         reset_database_for_tests();
         init_database().expect("init db");
@@ -3143,7 +3141,7 @@ mod tests {
             local,
             device_id,
             (parent, next),
-            "finalization_checkpoint_pending",
+            "submission_uncertain",
             0x13,
         );
 
