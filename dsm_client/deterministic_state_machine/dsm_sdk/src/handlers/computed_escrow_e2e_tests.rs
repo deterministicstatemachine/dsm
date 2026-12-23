@@ -1058,6 +1058,7 @@ async fn a_lock_is_refused_for_a_foreign_session_key_or_a_counterpart_that_does_
     )
     .await
     .expect("A's vault under another Y");
+    crate::test_support::two_device::carries_settled().await;
     refused(
         lock(&p.b, &p.a, &first, MatchSide::B, stake, Some(elsewhere)).await,
         "bound to another match",
@@ -1104,6 +1105,7 @@ async fn a_lock_is_refused_for_a_foreign_session_key_or_a_counterpart_that_does_
     )
     .await
     .expect("B's vault under A's terms");
+    crate::test_support::two_device::carries_settled().await;
     let b_mid = balance(&p.b, &era());
     refused(
         lock(&p.b, &p.a, &first, MatchSide::B, stake, Some(bs_own)).await,
@@ -1150,6 +1152,7 @@ async fn a_lock_is_refused_for_a_foreign_session_key_or_a_counterpart_that_does_
         .expect("A's hostile vault");
         hostile.push(vault);
     }
+    crate::test_support::two_device::carries_settled().await;
     refused(
         lock(&p.b, &p.a, &first, MatchSide::B, stake, Some(hostile[0])).await,
         "branches are not this match's mirrored",

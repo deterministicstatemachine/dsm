@@ -763,6 +763,28 @@ impl Own {
         dsm::economic::claim_envelope::economic_root_claim_envelope_digest(&self.claim)
     }
 
+    /// The position's step as the prover takes it: `genesis`/`device`'s, at `position` on `network`.
+    pub(crate) fn raw_step(
+        &self,
+        network: &[u8],
+        genesis: D32,
+        device: D32,
+        position: u64,
+    ) -> RawStep {
+        RawStep {
+            network: network.to_vec(),
+            genesis,
+            device,
+            position_prev: position.saturating_sub(1),
+            root_prev: self.root_prev,
+            claim: self.claim.clone(),
+            manifest: self.manifest.clone(),
+            witness: self.witness.clone(),
+            successor: self.successor.clone(),
+            authority: self.authority.clone(),
+        }
+    }
+
     /// The position's transition witness, as its manifest names it.
     pub fn witness(&self) -> &dsm::economic::witness::EconomicTransitionWitness {
         &self.witness_decoded
@@ -1153,18 +1175,7 @@ fn own_debit(job: &Job, own: &Own) -> Result<(), String> {
 }
 
 fn raw_step(job: &Job, own: &Own) -> RawStep {
-    RawStep {
-        network: job.network.clone(),
-        genesis: job.genesis,
-        device: job.device,
-        position_prev: job.position.saturating_sub(1),
-        root_prev: own.root_prev,
-        claim: own.claim.clone(),
-        manifest: own.manifest.clone(),
-        witness: own.witness.clone(),
-        successor: own.successor.clone(),
-        authority: own.authority.clone(),
-    }
+    own.raw_step(&job.network, job.genesis, job.device, job.position)
 }
 
 fn native_own(job: &Job, own: &Own) -> NativeOwn {

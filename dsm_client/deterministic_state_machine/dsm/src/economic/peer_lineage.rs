@@ -2954,6 +2954,23 @@ mod tests {
         }
     }
 
+    /// The activation root holds no debit: a credit naming position 0 as its
+    /// source is `Invalid`, and nothing is read.
+    #[test]
+    fn a_source_at_the_activation_root_is_invalid() {
+        let fetcher = CellsAt::new(Vec::new());
+        let verifier = Verifier::new(&fetcher, NETWORK, &NoneRecorded, &NoResolution)
+            .expect("the network's register");
+        match verifier.source_step(&PEER_G, &peer_d(), 0) {
+            Err(PeerLineageFailure::Invalid(why)) => {
+                assert!(why.contains("position 0 is the activation root"), "{why}")
+            }
+            other => panic!("a source at position 0 is Invalid, not {other:?}"),
+        }
+        assert!(fetcher.probed.borrow().is_empty());
+        assert_eq!(verifier.cost.get().source_steps, 0);
+    }
+
     /// A credit's source at a conditional position is not an online transfer:
     /// `Invalid`, and nothing behind it is read.
     #[test]

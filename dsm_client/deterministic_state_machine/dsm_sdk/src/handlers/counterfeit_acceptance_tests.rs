@@ -11,6 +11,12 @@
 //! These tests build each counterfeit with the producer's own
 //! builders, as modified software would, publish it to the network's storage
 //! nodes, and ask a device that holds nothing of the payer.
+//!
+//! A receiver takes a payer's step only with the proof of it (DSM Amendment
+//! A47). The payer's software tries to make one of each counterfeit, over its
+//! own real history: a step the rules do not allow has none, each test says
+//! which rule the prover refuses it for, and the receiver, finding none,
+//! refuses the step.
 
 use serial_test::serial;
 
@@ -128,14 +134,14 @@ fn self_loop_state(own: &TestDevice, operation: &Operation, entropy: u8) -> Rela
 /// Put every artifact of `parts` on the network's set, and register, under
 /// `device`'s own key, the claim naming them at `position` along the cell
 /// routed from `parent_root`. Asserts the claim is final there: the nodes
-/// took a step nobody validated.
+/// took a step nobody validated. The claim's exact bytes.
 async fn publish_and_register(
     device: &TestDevice,
     position: u64,
     parent_root: &[u8; 32],
     parent_claim: &[u8; 32],
     parts: &DsmAdmissionParts,
-) {
+) -> Vec<u8> {
     use crate::sdk::economic_registers::{
         register_economic_root, root_cell, root_claim_settlement, RootClaimSettlement,
     };
@@ -193,6 +199,7 @@ async fn publish_and_register(
         RootClaimSettlement::Final,
         "the counterfeit step at {position} is final at its cell: the nodes did not validate it"
     );
+    claim
 }
 
 /// `payer`'s first step: a credit of `amount` ERA that names, as its source,
@@ -203,7 +210,7 @@ async fn counterfeit_credit(
     source: &TestDevice,
     source_position: u64,
     amount: u64,
-) {
+) -> crate::sdk::econ_proof::engine::RawCredit {
     let transfer = signed_transfer(source, payer, amount);
     payer.enter();
     let core = payer.router().core_sdk.clone();
@@ -252,7 +259,7 @@ async fn counterfeit_credit(
         artifacts,
     )
     .expect("the producer's builders build what they are given");
-    publish_and_register(
+    let claim = publish_and_register(
         payer,
         1,
         &validated.economic_root(),
@@ -260,6 +267,52 @@ async fn counterfeit_credit(
         &parts,
     )
     .await;
+    let object = |what: &str| {
+        parts
+            .artifacts
+            .iter()
+            .find(|(_, _, purpose)| *purpose == what)
+            .map(|(_, bytes, _)| bytes.clone())
+            .expect("the step has the object")
+    };
+    crate::sdk::econ_proof::engine::RawCredit {
+        genesis: payer.genesis,
+        device: payer.device_id,
+        position_prev: 0,
+        root_prev: validated.economic_root(),
+        claim,
+        manifest: object("economic-admission-manifest"),
+        witness: object("economic-transition-witness"),
+        successor: object("economic-dsm-successor-evidence"),
+        authority: object("economic-authority-evidence"),
+    }
+}
+
+/// Why `credit` has no proof with `source`'s faucet claim, the only step the
+/// source ever took, as the debit that funds it.
+fn unprovable_from_the_faucet_claim(
+    credit: &crate::sdk::econ_proof::engine::RawCredit,
+    source: &TestDevice,
+) -> String {
+    use crate::sdk::econ_proof::{engine, history, job};
+    source.enter();
+    let faucet_at = client_db::economic_lineage::get_admitted_coordinate()
+        .expect("read")
+        .expect("the source's faucet claim")
+        .0;
+    let own = job::own_admitted(faucet_at).expect("the faucet claim's objects");
+    let step = own.raw_step(NETWORK, source.genesis, source.device_id, faucet_at);
+    let mut rec = engine::Recorder::new("counterfeit".into());
+    engine::prove_credit(
+        credit,
+        &step,
+        || Err("the source's step is taken as a debit".into()),
+        None,
+        &history::first(),
+        &mut rec,
+    )
+    .map(drop)
+    .expect_err("a credit no debit funds has no proof")
 }
 
 /// A source, a counterfeiting payer and a receiver new to both, all on one
@@ -277,9 +330,11 @@ async fn three_parties() -> (Pair, TestDevice) {
 
 /// Where [`next_step`] registered the payer's step, and the index in its
 /// witness of the mutation whose balance fell: what a payee's locator names.
+/// With them, the step's exact objects, which its carry would be proven from.
 struct Registered {
     position: u64,
     debit_mutation_index: u32,
+    objects: crate::sdk::econ_proof::engine::RawStep,
 }
 
 /// `payer`'s next step at its real admitted root: the relationship step
@@ -376,23 +431,31 @@ async fn next_step(
         witness,
         manifest,
         artifacts: vec![
-            (String::new(), witness_bytes, "economic-transition-witness"),
-            (String::new(), manifest_bytes, "economic-admission-manifest"),
             (
                 String::new(),
-                successor_bytes,
+                witness_bytes.clone(),
+                "economic-transition-witness",
+            ),
+            (
+                String::new(),
+                manifest_bytes.clone(),
+                "economic-admission-manifest",
+            ),
+            (
+                String::new(),
+                successor_bytes.clone(),
                 "economic-dsm-successor-evidence",
             ),
             (
                 String::new(),
-                authority.bytes,
+                authority.bytes.clone(),
                 "economic-authority-evidence",
             ),
         ],
         debit_mutation_index: None,
     };
     let position = pre_state.economic_position;
-    publish_and_register(
+    let claim = publish_and_register(
         payer,
         position,
         &validated.economic_root(),
@@ -403,6 +466,63 @@ async fn next_step(
     Registered {
         position,
         debit_mutation_index,
+        objects: crate::sdk::econ_proof::engine::RawStep {
+            network: NETWORK.to_vec(),
+            genesis: payer.genesis,
+            device: payer.device_id,
+            position_prev: position - 1,
+            root_prev: pre_root,
+            claim,
+            manifest: manifest_bytes,
+            witness: witness_bytes,
+            successor: successor_bytes,
+            authority: authority.bytes,
+        },
+    }
+}
+
+/// The record of the proof `payer`'s software makes of its registered step
+/// over its own real history, or why there is none.
+async fn proof_of(payer: &TestDevice, step: &Registered) -> Result<Vec<u8>, String> {
+    use crate::sdk::econ_proof::{bind, engine, history, store};
+    crate::test_support::two_device::carries_settled().await;
+    payer.enter();
+    let files = store::Files::of_this_device()?;
+    let parent = store::at(&files, |s| s.carry_at(step.objects.position_prev))?
+        .ok_or("the payer has no proof of the position before")?;
+    let siblings = store::at(&files, |s| s.history_for(step.position))?
+        .ok_or("the payer has no history witness for the position")?;
+    let parent = engine::decode_node(&parent)?;
+    let siblings = history::from_bytes(&siblings)?;
+    let mut rec = engine::Recorder::new("counterfeit".into());
+    let made = tokio::task::block_in_place(|| {
+        engine::prove_payment(&step.objects, &parent, &siblings, &mut rec)
+    })?;
+    bind::encode_carry(&made)
+}
+
+/// The step has no proof, for `rule`; the entered receiver, new to the payer,
+/// finds none and refuses it.
+async fn unprovable_and_refused(
+    payer: &TestDevice,
+    receiver: &TestDevice,
+    step: &Registered,
+    rule: &str,
+) {
+    match proof_of(payer, step).await {
+        Err(why) => assert!(why.contains(rule), "no proof, and for this rule: {why}"),
+        Ok(_) => panic!("a step the rules do not allow is proven"),
+    }
+    receiver.enter();
+    refused_without_a_proof(verify(payer, step.position).await);
+}
+
+fn refused_without_a_proof(answered: Result<ValidatedPeerTransition, PeerLineageFailure>) {
+    match answered {
+        Err(PeerLineageFailure::CarryRefused(
+            dsm::economic::payer_carry::CarryRefusal::Missing,
+        )) => {}
+        other => panic!("a step no proof is published for is never accepted: {other:?}"),
     }
 }
 
@@ -495,6 +615,20 @@ async fn a_debit_naming_another_lineage_is_never_accepted_by_its_device() {
     let embedded_parent = state.embedded_parent;
     let child_tip = state.compute_chain_tip();
     let registered = next_step(source, state, &debit).await;
+    let proof = proof_of(source, &registered)
+        .await
+        .expect("an honest, funded debit has its proof");
+    crate::sdk::econ_proof::transport::publish(
+        &crate::sdk::storage_set::canonical_set(NETWORK).expect("canonical set"),
+        &crate::sdk::econ_proof::transport::locator(
+            &source.genesis,
+            &source.device_id,
+            registered.position,
+        ),
+        &proof,
+    )
+    .await
+    .expect("the proof is published");
     let receipt = dsm::types::receipt_types::StitchedReceiptV2::new(
         source.genesis,
         source.device_id,
@@ -552,9 +686,8 @@ async fn a_debit_naming_another_lineage_is_never_accepted_by_its_device() {
 /// A credit whose source is the source's faucet claim, a step that debited
 /// nobody, is never accepted by a receiver new to the payer.
 ///
-/// MUTATION CONTROL: removing the requirement that a credit's source step be
-/// an online transfer (in `full_step` for `StepRole::Source`, and its twin in
-/// `prevalidate_sender_debit`) turns this red.
+/// MUTATION CONTROL: a prover that takes the source's step without reading it
+/// as a debit (`debit_step` in `prove_credit`) turns this red.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_credit_whose_source_is_a_faucet_claim_is_never_accepted() {
@@ -565,39 +698,38 @@ async fn a_credit_whose_source_is_a_faucet_claim_is_never_accepted() {
         .expect("read")
         .expect("the source's faucet claim")
         .0;
-    counterfeit_credit(payer, source, faucet_at, 10 * payout()).await;
+    let credit = counterfeit_credit(payer, source, faucet_at, 10 * payout()).await;
 
+    let why = unprovable_from_the_faucet_claim(&credit, source);
+    assert!(
+        why.starts_with("the payer's debit: "),
+        "the credit's source is refused as a debit: {why}"
+    );
     c.enter();
-    match verify(payer, 1).await {
-        Err(PeerLineageFailure::Invalid(why)) => assert!(
-            why.contains("not an online transfer"),
-            "the credit's source is refused as a debit: {why}"
-        ),
-        other => panic!("a credit sourced from a faucet claim is never accepted: {other:?}"),
-    }
+    refused_without_a_proof(verify(payer, 1).await);
 }
 
 /// A credit whose source is a peer's activation root, position 0, which holds
 /// no debit, is never accepted.
 ///
-/// MUTATION CONTROL: removing the position-0 refusal in `source_step` turns
-/// this red, or shows another check stops it first, which is recorded with
-/// the run.
+/// Core refuses the source itself too, at `source_step`: its own tests hold
+/// that; the receiver here stops before it, at the missing proof.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_credit_whose_source_is_an_activation_root_is_never_accepted() {
     let (p, c) = three_parties().await;
     let (source, payer) = (&p.a, &p.b);
-    counterfeit_credit(payer, source, 0, 10 * payout()).await;
+    let credit = counterfeit_credit(payer, source, 0, 10 * payout()).await;
 
+    // Position 0 has no step to prove the credit with. The step over it, the
+    // source's faucet claim, is no debit either.
+    let why = unprovable_from_the_faucet_claim(&credit, source);
+    assert!(
+        why.starts_with("the payer's debit: "),
+        "the activation root funds nothing: {why}"
+    );
     c.enter();
-    match verify(payer, 1).await {
-        Err(PeerLineageFailure::Invalid(why)) => assert!(
-            why.contains("position 0 is the activation root"),
-            "the activation root funds nothing: {why}"
-        ),
-        other => panic!("a credit sourced from an activation root is never accepted: {other:?}"),
-    }
+    refused_without_a_proof(verify(payer, 1).await);
 }
 
 /// A transfer of a token whose committed policy does not let it transfer is
@@ -606,15 +738,15 @@ async fn a_credit_whose_source_is_an_activation_root_is_never_accepted() {
 /// and then debits some of it to a receiver new to it. Its own wallet and
 /// Core's builder refuse the send, so it builds the step itself: the signed
 /// transfer carries the token's own committed policy, and the debit is the one a burn
-/// of the same amount writes. The receiver's provenance walk refuses the step,
+/// of the same amount writes. The receiver's provenance check refuses the step,
 /// and so does its whole acceptance (`prevalidate_incoming_transfer_admission`,
 /// which every payment its sync picks up goes through before anything is
 /// written), from the signed transfer, the locator of the registered debit
 /// and a receipt naming the step: nothing durable is left (owner question 9:
 /// the enforcement is Core's, past the payer's SDK).
 ///
-/// MUTATION CONTROL: removing the `transferable` refusal from the write set's
-/// Transfer arm turns this red: the receiver accepts the transfer.
+/// MUTATION CONTROL: removing the `transferable` refusal from the prover's
+/// Transfer arm (`successor_stream`) turns this red: the transfer is proven.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_transfer_of_a_token_whose_policy_forbids_transfers_is_never_accepted() {
@@ -658,14 +790,7 @@ async fn a_transfer_of_a_token_whose_policy_forbids_transfers_is_never_accepted(
     let state = chain_state(payer, &c, &transfer, 0x33);
     let step = next_step(payer, state.clone(), &same_debit).await;
 
-    c.enter();
-    match verify(payer, step.position).await {
-        Err(PeerLineageFailure::Invalid(why)) => assert!(
-            why.contains("does not let it move between holders"),
-            "refused by the token's committed policy: {why}"
-        ),
-        other => panic!("a transfer the token's policy forbids is never accepted: {other:?}"),
-    }
+    unprovable_and_refused(payer, &c, &step, "TokenNotTransferable").await;
 
     use crate::sdk::economic_admission_flow::{
         prevalidate_incoming_transfer_admission, IncomingTransfer,
@@ -709,8 +834,8 @@ async fn a_transfer_of_a_token_whose_policy_forbids_transfers_is_never_accepted(
     .map(drop)
     .expect_err("a transfer the token's policy forbids is never prepared for admission");
     assert!(
-        format!("{refusal}").contains("does not let it move between holders"),
-        "the acceptance is refused by the token's committed policy: {refusal}"
+        format!("{refusal}").contains("no carry is published for the payer's position"),
+        "the acceptance is refused with no proof of the step: {refusal}"
     );
     c.enter();
     let head = c.router().core_sdk.device_head().expect("a head");
@@ -733,10 +858,10 @@ async fn a_transfer_of_a_token_whose_policy_forbids_transfers_is_never_accepted(
 /// burns turned off, and then burns some of it. Its own wallet and Core's
 /// builder refuse the burn, so it builds the step itself: the signed burn
 /// carries the token's own committed policy, and the debit is the one a transfer of
-/// the same amount writes. A receiver new to the payer walks its history.
+/// the same amount writes.
 ///
-/// MUTATION CONTROL: removing the `burn_enabled` refusal from the write set's
-/// Burn arm turns this red: the receiver accepts the burn.
+/// MUTATION CONTROL: removing the `burn_enabled` refusal from the prover's
+/// Burn arm (`successor_stream`) turns this red: the burn is proven.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_burn_of_a_token_whose_policy_forbids_burns_is_never_accepted() {
@@ -778,14 +903,7 @@ async fn a_burn_of_a_token_whose_policy_forbids_burns_is_never_accepted() {
     let same_debit = signed_token_transfer(payer, &c, kept, "KEPT", 5);
     let step = next_step(payer, self_loop_state(payer, &burn, 0x34), &same_debit).await;
 
-    c.enter();
-    match verify(payer, step.position).await {
-        Err(PeerLineageFailure::Invalid(why)) => assert!(
-            why.contains("does not let it be burned"),
-            "refused by the token's committed policy: {why}"
-        ),
-        other => panic!("a burn the token's policy forbids is never accepted: {other:?}"),
-    }
+    unprovable_and_refused(payer, &c, &step, "TokenNotBurnable").await;
 }
 
 /// A debit that takes less from the payer than the transfer it signs sends
@@ -794,8 +912,8 @@ async fn a_burn_of_a_token_whose_policy_forbids_burns_is_never_accepted() {
 /// unit: the receiver would be credited the whole amount while the payer
 /// keeps all but one unit of it.
 ///
-/// MUTATION CONTROL: skipping the debit-delta check in the write-set
-/// verification turns this red: the receiver accepts the debit.
+/// MUTATION CONTROL: skipping the debit-delta check in the prover
+/// (`econ::debit_step_unsigned`) turns this red: the step is proven.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial]
 async fn a_debit_that_takes_less_than_it_sends_is_never_accepted() {
@@ -805,12 +923,11 @@ async fn a_debit_that_takes_less_than_it_sends_is_never_accepted() {
     let one = signed_transfer(payer, &c, 1);
     let step = next_step(payer, chain_state(payer, &c, &whole, 0x33), &one).await;
 
-    c.enter();
-    match verify(payer, step.position).await {
-        Err(PeerLineageFailure::Invalid(why)) => assert!(
-            why.contains("debit delta is not exactly the operation amount"),
-            "refused: the debit is not the amount sent: {why}"
-        ),
-        other => panic!("a debit smaller than the amount sent is never accepted: {other:?}"),
-    }
+    unprovable_and_refused(
+        payer,
+        &c,
+        &step,
+        "debit delta is not exactly the operation amount",
+    )
+    .await;
 }

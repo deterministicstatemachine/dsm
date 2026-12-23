@@ -1361,7 +1361,14 @@ async fn a_payment_asked_for_before_the_write_grant_arrives_waits_for_it() {
         }),
     )
     .await;
-    sync_clean(&p, &relay).await;
+    let synced = sync_and_deliver(&p, &relay).await;
+    assert!(
+        synced.sessions[0]
+            .last_error
+            .contains("write grant is not held yet"),
+        "{}",
+        synced.sessions[0].last_error
+    );
     let waiting = status(&p.a, &session, asked).await;
     assert_eq!(
         generated::ConnectOutcome::try_from(waiting.outcome),
