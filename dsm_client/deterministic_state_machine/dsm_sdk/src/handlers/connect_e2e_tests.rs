@@ -547,6 +547,8 @@ pub(super) async fn carried_out(b: &TestDevice, session: &[u8; 32], seq: u64) {
         entry.summary,
         entry.detail
     );
+    // Whoever reads what this wallet did next reads it through its proof.
+    crate::test_support::two_device::carries_settled().await;
 }
 
 pub(super) async fn status(

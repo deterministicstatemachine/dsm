@@ -109,8 +109,9 @@ fn head_root(chain: &dsm::sofi::resolution::VaultChain) -> [u8; 32] {
     chain.head().expect("an established chain has a head").1
 }
 
-pub(super) async fn create_token(d: &TestDevice, ticker: &str, supply: u128) -> [u8; 32] {
-    let r = invoke(
+/// What `d`'s wallet answers when it is asked to create `ticker`.
+pub(super) async fn ask_for_token(d: &TestDevice, ticker: &str, supply: u128) -> AppResult {
+    invoke(
         d,
         "token.create",
         args(&generated::TokenCreateRequest {
@@ -124,7 +125,11 @@ pub(super) async fn create_token(d: &TestDevice, ticker: &str, supply: u128) -> 
             ..Default::default()
         }),
     )
-    .await;
+    .await
+}
+
+pub(super) async fn create_token(d: &TestDevice, ticker: &str, supply: u128) -> [u8; 32] {
+    let r = ask_for_token(d, ticker, supply).await;
     assert!(r.success, "token.create: {:?}", r.error_message);
     d.enter();
     crate::storage::client_db::token_registry::get_token_by_ticker(ticker)

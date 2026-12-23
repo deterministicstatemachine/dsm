@@ -259,6 +259,12 @@ async fn an_iphone_is_rung_through_apns_and_its_wake_runs_the_sync() {
         })
     })
     .await;
+    // A node holds a doorbell a moment before the app has read its answer.
+    until(
+        "the doorbells covering the fleet",
+        inbox_doorbell::covers_fleet,
+    )
+    .await;
 
     put_app(Screen::Hidden);
     let backgrounded = inbox_poller::stop_poller_for_lifecycle().expect("the lifecycle stop");
