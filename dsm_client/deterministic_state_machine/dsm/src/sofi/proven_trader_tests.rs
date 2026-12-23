@@ -672,6 +672,7 @@ impl Trader {
     }
 }
 
+#[cfg(test)]
 impl Market {
     /// The vault `j` after `amount_in` is paid into it, and the hop paying it.
     fn hop(&self, (j, pays): (usize, Pays), amount_in: u64) -> (SwapHop, VaultStateLeaf) {
