@@ -9,10 +9,7 @@ use super::*;
 use crate::economic_fixtures::whole_era;
 use crate::sdk::b0x_sdk::{B0xSDK, OFFLINE_BOUNDARY_NOTICE_METHOD};
 use crate::sdk::economic_registers::asked_cells;
-use crate::storage::client_db::economic_lineage::{
-    get_admitted_coordinate, latest_offline_account, offline_account_below,
-};
-use crate::storage::client_db::offline_boundary_notices::owed_to;
+use crate::storage::client_db::economic_lineage::{get_admitted_coordinate, latest_offline_account};
 use crate::test_support::appliance::{HostAppliance, InstalledPair};
 use dsm::economic::peer_lineage::PeerOfflineAccount;
 use dsm::economic::register::economic_root_register_key;
@@ -139,33 +136,38 @@ async fn a_receiver_that_has_not_synced_since_the_load_refuses_the_first_payment
     assert!(recorded_by(&pair.b, &pair.a, &appliance).is_none());
 }
 
-/// A's load, an online payment of A's on the same relationship, then B's sync:
-/// the notice came on the route of the tip it was sent at, and the payment moves
-/// that tip. B takes both, and A's first offline payment after them.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn a_load_followed_by_an_online_payment_still_reaches_the_contact() {
-    let (pair, a, b, appliance) = loaded_with_no_sync_since().await;
-    let sent = pair.a.send(&pair.b, whole_era(5)).await;
-    assert!(sent.success, "A's online send: {:?}", sent.error_message);
-    let synced = pair.b.sync().await;
-    assert_eq!(synced.errors, Vec::<String>::new(), "B's sync");
-    assert_eq!(
-        pair.b.era_balance(),
-        whole_era(5),
-        "B took the online payment"
-    );
-    assert!(
-        recorded_by(&pair.b, &pair.a, &appliance).is_some(),
-        "B's sync recorded the load"
-    );
-    pair.a.sync().await;
-
-    let commitment = offline_step(&a, &b, bearer_transfer(&b, whole_era(7))).await;
-    assert_committed_on_both(&a, &b, &commitment);
-    b.device.enter();
-    assert_eq!(pending_era(), whole_era(7), "B holds the payment pending");
-}
+// Off since 2026-12-22 (owner: "leave the offline off the path for right,
+// just at this moment"): an offline step has no proof yet, so no receiver
+// takes what its wallet does online after it (DSM Amendment A47). The code
+// is kept as it was, to come back with that proof.
+//
+// /// A's load, an online payment of A's on the same relationship, then B's sync:
+// /// the notice came on the route of the tip it was sent at, and the payment moves
+// /// that tip. B takes both, and A's first offline payment after them.
+// #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// #[serial]
+// async fn a_load_followed_by_an_online_payment_still_reaches_the_contact() {
+//     let (pair, a, b, appliance) = loaded_with_no_sync_since().await;
+//     let sent = pair.a.send(&pair.b, whole_era(5)).await;
+//     assert!(sent.success, "A's online send: {:?}", sent.error_message);
+//     let synced = pair.b.sync().await;
+//     assert_eq!(synced.errors, Vec::<String>::new(), "B's sync");
+//     assert_eq!(
+//         pair.b.era_balance(),
+//         whole_era(5),
+//         "B took the online payment"
+//     );
+//     assert!(
+//         recorded_by(&pair.b, &pair.a, &appliance).is_some(),
+//         "B's sync recorded the load"
+//     );
+//     pair.a.sync().await;
+//
+//     let commitment = offline_step(&a, &b, bearer_transfer(&b, whole_era(7))).await;
+//     assert_committed_on_both(&a, &b, &commitment);
+//     b.device.enter();
+//     assert_eq!(pending_era(), whole_era(7), "B holds the payment pending");
+// }
 
 /// A contact checks a load one hop (DSM Amendment A14): from that step's own
 /// parent, reading nothing behind it. A pays B three times online before it loads,
@@ -237,73 +239,78 @@ async fn a_contact_checks_a_load_one_hop_and_reads_nothing_behind_it() {
     );
 }
 
-/// Every boundary since a contact was last told reaches it in order, each
-/// continuing the account the one before it left. A contact added after them
-/// walks the payer when it adds it (DSM Amendment A36), recording every
-/// boundary on the way, and is told at the payer's next sync of the latest,
-/// which continues the account the walk recorded. Once told, a contact is owed
-/// nothing more. MUTATION CONTROL:
-/// a sync that does not tell contacts leaves C with no record and turns this red.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[serial]
-async fn each_contact_is_told_what_it_is_owed_of_a_payers_boundaries() {
-    let (pair, a, _b, appliance) = loaded_with_no_sync_since().await;
-    a.device.enter();
-    let loaded_at = crate::economic_fixtures::admitted_position().expect("A is activated");
-    a.device
-        .offline_boundary("wallet.unloadOffline", "5.00")
-        .await
-        .expect("the unload");
-    let unloaded_at = crate::economic_fixtures::admitted_position().expect("A is activated");
-    assert_eq!(unloaded_at, loaded_at + 1);
-    let bundle = appliance.pin().bundle;
-
-    // B was told of both as each was admitted, and takes them in order.
-    let synced = pair.b.sync().await;
-    assert_eq!(synced.errors, Vec::<String>::new(), "B's sync");
-    let recorded = recorded_by(&pair.b, &pair.a, &appliance).expect("B recorded the boundaries");
-    assert_eq!(recorded.economic_position(), unloaded_at);
-    pair.b.enter();
-    let before = offline_account_below(&pair.a.genesis, &pair.a.device_id, &bundle, unloaded_at)
-        .expect("the store reads")
-        .expect("B recorded the load before the unload");
-    assert_eq!(before.economic_position(), loaded_at);
-
-    // C arrives after both. Establishing the relationship takes a sync on
-    // each side (DSM Amendment A33), and every sync of A's tells its contacts
-    // what they are owed: C is told during the establishment, once.
-    let mut c = TestDevice::create("C", 0x0C);
-    c.boot(&pair.fleet).await;
-    c.add_and_establish(&pair.a).await;
-    pair.a.add_and_establish(&c).await;
-    let told = pair.a.sync().await;
-    assert_eq!(told.errors, Vec::<String>::new(), "A's sync");
-    pair.a.enter();
-    assert_eq!(
-        owed_to(&c.device_id, unloaded_at).unwrap(),
-        Vec::<u64>::new(),
-        "C is told once"
-    );
-    assert_eq!(
-        owed_to(&pair.b.device_id, unloaded_at).unwrap(),
-        Vec::<u64>::new(),
-        "B was told as each boundary was admitted"
-    );
-
-    let synced = c.sync().await;
-    assert_eq!(synced.errors, Vec::<String>::new(), "C's sync");
-    let recorded = recorded_by(&c, &pair.a, &appliance).expect("C recorded the unload");
-    assert_eq!(recorded.economic_position(), unloaded_at);
-    c.enter();
-    let walked = offline_account_below(&pair.a.genesis, &pair.a.device_id, &bundle, unloaded_at)
-        .expect("the store reads")
-        .expect("C's walk of A at the add recorded the load");
-    assert_eq!(
-        walked.economic_position(),
-        loaded_at,
-        "C walked A when it added it, through the load"
-    );
-}
+// Off since 2026-12-22 (owner: "leave the offline off the path for right,
+// just at this moment"): an offline step has no proof yet, so no receiver
+// takes what its wallet does online after it (DSM Amendment A47). The code
+// is kept as it was, to come back with that proof.
+//
+// /// Every boundary since a contact was last told reaches it in order, each
+// /// continuing the account the one before it left. A contact added after them
+// /// walks the payer when it adds it (DSM Amendment A36), recording every
+// /// boundary on the way, and is told at the payer's next sync of the latest,
+// /// which continues the account the walk recorded. Once told, a contact is owed
+// /// nothing more. MUTATION CONTROL:
+// /// a sync that does not tell contacts leaves C with no record and turns this red.
+// #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// #[serial]
+// async fn each_contact_is_told_what_it_is_owed_of_a_payers_boundaries() {
+//     let (pair, a, _b, appliance) = loaded_with_no_sync_since().await;
+//     a.device.enter();
+//     let loaded_at = crate::economic_fixtures::admitted_position().expect("A is activated");
+//     a.device
+//         .offline_boundary("wallet.unloadOffline", "5.00")
+//         .await
+//         .expect("the unload");
+//     let unloaded_at = crate::economic_fixtures::admitted_position().expect("A is activated");
+//     assert_eq!(unloaded_at, loaded_at + 1);
+//     let bundle = appliance.pin().bundle;
+//
+//     // B was told of both as each was admitted, and takes them in order.
+//     let synced = pair.b.sync().await;
+//     assert_eq!(synced.errors, Vec::<String>::new(), "B's sync");
+//     let recorded = recorded_by(&pair.b, &pair.a, &appliance).expect("B recorded the boundaries");
+//     assert_eq!(recorded.economic_position(), unloaded_at);
+//     pair.b.enter();
+//     let before = offline_account_below(&pair.a.genesis, &pair.a.device_id, &bundle, unloaded_at)
+//         .expect("the store reads")
+//         .expect("B recorded the load before the unload");
+//     assert_eq!(before.economic_position(), loaded_at);
+//
+//     // C arrives after both. Establishing the relationship takes a sync on
+//     // each side (DSM Amendment A33), and every sync of A's tells its contacts
+//     // what they are owed: C is told during the establishment, once.
+//     let mut c = TestDevice::create("C", 0x0C);
+//     c.boot(&pair.fleet).await;
+//     c.add_and_establish(&pair.a).await;
+//     pair.a.add_and_establish(&c).await;
+//     let told = pair.a.sync().await;
+//     assert_eq!(told.errors, Vec::<String>::new(), "A's sync");
+//     pair.a.enter();
+//     assert_eq!(
+//         owed_to(&c.device_id, unloaded_at).unwrap(),
+//         Vec::<u64>::new(),
+//         "C is told once"
+//     );
+//     assert_eq!(
+//         owed_to(&pair.b.device_id, unloaded_at).unwrap(),
+//         Vec::<u64>::new(),
+//         "B was told as each boundary was admitted"
+//     );
+//
+//     let synced = c.sync().await;
+//     assert_eq!(synced.errors, Vec::<String>::new(), "C's sync");
+//     let recorded = recorded_by(&c, &pair.a, &appliance).expect("C recorded the unload");
+//     assert_eq!(recorded.economic_position(), unloaded_at);
+//     c.enter();
+//     let walked = offline_account_below(&pair.a.genesis, &pair.a.device_id, &bundle, unloaded_at)
+//         .expect("the store reads")
+//         .expect("C's walk of A at the add recorded the load");
+//     assert_eq!(
+//         walked.economic_position(),
+//         loaded_at,
+//         "C walked A when it added it, through the load"
+//     );
+// }
 
 /// A notice is discovery and no authority. From a contact holding no boundary at
 /// all: a notice naming the activation root and one whose bytes are no position
