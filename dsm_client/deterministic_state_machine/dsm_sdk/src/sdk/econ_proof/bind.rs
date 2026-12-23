@@ -88,14 +88,15 @@ pub fn encode_carry(carry: &Node) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// A carry record's carry, with its encoded size.
+/// A carry record's carry, with its encoded size. What a published record includes after its carry is Core's to read
+/// (`payer_carry::StandsOn`).
 pub fn decode_carry(bytes: &[u8]) -> Result<(Node, usize), String> {
     let mut rest = bytes
         .strip_prefix(CARRY_MAGIC)
         .ok_or("not a carry record")?;
     let node = engine::take(&mut rest).ok_or("the carry record is cut short")?;
-    if !rest.is_empty() {
-        return Err("the carry record has bytes past its carry".into());
+    if !rest.is_empty() && (engine::take(&mut rest).is_none() || !rest.is_empty()) {
+        return Err("the carry record has bytes past its carry and what it includes".into());
     }
     Ok((engine::decode_node(node)?, node.len()))
 }

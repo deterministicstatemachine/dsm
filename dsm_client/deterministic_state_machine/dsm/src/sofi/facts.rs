@@ -851,7 +851,7 @@ mod tests {
     use crate::economic::lineage::ValidatedEconomicRoot;
     use crate::route_chain::fixtures::{committed_set, committed_set_id, Cell};
     use crate::route_chain::ROUTE_LEN;
-    use crate::sofi::exercise::fixtures::exercise as build_exercise;
+    use crate::sofi::exercise::fixtures::{exercise as build_exercise, held as held_claim};
     use crate::sofi::exercise::{attempt_resolution, recognize_exercise, AttemptCell};
     use crate::sofi::lineage::advance_resolved;
     use crate::sofi::publication::Publication;
@@ -860,7 +860,8 @@ mod tests {
         classify_attempt, resolve_position, trader_parent_impossible, walk, AttemptClass,
         Incomplete, KeyFacts, Resolution,
     };
-    use crate::sofi::validation::fixtures::{held_claim, swap_fixture_n, Fixture};
+    use crate::sofi::proven_trader_tests::swap_fixture_n;
+    use crate::sofi::validation::fixtures::Fixture;
     use crate::sofi::validation::trader_credits;
     use crate::sofi::wire::{TraderFulfillmentBody, TraderPrecommitBody};
     use crate::types::device_state::DeviceState;
@@ -1754,8 +1755,8 @@ mod tests {
     /// Audit SA-48: a three-hop route never holds a vault's key: this
     /// release does not run the route (`ROUTE_MAX_LEGS`, SoFi §19.4 rule 2,
     /// §31 stage 9). One proof holds at most `ROUTE_MAX_LEGS` steps (SoFi
-    /// Amendment S45), so bytes carrying the route carry a proof of fewer
-    /// legs than it has: they are no exercise, no member admits them at a
+    /// Amendment S45), so bytes carrying the route can only carry another
+    /// trade's proof, of fewer legs than it has: they are no exercise, no member admits them at a
     /// leg's key, and a cell holding them reads open. Rebuilt from its
     /// published objects, where it carries no record, the operation is
     /// refuted by its own bytes, and a key final on its `E` is skipped with

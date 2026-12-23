@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! The econ-proof module's own tests: the two engines pinned apart and refusing each other's proofs; the history
+//! The econ-proof module's own tests: the engine and its two programs pinned; the history
 //! witness kept from the last merge alone; from Core's repeated-payments vector (every object in it passed Core's
 //! checks through the production route), A's faucet claim carried from RC_1, the payer's carry and the payee's credit
 //! carry made by this module's engine, the bundle bound to the native debit, and every refusal the owner named; and,
@@ -11,8 +11,7 @@ use super::bind::{self, NativeDebit, NativeOwn};
 use super::engine::{self, Node, RawCredit, RawStep, Recorder, D32};
 use super::history;
 use super::transport;
-use econ_aggregation::{aggregate_economic, GuestVersion, OutputClaims};
-use econ_isa::Prover as _;
+use econ_aggregation::{GuestVersion, OutputClaims};
 use econ_vault_step as vs;
 use std::collections::BTreeMap;
 
@@ -32,102 +31,24 @@ const NS_WITNESS: &str = "DSM/economic-transition-witness/v1";
 const NS_SUCCESSOR: &str = "DSM/economic-dsm-successor-evidence/v1";
 const NS_AUTHORITY: &str = "DSM/economic-authority-evidence/v1";
 
-// ── The two engines ─────────────────────────────────────────────────────────
+// ── The engine ──────────────────────────────────────────────────────────────
 
 #[test]
-fn the_two_engines_are_pinned_apart() {
-    engine::engines_pinned().expect("both engines are the pinned ones");
+fn the_engine_is_pinned() {
+    engine::engine_pinned().expect("the engine is the pinned one");
     assert_eq!(econ_verifier::TAG, b"leanvm-e1");
-    assert_eq!(vault_verifier::TAG, b"leanvm-b3");
-    assert_ne!(engine::econ_program_iv(), engine::vault_program_iv());
-    // Beta's vault program, as the vault engine this build links (the crates Core links, unchanged from main)
-    // computes it: the digest main's build gives.
-    assert_eq!(engine::vault_program_iv(), engine::VAULT_PROGRAM_IV);
     assert_eq!(engine::econ_program_iv(), engine::ECON_PROGRAM_IV);
-    // The economic engine's own first program is not beta's vault program: e1 changed it, so a vault proof Core
-    // makes is never a proof of either of the economic engine's programs.
-    let e1_v1 = engine::hex(
+    // Its first program (vault steps alone) is another program: a proof of it is no proof of the economic one.
+    let first = engine::hex(
         &econ_aggregation::guest_of(GuestVersion::V1)
             .bytecode()
             .fiat_shamir_iv(),
     );
     assert_eq!(
-        e1_v1,
+        first,
         "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa1ac798b4f21b38d6"
     );
-    assert_ne!(e1_v1, engine::vault_program_iv());
-}
-
-/// A vault proof made by Core's engine and an economic proof made by the economic engine: each engine accepts its
-/// own and refuses the other's, whichever way the bytes are read.
-#[test]
-fn each_engine_refuses_the_others_proof() {
-    use vault_isa::Prover as _;
-    vault_prover::StableProver::init();
-    econ_prover::StableProver::init();
-
-    let f = &vault_step_b3::fixture::chain(11, 1)[0];
-    let step = vault_aggregation::VaultStep {
-        witness: f.witness.clone(),
-        r_prev: f.r_prev,
-    };
-    let (vault_claims, vault_proof, _) =
-        vault_aggregation::aggregate_with_vault::<vault_prover::StableProver>(
-            &[],
-            Vec::new(),
-            Vec::new(),
-            None,
-            vault_aggregation::OutputClaims::All,
-            1,
-            &[step],
-        )
-        .expect("Core's engine proves a vault step");
-    assert!(
-        vault_proof.verify(&vault_claims),
-        "the vault engine accepts its own proof"
-    );
-
-    let g = &econ_vault_step::fixture::chain(11, 1)[0];
-    let step2 = econ_aggregation::VaultStep {
-        witness: g.witness.clone(),
-        r_prev: g.r_prev,
-    };
-    let econ_node = aggregate_economic::<econ_prover::StableProver>(
-        &[],
-        vec![],
-        vec![],
-        None,
-        OutputClaims::All,
-        1,
-        std::slice::from_ref(&step2),
-    )
-    .expect("the economic engine proves");
-    assert!(
-        econ_node.1.verify_economic(&econ_node.0),
-        "the economic engine accepts its own proof"
-    );
-
-    // The economic proof, read by the vault engine: the bytes decode, and it is refused.
-    let econ_as_vault = vault_aggregation::AggregateProof::from_bytes(&econ_node.1.to_bytes())
-        .expect("the economic proof's bytes decode for the vault engine");
-    let econ_claims_as_vault =
-        vault_aggregation::AggregateClaims::from_bytes(&econ_node.0.claims.to_bytes())
-            .expect("the economic claims' bytes decode for the vault engine");
-    assert!(
-        !econ_as_vault.verify(&econ_claims_as_vault),
-        "the vault engine accepted an economic proof"
-    );
-    // The vault proof, read by the economic engine, as either of its programs: the bytes decode, and it is refused.
-    let vault_bytes = vault_proof.to_bytes();
-    let claims_bytes = vault_claims.to_bytes();
-    let proof = econ_aggregation::AggregateProof::from_bytes(&vault_bytes)
-        .expect("the vault proof decodes as V1");
-    let claims = econ_aggregation::AggregateClaims::from_bytes(&claims_bytes)
-        .expect("the vault claims decode");
-    assert!(
-        !proof.verify(&claims),
-        "the economic engine's first program accepted a vault proof"
-    );
+    assert_ne!(first, engine::econ_program_iv());
 }
 
 // ── The history witness ─────────────────────────────────────────────────────
@@ -579,7 +500,7 @@ fn debit_objects(r: &RawStep) -> dsm::economic::payer_carry::DebitObjects<'_> {
 /// from Core's vector: A's carry of payment 1 is verified and bound to the debit Core accepts; then each carry the
 /// owner's "Missing or invalid proofs must result in rejection" covers is refused by Core, each for its own reason:
 /// none at all, a valid carry of another payment, a stale carry, another device's carry, a tampered carry, and a
-/// proof of the vault engine.
+/// proof of a vault step alone.
 /// MUTATION CONTROL: dropping any one of Core's checks (position, register, device, claim, source fact, the proof)
 /// turns its line red.
 #[test]
@@ -689,24 +610,23 @@ fn core_accepts_a_step_only_through_its_own_bound_carry() {
         CarryRefusal::DoesNotVerify
     );
 
-    // 6. A proof of the vault engine, under a statement naming A's step as a carry owing nothing.
-    use vault_isa::Prover as _;
-    vault_prover::StableProver::init();
-    let v = &vault_step_b3::fixture::chain(11, 1)[0];
+    // 6. A proof of the engine's first program (a vault step alone), under a statement naming A's step as a carry
+    // owing nothing.
+    let v = &vs::fixture::chain(11, 1)[0];
     let (vault_claims, vault_proof, _) =
-        vault_aggregation::aggregate_with_vault::<vault_prover::StableProver>(
+        econ_aggregation::aggregate_with_vault::<econ_prover::StableProver>(
             &[],
             Vec::new(),
             Vec::new(),
             None,
-            vault_aggregation::OutputClaims::All,
+            OutputClaims::All,
             1,
-            &[vault_aggregation::VaultStep {
+            &[econ_aggregation::VaultStep {
                 witness: v.witness.clone(),
                 r_prev: v.r_prev,
             }],
         )
-        .expect("the vault engine proves");
+        .expect("the first program proves a vault step");
     let claims = econ_aggregation::AggregateClaims::from_bytes(&vault_claims.to_bytes())
         .expect("the vault claims decode");
     let mut statement = carried_statement(&a2);
@@ -1699,27 +1619,55 @@ fn core_accepts_each_sofi_step_only_through_its_own_bound_carry() {
     }
 }
 
-/// Resolved SoFi positions (Core's `derive_resolved`), each carried in its one proof over the register's carry before
-/// it ([`engine::prove_resolved`]), then a payment over the last of them: register B of the SoFi vector (b1 its faucet
+/// The trade of a row of the resolved vector, its vaults' steps as the row states them.
+mod sofi_trade {
+    use econ_vault_step as vault_step;
+    include!("../../../../../../research/leanvm_econ/crates/vault_step/tests/common/sofi_trade.rs");
+    /// The proof of `row`'s trade over `children`, as Core makes it (`dsm::sofi::vault_proof`).
+    pub(super) fn proven(
+        f: &std::collections::BTreeMap<&'static str, &'static [u8]>,
+        row: &str,
+        history: &[[u8; 32]],
+        children: &[super::Node],
+    ) -> Result<super::Node, econ_aggregation::AggregateError> {
+        let trade = trade_row(f, row);
+        let w = econ_aggregation::EconomicResolved {
+            resolved: vault_step::econ_resolved_program::Resolved {
+                held: f[format!("{row}_held").as_str()],
+                parent_envelope: f.get(format!("{row}_parent").as_str()).copied(),
+                trade: Some(trade.trade()),
+            },
+            history: history.to_vec(),
+        };
+        let (claims, proof, _) = econ_aggregation::aggregate_economic_work::<
+            econ_prover::StableProver,
+        >(
+            children, 1, econ_aggregation::EconomicWork::Resolved(&w)
+        )?;
+        Ok((claims, proof))
+    }
+}
+
+/// Resolved SoFi positions (Core's `derive_resolved`) in a register: register B of the SoFi vector (b1 its faucet
 /// claim from RC_2, b2 and b3 setups), then `sofi_resolved.bin`'s r1 (a realized swap over b3's single-root claim), r2
 /// (a realized swap over r1's conditional claim), r3 (a void position over r2's), d7 (a payment of 100 T over r3's
-/// carry, its claim naming r3's `C_q`), r4 (a realized escrow release over d7's single-root claim) and m1 (a realized
-/// route of two legs over r4's conditional claim). Each resolved carry is this device's native post-state
+/// carry, its claim naming r3's `C_q`), b4 (a setup), r4 (a realized escrow release) and m1 (a realized route of two
+/// legs over r4's conditional claim). A realized position's carry is its trade's one proof, over its parent's and its
+/// vaults' proofs; a void one's is [`engine::prove_void`]'s. Each is this device's native post-state
 /// (`check_own_carry`: the root and claim entry Core admitted), and the payment's carry is the one Core accepts
-/// (`verified_carry`, `bind_to_debit`). Refused: r2 over b3's carry (not its parent), r1 read as void (a carry of the
-/// parent's root where Core installed the realize root), r1 under another `C_q`.
+/// (`verified_carry`, `bind_to_debit`). Refused: r3 over b3's carry (not its parent), r1 claimed void (a carry of the
+/// parent's root where Core installed the realize root), r3 under another `C_q`.
 #[test]
 fn a_resolved_sofi_position_is_one_proof_and_the_register_goes_on_from_it() {
     use dsm::economic::payer_carry::{bind_to_debit, verified_carry};
-    engine::init().expect("the engines");
+    engine::init().expect("the engine");
     let f = vs::econ::vector_fields(SOFI_VECTOR).expect("the SoFi step vector");
     let rf = vs::econ::vector_fields(RESOLVED_VECTOR).expect("the resolved vector");
     let field = |row: &str, name: &str| -> &'static [u8] { rf[format!("{row}_{name}").as_str()] };
     let d = |row: &str, name: &str| -> D32 { field(row, name).try_into().expect("32 bytes") };
-    let resolved = |row: &str| engine::RawResolved {
+    let void = |row: &str| engine::RawVoid {
         held: field(row, "held").to_vec(),
         parent_envelope: rf.get(format!("{row}_parent").as_str()).map(|b| b.to_vec()),
-        realized: field(row, "outcome") == b"realized",
     };
     let next = |w: &[D32], k: &Node| {
         history::next(w, &history::entry_of(&carried_statement(k))).expect("the next witness")
@@ -1760,10 +1708,9 @@ fn a_resolved_sofi_position_is_one_proof_and_the_register_goes_on_from_it() {
         claim_entry: d(row, "claim_entry"),
     };
 
-    // Refused before any proof is made: r2 over a carry that is not its parent.
+    // Refused before any proof is made: r3 over a carry that is not its parent.
     let proven = rec.stages.len();
-    let why =
-        engine::prove_resolved(&resolved("r2"), &b3, &witness, &mut rec).expect_err("r2 over b3");
+    let why = engine::prove_void(&void("r3"), &b3, &witness, &mut rec).expect_err("r3 over b3");
     assert!(why.contains(econ_aggregation::PARENT_MISSING), "{why}");
     assert_eq!(
         rec.stages.len(),
@@ -1771,61 +1718,59 @@ fn a_resolved_sofi_position_is_one_proof_and_the_register_goes_on_from_it() {
         "nothing was proven for a refused position"
     );
 
-    // r1 read as void: a proof of the parent's root, which is not the root Core installed.
-    let mut void = resolved("r1");
-    void.realized = !void.realized;
-    if let Ok(k) = engine::prove_resolved(&void, &b3, &witness, &mut rec) {
-        let why = bind::check_own_carry(&k, &native("r1")).expect_err("r1 read as void");
-        assert!(why.contains("root"), "{why}");
-    }
-    // r1 under another C_q (its first byte changed): no carry of the claim Core holds there.
-    let mut other = resolved("r1");
-    other.held[0] ^= 1;
-    if let Ok(k) = engine::prove_resolved(&other, &b3, &witness, &mut rec) {
-        let why = bind::check_own_carry(&k, &native("r1")).expect_err("r1 under another C_q");
-        assert!(why.contains("claim"), "{why}");
-    }
+    // r1, realized, claimed void: a proof of the parent's root, which is not the root Core installed.
+    let k = engine::prove_void(&void("r1"), &b3, &witness, &mut rec)
+        .expect("a void outcome is always provable: Core selects the outcome");
+    let why = bind::check_own_carry(&k, &native("r1")).expect_err("r1 claimed void");
+    assert!(why.contains("root"), "{why}");
 
-    // r1, r2, r3, each one proof over the carry before it, each this device's native post-state; then d7, the payment
-    // over r3's carry, the carry Core accepts for it; then r4 and m1 over it.
+    // Each position over the carry before it, each this device's native post-state; d7, the payment over the void
+    // position's carry, is the one Core accepts for it.
     let mut parent = b3;
-    for row in ["r1", "r2", "r3", "d7", "r4", "m1"] {
-        if row == "d7" {
-            let d7 = token_row(&rf, "d7");
-            assert_eq!(
-                d7.root_prev,
-                d("r3", "root"),
-                "d7 spends the void position's root"
-            );
-            let pay = engine::prove_payment(
-                &d7,
-                &parent,
-                &witness,
-                &mut Recorder::new("payer position=7".into()),
-            )
-            .expect("the payment's carry over the resolved positions");
-            let c = verified_carry(&record_of(&pay), &g, &dev, 7)
-                .expect("Core verifies the payment's carry");
-            assert_eq!((c.root_prev, c.root), (d7.root_prev, d("d7", "root")));
-            bind_to_debit(&c, &debit_objects(&d7))
-                .expect("Core binds it to the payment it accepts");
-            witness = next(&witness, &pay);
-            parent = pay;
-            continue;
-        }
+    let mut first_vault = None;
+    for row in ["r1", "r2", "r3", "d7", "b4", "r4", "m1"] {
         let mut rec = Recorder::new(format!("resolved {row}"));
-        let k = engine::prove_resolved(&resolved(row), &parent, &witness, &mut rec)
-            .expect("the resolved position's carry");
-        let names: Vec<&str> = rec.stages.iter().map(|s| s.stage.as_str()).collect();
-        assert_eq!(names, ["resolved"], "{row} is one proof");
-        // A discharged carry (it owes nothing) of the root and claim entry Core admitted.
-        bind::check_own_carry(&k, &native(row)).expect("the carry is the native post-state");
-        eprintln!(
-            "RESOLVED {row} ({}): words {} peak {:?} KiB",
-            std::str::from_utf8(field(row, "settlement_kind")).expect("words"),
-            rec.stages[0].committed_words,
-            rec.stages[0].peak_rss_kb
-        );
+        let k = match row {
+            "d7" => {
+                let d7 = token_row(&rf, "d7");
+                assert_eq!(
+                    d7.root_prev,
+                    d("r3", "root"),
+                    "d7 spends the void position's root"
+                );
+                let pay = engine::prove_payment(&d7, &parent, &witness, &mut rec)
+                    .expect("the payment's carry over the resolved positions");
+                let c = verified_carry(&record_of(&pay), &g, &dev, 7)
+                    .expect("Core verifies the payment's carry");
+                assert_eq!((c.root_prev, c.root), (d7.root_prev, d("d7", "root")));
+                bind_to_debit(&c, &debit_objects(&d7))
+                    .expect("Core binds it to the payment it accepts");
+                pay
+            }
+            "b4" => engine::prove_sofi(&token_row(&rf, "b4"), Some(&parent), &witness, &mut rec)
+                .expect("the setup's carry"),
+            "r3" => {
+                let mut other = void(row);
+                other.held[0] ^= 1;
+                engine::prove_void(&other, &parent, &witness, &mut rec)
+                    .expect_err("r3 under another C_q");
+                engine::prove_void(&void(row), &parent, &witness, &mut rec)
+                    .expect("the void position's carry")
+            }
+            realized => {
+                let mut children = vec![parent.clone()];
+                if realized == "m1" {
+                    children.extend(first_vault.clone());
+                }
+                sofi_trade::proven(&rf, realized, &witness, &children).expect("the trade's proof")
+            }
+        };
+        if !["d7", "b4"].contains(&row) {
+            bind::check_own_carry(&k, &native(row)).expect("the carry is the native post-state");
+        }
+        if row == "r2" {
+            first_vault = Some(k.clone());
+        }
         witness = next(&witness, &k);
         parent = k;
     }

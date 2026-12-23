@@ -3981,6 +3981,13 @@ board up, not that it was never broken afterwards.
 > - **A device that could not catch up sends nothing.** When the sync before a payment could not read its inboxes from enough members, the payment is refused with the reason and nothing is debited or staged.
 > - **What does not change.** Acceptance (A47, A48, A50), the economic register, the staged debit (A45) and inbox addressing (A34, A37). The ruling of 2026-10-29 that two sends that cross both settle, each keeping the parent it was signed against, stands, and it holds by this order: the joined tip computed from two crossing steps is retired.
 
+> **Amendment A52 (owner, 2026-12-22) — a payer that stands on a trade includes the trade's finalization.** Owner's words, 2026-12-22: "they have to have the finalization of it. They have to have whatever proof that they get or receipt from the vault. And only one person gets that."; "That's the thing we have to fix. That's it. One small little thing. Ask for it, and we're done. It doesn't do it in the zero knowledge proof."; "You just add it to the core."; and "you don't need to read one position back [...] You're just asking that the proof will be included, and by default, that's it." A trade's proof states what the trade pays (SoFi Amendment S48) and not that the vault's key took it, so a trader whose trade lost the key could state it Realized and pay from it.
+>
+> - **What is included.** A carry past a register's first position is published with the claim its step stands on, the exact bytes the carry names one position before. Where that claim is a SoFi trade and the step stands on the root the trade realizes, it is published also with the completion proof made for that trade at each vault's key (storage spec §9), in `P`'s leg order. The payer kept each of them when its trade settled.
+> - **What Core checks.** The claim is the one the carry names. For each leg, the completion proof is checked against the reads of that vault's key as any completion proof is, and the exercise it proves final there is this trade's, by its `E`. A step without the claim, or without the finalization of its trade, or with another trade's, is refused (`CarryRefused`) and never accepted. A step that stands on a trade's void root, or on no trade, includes no finalization.
+> - **No position is read back.** The receiver reads the vault's key the trade names and nothing of the payer's earlier positions. Nothing is added to a proof, no member judges anything, and a member keeps no new record.
+> - **What does not change.** The carry, the claim, the finality rules, and acceptance as Amendments A14, A47, A48 and A50 state it.
+
 <!-- spec-section: DSM-HL-073 -->
 ### 73 Conflict-Local Finality as a State Property
 DSM uses finality in a specific sense.

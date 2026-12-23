@@ -206,14 +206,17 @@ pub struct EconomicTransition<'a> {
     pub source: Option<usize>,
 }
 
-/// Research build: a resolved SoFi position's one proof (`guest.rs`, `ec_resolved`; `guests/econ_resolved.py`): the
-/// trader's register at q = p + 1 after Core's `derive_resolved`, over its parent carry at p among the children (its
-/// register the one P names, at P's position, at P's void root). It states the carry at q owing nothing: C_q's entry
-/// its claim, the root Core installs (Realized: P's realize root; Void: the parent's), its history leaf written; one
-/// proof for a swap of any number of legs, a close and a release. What Core establishes when the position is current
-/// is not read in it: F's signature, the verdicts and route facts selecting the outcome, the settlement and its effect
-/// (`T°`, `B°`, `E`), the vault side, the setups, finality. A position without its
-/// parent carry ([`PARENT_MISSING`]) or one the reference refuses is refused before proving.
+/// Research build: a resolved SoFi position's one proof (`guest.rs`, `ec_resolved`; `guests/econ_resolved.py`,
+/// `guests/econ_trade.py`): the trader's register at q = p + 1 after Core's `derive_resolved`, over its parent carry at
+/// p among the children (its register the one P names, at P's position, at P's void root). It states the carry at q
+/// owing nothing: C_q's entry its claim, the root installed, its history leaf written.
+///
+/// A realized position carries its trade: the same proof proves the trade's vault steps, each over its vault's chain
+/// proof among the children (a first step over none), opens E once, holds the trader's write set T° to what those steps
+/// did, and installs the root T° gives over the parent's. A position proving no vault step is void and keeps the
+/// parent's root. What Core establishes when the position is current is not read in it: F's signature, the verdicts and
+/// route facts selecting the outcome, the setups, finality. A position without its parent carry ([`PARENT_MISSING`]) or
+/// one the reference refuses is refused before proving.
 pub struct EconomicResolved<'a> {
     pub resolved: vault_step::econ_resolved_program::Resolved<'a>,
     /// The siblings of q in the register's history before (`vault_step::history::Fixed`).
@@ -300,6 +303,13 @@ pub fn aggregate_economic_work<P: Prover>(
         .iter()
         .map(|(claims, proof)| ((claims.claims.clone(), proof.clone()), claims.economic))
         .unzip();
+    // A realized position's trade is proven with its vault steps, in its hops' order.
+    let vault: Vec<VaultStep> = match work {
+        EconomicWork::Resolved(EconomicResolved { resolved: vault_step::econ_resolved_program::Resolved { trade: Some(t), .. }, .. }) => {
+            t.steps.iter().map(|(witness, r_prev)| VaultStep { witness: witness.clone(), r_prev: *r_prev }).collect()
+        }
+        _ => Vec::new(),
+    };
     aggregate_node::<P>(
         GuestVersion::V2,
         &first,
@@ -309,7 +319,7 @@ pub fn aggregate_economic_work<P: Prover>(
         None,
         OutputClaims::All,
         log_inv_rate,
-        &[],
+        &vault,
         Some(work),
     )
 }

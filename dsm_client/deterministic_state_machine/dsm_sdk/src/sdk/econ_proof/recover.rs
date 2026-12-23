@@ -35,19 +35,15 @@ pub struct HeadCarry {
 
 /// The carries under this device's locator at `position` that state a carry owing nothing with the root Core's
 /// one-hop check accepted there, in index order. Cheap checks only: the proof is verified once, in [`head_carry`].
-fn published_at(
+pub(super) async fn published_at(
     set: &crate::sdk::storage_set::StorageSet,
-    runtime: &tokio::runtime::Handle,
     genesis: &D32,
     device: &D32,
     position: u64,
     root: &D32,
 ) -> Result<Vec<Node>, String> {
-    let found = runtime
-        .block_on(transport::candidates(
-            set,
-            &transport::locator(genesis, device, position),
-        ))
+    let found = transport::candidates(set, &transport::locator(genesis, device, position))
+        .await
         .map_err(|e| format!("reading this device's locator at position {position}: {e}"))?;
     let owes_nothing = |owed: &D32| owed.iter().all(|b| *b == 0);
     Ok(found
@@ -86,7 +82,7 @@ pub fn head_carry(
         claim_entry,
     };
     let mut reasons = Vec::new();
-    for node in published_at(set, runtime, &genesis, &device, head, &root)? {
+    for node in runtime.block_on(published_at(set, &genesis, &device, head, &root))? {
         let s = match bind::check_own_carry(&node, &native) {
             Ok(s) => s,
             Err(why) => {
@@ -94,7 +90,7 @@ pub fn head_carry(
                 continue;
             }
         };
-        let next = match head_witness(set, runtime, &genesis, &device, head, &s.history) {
+        let next = match runtime.block_on(head_witness(set, &genesis, &device, head, &s.history)) {
             Ok(w) => w,
             Err(why) => {
                 reasons.push(why);
@@ -223,9 +219,10 @@ pub fn carry_single_root(step: &Step<'_>, own: job::Own) -> Result<HeadCarry, St
     step.proven(&job)
 }
 
-/// A resolved SoFi head's carry, proven once from the parent's, from `held`, the claim `C_q` the register holds under
-/// the entry Core accepted there, and the parent's exact claim envelope when the parent is a single-root position. The
-/// outcome is the one Core's check selected: Realized when the accepted root is P's realize root, else Void.
+/// A resolved SoFi head's carry, from `held`, the claim `C_q` the register holds under the entry Core accepted there.
+/// The outcome is the one Core's check selected. Realized, when the accepted root is P's realize root: the carry is
+/// the trade's own proof, read with its exercise at the first leg's key. Void: proven once from the parent's, and the
+/// parent's exact claim envelope when the parent is a single-root position.
 pub fn carry_resolved(
     step: &Step<'_>,
     held: Vec<u8>,
@@ -235,18 +232,51 @@ pub fn carry_resolved(
         .map_err(|e| format!("C_q: {e:?}"))?;
     let precommit = dsm::sofi::wire::TraderPrecommitBody::decode(decoded.precommit())
         .map_err(|e| format!("P: {e:?}"))?;
-    let realized = *precommit.realize_root() == step.root;
-    let resolved = job::ResolvedOwn {
-        raw: engine::RawResolved {
+    let proof = if *precommit.realize_root() == step.root {
+        job::ResolvedProof::Realized(trade_carry(step.set, &decoded, &precommit)?)
+    } else {
+        job::ResolvedProof::Void(engine::RawVoid {
             held,
             parent_envelope,
-            realized,
-        },
+        })
+    };
+    let resolved = job::ResolvedOwn {
+        proof,
         root: step.root,
         claim_entry: step.claim_entry,
     };
     let job = step.job(Err("a resolved SoFi position".into()), Some(resolved))?;
     step.proven(&job)
+}
+
+/// The carry the realized trade of `claim` (its P `precommit`) carries: read with the trade's exercise, as Core
+/// recognizes it, at the key of its first leg.
+fn trade_carry(
+    set: &crate::sdk::storage_set::StorageSet,
+    claim: &dsm::sofi::wire::AuthorizedSofiResolutionClaim,
+    precommit: &dsm::sofi::wire::TraderPrecommitBody,
+) -> Result<Vec<u8>, String> {
+    let (_, fulfillment) = dsm::sofi::publication::recognize_fulfillment(claim.fulfillment())
+        .ok_or("F in C_q is not a signed fulfillment")?;
+    let leg = precommit.legs().first().ok_or("P names no leg")?;
+    let attempt = fulfillment
+        .body
+        .attempts()
+        .iter()
+        .find(|a| a.vault_id == leg.vault_id)
+        .ok_or("F names no attempt for P's first leg")?
+        .attempt;
+    let reads = crate::sdk::sofi_reads::VerifierContext::new(set, None, None)
+        .map_err(|e| format!("SoFi reads: {e}"))?;
+    let read = reads
+        .verifier()
+        .read_attempt_cell(&leg.vault_id, &leg.parent_root, attempt)
+        .map_err(|e| format!("the first leg's key: {e:?}"))?
+        .map_err(|missing| format!("the first leg's key is not decided yet: {missing:?}"))?;
+    read.into_exercise()
+        .filter(|exercise| exercise.fulfillment().body == fulfillment.body)
+        .and_then(|exercise| exercise.realized_carry())
+        .ok_or("the first leg's key does not hold the head's trade".into())
 }
 
 /// Keeps `carry`, which [`head_carry`] verified, in this device's prover store as the parent its next carry is proven
@@ -269,20 +299,16 @@ pub fn keep(carry: &HeadCarry) -> Result<(), String> {
 
 /// The history witness the device published with its carry at `q` (the siblings of leaf `q + 1`), the first under its
 /// witness locator that folds, with that leaf empty, to `history`, the history the verified head carry states.
-fn head_witness(
+pub(super) async fn head_witness(
     set: &crate::sdk::storage_set::StorageSet,
-    runtime: &tokio::runtime::Handle,
     genesis: &D32,
     device: &D32,
     q: u64,
     history: &D32,
 ) -> Result<Vec<D32>, String> {
     let n = q.checked_add(1).ok_or("a position past every position")?;
-    let found = runtime
-        .block_on(transport::witness_candidates(
-            set,
-            &transport::witness_locator(genesis, device, q),
-        ))
+    let found = transport::witness_candidates(set, &transport::witness_locator(genesis, device, q))
+        .await
         .map_err(|e| format!("reading this device's witness locator at position {q}: {e}"))?;
     found
         .records

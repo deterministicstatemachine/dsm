@@ -117,6 +117,32 @@ pub fn keep(cell: &RoutedCell, digest: &[u8; 32], proof: &CompletionProof) -> Re
     Ok(())
 }
 
+/// The slots of the completion proof kept at `cell`, if one is: a final value holds its cell for good, so a cell keeps
+/// the proof of one value.
+pub fn slots_at(cell: &RoutedCell) -> Result<Option<Vec<ChainSlot>>> {
+    let binding = get_connection()?;
+    let conn = binding
+        .lock()
+        .map_err(|e| anyhow!("the client database lock: {e}"))?;
+    let value: Option<Vec<u8>> = conn
+        .query_row(
+            "SELECT value FROM completion_proof
+              WHERE namespace = ?1 AND cell_key = ?2 AND seed = ?3 AND committed_set_id = ?4",
+            params![
+                cell.namespace(),
+                cell.key().as_slice(),
+                cell.seed().as_slice(),
+                cell.committed_set_id().as_slice()
+            ],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match value {
+        Some(value) => Ok(get_with_conn(&conn, cell, &value)?.map(|kept| kept.proof.slots)),
+        None => Ok(None),
+    }
+}
+
 /// The kept completion proof of `value` at `cell`, if any.
 pub fn get(cell: &RoutedCell, value: &[u8]) -> Result<Option<KeptProof>> {
     let binding = get_connection()?;

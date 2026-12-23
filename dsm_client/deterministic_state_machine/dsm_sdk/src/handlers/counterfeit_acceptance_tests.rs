@@ -347,6 +347,35 @@ async fn next_step(
     state: RelationshipChainState,
     write_set_operation: &Operation,
 ) -> Registered {
+    payer.enter();
+    let core = payer.router().core_sdk.clone();
+    let validated = validated_root_or_activate(&core).expect("the payer's admitted root");
+    let (tree, pre_state) = producer_tree_and_pre_state(&validated).expect("the tree");
+    let parent_claim = validated.claim_entry();
+    let over = StatedParent {
+        tree,
+        pre_state,
+        parent_claim,
+    };
+    step_over(payer, over, state, write_set_operation).await
+}
+
+/// The state a payer steps from as it states it: its leaves, its balances and
+/// next position, and the claim it names as its parent. An honest one is its
+/// admitted root's; software that is not honest states another.
+struct StatedParent {
+    tree: dsm::economic::tree::EconomicSmt,
+    pre_state: crate::sdk::economic_admission_flow::AdmittedPreState,
+    parent_claim: [u8; 32],
+}
+
+/// [`next_step`] over the state `over`.
+async fn step_over(
+    payer: &TestDevice,
+    over: StatedParent,
+    state: RelationshipChainState,
+    write_set_operation: &Operation,
+) -> Registered {
     use dsm::economic::admission::{
         dsm_economic_operation_id, dsm_operation_digest, AcceptedAdmissionCoords,
         AcceptedSubstrateCoords,
@@ -355,9 +384,11 @@ async fn next_step(
     use dsm::storage_object::immutable_inner;
     let operation = &state.operation;
     payer.enter();
-    let core = payer.router().core_sdk.clone();
-    let validated = validated_root_or_activate(&core).expect("the payer's admitted root");
-    let (mut tree, pre_state) = producer_tree_and_pre_state(&validated).expect("the tree");
+    let StatedParent {
+        mut tree,
+        pre_state,
+        parent_claim,
+    } = over;
     let authority = authority_material(NETWORK, &payer.genesis).expect("authority evidence");
     let pre_root = tree.root();
     let c_dsm_plus = state.compute_chain_tip();
@@ -455,14 +486,7 @@ async fn next_step(
         debit_mutation_index: None,
     };
     let position = pre_state.economic_position;
-    let claim = publish_and_register(
-        payer,
-        position,
-        &validated.economic_root(),
-        &validated.claim_entry(),
-        &parts,
-    )
-    .await;
+    let claim = publish_and_register(payer, position, &pre_root, &parent_claim, &parts).await;
     Registered {
         position,
         debit_mutation_index,
@@ -618,8 +642,18 @@ async fn a_debit_naming_another_lineage_is_never_accepted_by_its_device() {
     let proof = proof_of(source, &registered)
         .await
         .expect("an honest, funded debit has its proof");
+    let set = crate::sdk::storage_set::canonical_set(NETWORK).expect("canonical set");
+    let proof = crate::sdk::econ_proof::job::published_record(
+        &set,
+        &source.genesis,
+        &source.device_id,
+        registered.position,
+        proof,
+    )
+    .await
+    .expect("published as an honest wallet publishes it");
     crate::sdk::econ_proof::transport::publish(
-        &crate::sdk::storage_set::canonical_set(NETWORK).expect("canonical set"),
+        &set,
         &crate::sdk::econ_proof::transport::locator(
             &source.genesis,
             &source.device_id,
@@ -930,4 +964,248 @@ async fn a_debit_that_takes_less_than_it_sends_is_never_accepted() {
         "debit delta is not exactly the operation amount",
     )
     .await;
+}
+
+/// SoFi §17.4: a trade that did not land pays nobody. The payment is B's next
+/// step after the trade.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_payment_from_a_trade_that_never_landed_is_never_accepted() {
+    refused_as_a_trade_that_never_landed(paid_from_a_trade_that_never_landed().await);
+}
+
+fn refused_as_a_trade_that_never_landed(answered: Result<(), String>) {
+    match answered {
+        Err(why) => assert!(
+            why.contains("no finalization of that trade at its vaults' cells is included"),
+            "refused, and not for the trade: {why}"
+        ),
+        Ok(()) => panic!(
+            "a payment of units a vault never released is accepted by a device new to the payer"
+        ),
+    }
+}
+
+/// What C answers to B's payment. B signs a genuine trade with A's vault,
+/// correct in every amount, whose pair is final at B's register; A's trade
+/// takes the vault's cell, so B's position is Void. Modified software states it
+/// Realized all the same: it publishes the proof its own exercise carries,
+/// and from the trade's result pays C, a device new to it, the tokens the vault never
+/// released. Its records include the claims they stand on, and of the trade
+/// first no finalization and then the one the vault's cell gave A's.
+async fn paid_from_a_trade_that_never_landed() -> Result<(), String> {
+    use super::node_e2e_tests as market;
+    use crate::sdk::econ_proof::{bind, engine, history, store, transport};
+
+    let p = Pair::boot(500, 200).await;
+    let mut c = TestDevice::create("C", 0x0C);
+    c.boot(&p.fleet).await;
+    c.add_and_establish(&p.b).await;
+    p.b.add_and_establish(&c).await;
+    let m = market::open_market(&p).await;
+    market::set_up(&p.a, &m.vault_id).await;
+    let set = crate::sdk::storage_set::canonical_set(NETWORK).expect("canonical set");
+    let state = |s: crate::generated::SofiPositionState| s as i32;
+
+    // B's pair lands and its exercise does not: the vault's first key refuses it.
+    let (own, parents) = market::standing_of(&p.b);
+    let ctx = crate::sdk::sofi_reads::VerifierContext::new(&set, Some(own), parents.as_ref())
+        .expect("a verifier");
+    let verifier = ctx.verifier();
+    let key = crate::sdk::sofi_exercise::attempt_cell(
+        &set,
+        &m.vault_id,
+        &market::genesis_root_of(&verifier, &m.vault_id),
+        0,
+    )
+    .expect("the first attempt key");
+    let leader = market::member_name(key.routed().route().leader());
+    p.nodes
+        .refuse_cell_writes(&leader, &[*key.routed().key()])
+        .await;
+    p.b.enter();
+    let held_before = market::balance(&p.b, &m.tkn);
+    let trade = market::args(&market::trade_request(&p, &m, 10));
+    let (q, stopped) = market::position_of(
+        &market::invoke(&p.b, "sofi.trade", trade).await,
+        "sofi.trade",
+    );
+    assert_eq!(
+        stopped,
+        state(crate::generated::SofiPositionState::RetriesExhausted)
+    );
+
+    // What B's software keeps of it: the exercise with its proof, B's leaves
+    // before the trade, and the trade's result over them.
+    let pending = market::pending_trade(&p.b, &set).await;
+    let exercise = dsm::sofi::exercise::recognize_exercise(&pending.exercise.encode())
+        .expect("Core recognizes B's own exercise");
+    let own_objects = crate::sdk::sofi_advance::own_closure_objects(
+        &set,
+        exercise.precommit(),
+        exercise.preimage(),
+    )
+    .await
+    .expect("B's own objects");
+    let evidence = match verifier
+        .acquire_evidence(exercise.precommit(), exercise.preimage(), &own_objects)
+        .expect("acquire")
+    {
+        dsm::sofi::resolve::Acquired::Complete(evidence) => evidence,
+        dsm::sofi::resolve::Acquired::Exhausted(missing) => panic!("B holds it all: {missing:?}"),
+    };
+    let posts = dsm::sofi::validation::trader_post_states(
+        exercise.precommit(),
+        exercise.preimage(),
+        &evidence,
+    )
+    .expect("the trade's result");
+    p.b.enter();
+    let core = p.b.router().core_sdk.clone();
+    let validated = validated_root_or_activate(&core).expect("B's admitted root");
+    let (mut tree, mut pre_state) = producer_tree_and_pre_state(&validated).expect("B's tree");
+    let files = store::Files::of_this_device().expect("B's prover store");
+    let siblings = history::from_bytes(
+        &store::at(&files, |s| s.history_for(q))
+            .expect("read")
+            .expect("the history witness"),
+    )
+    .expect("siblings");
+
+    // A's trade takes the vault's key; B's position is Void, and Core says so to B itself.
+    p.nodes.accept_cell_writes(&leader).await;
+    let taken = crate::generated::SofiTradeRequest {
+        vault_id: m.vault_id.to_vec(),
+        token_in_policy_commit: m.era.to_vec(),
+        amount_in_entered: market::entered(&p.a, &m.era, 7),
+        min_amount_out_entered: market::entered(&p.a, &m.tkn, 1),
+        token_out_policy_commit: m.tkn.to_vec(),
+    };
+    market::realized_through(&p.a, "sofi.trade", market::args(&taken)).await;
+    assert_eq!(
+        market::resolve(&p).await,
+        (q, state(crate::generated::SofiPositionState::Void))
+    );
+    assert_eq!(
+        market::balance(&p.b, &m.tkn),
+        held_before,
+        "B received nothing"
+    );
+
+    // The trade's result, as if it had landed.
+    for (key, post) in posts {
+        let value = match &post {
+            Some(leaf) => leaf.leaf_value().expect("a leaf value"),
+            None => dsm::economic::tree::ABSENT_LEAF,
+        };
+        tree.insert(key, value);
+        if let Some(dsm::economic::state::EconomicLeafState::Balance(b)) = post {
+            pre_state.balances.insert(b.policy_commit, b.amount);
+        }
+    }
+    assert_eq!(tree.root(), *exercise.precommit().realize_root());
+    let received = pre_state.balances[&m.tkn] - held_before;
+    assert!(received > 0, "the trade would have paid B");
+    let carry = exercise.realized_carry().expect("the trade's own proof");
+    transport::publish(
+        &set,
+        &transport::locator(&p.b.genesis, &p.b.device_id, q),
+        &carry,
+    )
+    .await
+    .expect("published");
+
+    // B pays C from it.
+    p.b.enter();
+    let of_the_winner = crate::storage::client_db::completion_proofs::slots_at(key.routed())
+        .expect("read")
+        .expect("B's own wallet keeps what holds the vault's cell");
+    let parent = bind::decode_carry(&carry).expect("a carry").0;
+    let stated = engine::statement(&parent).expect("a statement");
+    pre_state.economic_position = stated.position + 1;
+    let transfer = signed_token_transfer(&p.b, &c, m.tkn, "TKN", received);
+    let step_state = chain_state(&p.b, &c, &transfer, 0x61);
+    let (embedded_parent, tip) = (step_state.embedded_parent, step_state.compute_chain_tip());
+    let over = StatedParent {
+        tree,
+        pre_state,
+        parent_claim: dsm::storage_cell::entry_digest(&pending.claim),
+    };
+    let paid = step_over(&p.b, over, step_state, &transfer).await;
+    let siblings = history::next(&siblings, &history::entry_of(&stated)).expect("history");
+    let mut rec = engine::Recorder::new("unlanded".into());
+    let proven = tokio::task::block_in_place(|| {
+        engine::prove_payment(&paid.objects, &parent, &siblings, &mut rec)
+    })
+    .expect("a proof over the trade's own");
+    let record = bind::encode_carry(&proven).expect("a record");
+    for finalization in [Vec::new(), vec![of_the_winner]] {
+        let on = dsm::economic::payer_carry::StandsOn {
+            claim: pending.claim.clone(),
+            finalization,
+        };
+        transport::publish(
+            &set,
+            &transport::locator(&p.b.genesis, &p.b.device_id, paid.position),
+            &on.included_in(&record),
+        )
+        .await
+        .expect("published");
+    }
+
+    // C's whole acceptance of the transfer, as its sync runs it.
+    use crate::sdk::economic_admission_flow::{
+        prevalidate_incoming_transfer_admission, IncomingTransfer,
+    };
+    market::adopt(&c, &m.tkn).await;
+    let receipt = dsm::types::receipt_types::StitchedReceiptV2::new(
+        p.b.genesis,
+        p.b.device_id,
+        c.device_id,
+        embedded_parent,
+        tip,
+        [0x51; 32],
+        [0x52; 32],
+        [0x61; 32],
+        Vec::new(),
+        Vec::new(),
+    )
+    .to_full_protobuf()
+    .expect("the receipt encodes");
+    let Operation::Transfer { signature, .. } = &transfer else {
+        panic!("a transfer")
+    };
+    c.enter();
+    let whole = prevalidate_incoming_transfer_admission(
+        &c.router().core_sdk,
+        &p.b.genesis,
+        &p.b.device_id,
+        &p.b.ak_pk,
+        &IncomingTransfer {
+            canonical_operation_bytes: &transfer.with_cleared_signature().to_bytes(),
+            signature,
+            hint: crate::storage::client_db::recipient_staging::LocatorHint {
+                economic_position: paid.position,
+                debit_mutation_index: paid.debit_mutation_index,
+            },
+            evidence_bytes: &receipt,
+        },
+        &c.rel_key_with(&p.b),
+    )
+    .await;
+    // Where every unit of the token is.
+    let (own, parents) = market::standing_of(&p.a);
+    let ctx = crate::sdk::sofi_reads::VerifierContext::new(&set, Some(own), parents.as_ref())
+        .expect("a verifier");
+    let reader = ctx.verifier();
+    let chain = reader.chain(&m.vault_id).expect("the vault's chain");
+    let (vault, ..) = crate::sdk::sofi_flow::head_of(&set, &reader, &m.vault_id, chain)
+        .await
+        .expect("the vault at its head");
+    let (a_holds, b_holds) = (market::balance(&p.a, &m.tkn), market::balance(&p.b, &m.tkn));
+    println!(
+        "UNITS A={a_holds} B={b_holds} vault=({}, {}) credited to C={received}",
+        vault.state.reserve_a, vault.state.reserve_b
+    );
+    whole.map(|_| ()).map_err(|why| why.to_string())
 }

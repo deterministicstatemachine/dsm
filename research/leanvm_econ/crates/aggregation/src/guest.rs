@@ -68,8 +68,16 @@ fn second_source(first: &str) -> String {
         // in the program. A claim this program states is then covered by a child of this program only.
         (RAW_AND_DA.to_string(), NO_RAW_NO_DA.to_string()),
     ];
-    let mut source = first.to_string();
-    let mut patches = patches.to_vec();
+    // A vault step's output holds what its trade reads after its statement's cells.
+    let patches = patches.into_iter().chain([
+        ("    vs_outs = HeapBuf(VS_ALL)\n".to_string(), "    vs_outs = HeapBuf(VS_SLOTS * VS_OUT)\n".to_string()),
+        (
+            "            vs_out = vs_outs * GEN ** (VS_CELLS * at)\n".to_string(),
+            "            vs_out = vs_outs * GEN ** (VS_OUT * at)\n".to_string(),
+        ),
+    ]);
+    let mut source = vault_step::econ_trade_program::with_exports(first);
+    let mut patches: Vec<(String, String)> = patches.collect();
     if cfg!(feature = "bound-pad") {
         patches.push((
             "    own_0, own_1 = statement_digest(".to_string(),
@@ -199,6 +207,8 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
     ec_resolve = hint_witness("ec_resolve")
     assert ec_resolve * ec_resolve == ec_resolve
     assert (ec_rstep + ec_pay) * ec_resolve == 0
+    # A vault step is proven only in its trader's position, tied to it (`tr_trade`).
+    assert vs_on[0] * (ec_resolve + 1) == 0
     # The window tables (TAB), filled where a node reads them: T_0, the SPX constants and T_1..T_3. The flags are
     # exclusive, so their sum is one or zero.
     ec_tab = ec_rstep + ec_pay + ec_resolve
@@ -212,7 +222,7 @@ const ECON_SLOT: &str = r#"    # ---- the economic slot ----
             rs_step(child_vaults, n_children_g, child_pi, own_econ, VS_ALL, EC_OFF)
         else:
             if ec_resolve == 1:
-                ec_resolved(child_vaults, n_children_g, child_pi, own_econ, VS_ALL, EC_OFF)
+                ec_resolved(child_vaults, n_children_g, child_pi, own_econ, vs_outs, vs_on[0], vs_on[1], VS_ALL, EC_OFF)
             else:
                 for i in unroll(0, EC_CELLS):
                     own_econ[GEN ** i] = 0
@@ -359,16 +369,17 @@ def ec_transition(cv, ncg, cpi, own, stride: Const, off: Const):
 
 /// Research build: a resolved SoFi position's one proof (`EconomicWork::Resolved`): the position at q over its parent
 /// carry at p among the children (mark 3, owing nothing), `rv_resolved` (guests/econ_resolved.py) stating the carry at
-/// q, its parent the statement digest this node rebuilt for that child. What Core establishes when the position is
-/// current is not read: F's signature, the verdicts and route facts selecting the outcome, the vault side, finality.
+/// q, its parent the statement digest this node rebuilt for that child: Realized over the vault steps this node proves
+/// (`tr_trade`, guests/econ_trade.py), Void without one. What Core establishes when the position is current is not
+/// read: F's signature, the verdicts and route facts selecting the outcome, finality.
 const RESOLVED_DEFS: &str = r#"
-def ec_resolved(cv, ncg, cpi, own, stride: Const, off: Const):
+def ec_resolved(cv, ncg, cpi, own, vx, real, two, stride: Const, off: Const):
     xc = hint_witness("ec_extends")
     assert ncg != 1
     assert log(xc) < log(ncg)
     pv = cv * xc ** stride * GEN ** off
     pi = xc * xc
-    rv_resolved(pv, cpi[pi], cpi[pi * GEN], own)
+    rv_resolved(pv, cpi[pi], cpi[pi * GEN], own, vx, real, two)
     return
 "#;
 

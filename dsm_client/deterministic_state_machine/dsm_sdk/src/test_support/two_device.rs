@@ -57,8 +57,8 @@ pub struct TestDevice {
     seq: Arc<AtomicU64>,
 }
 
-/// How many times one funding claim's held admission is resumed before the
-/// harness gives up on it.
+/// How many times one funding claim is taken up again, its held admission
+/// resumed or the claim made again, before the harness gives up on it.
 const FUNDING_RESUMES: usize = 4;
 
 impl TestDevice {
@@ -411,7 +411,9 @@ impl TestDevice {
             // A claim whose admission is held (its evidence not yet final at
             // every member a verifier reads) is finished by resuming that
             // admission, exactly as the device resumes it before anything
-            // else. A failure with nothing held is a refusal.
+            // else. With nothing held, a claim that could not read the
+            // storage nodes is made again, as the wallet is told to; any
+            // other failure is a refusal.
             let mut outcome =
                 crate::sdk::faucet_claim_flow::claim_era_faucet(&core, economic_fixtures::NETWORK)
                     .await
@@ -422,18 +424,27 @@ impl TestDevice {
                     .device_head()
                     .and_then(|head| head.pending_economic_admission().cloned());
                 resumed += 1;
-                let Some(pending) = held.filter(|_| resumed <= FUNDING_RESUMES) else {
+                let unread = matches!(e, dsm::types::error::DsmError::Storage { .. });
+                if resumed > FUNDING_RESUMES || (held.is_none() && !unread) {
                     panic!("funding claim {claim}: {e}");
-                };
+                }
                 // The members a verifier reads catch up between attempts.
                 tokio::time::sleep(std::time::Duration::from_millis(250 * resumed as u64)).await;
-                outcome = crate::sdk::economic_admission_flow::resume_pending_admission(
-                    &core,
-                    economic_fixtures::NETWORK,
-                    pending,
-                )
-                .await
-                .map(drop);
+                outcome = match held {
+                    Some(pending) => crate::sdk::economic_admission_flow::resume_pending_admission(
+                        &core,
+                        economic_fixtures::NETWORK,
+                        pending,
+                    )
+                    .await
+                    .map(drop),
+                    None => crate::sdk::faucet_claim_flow::claim_era_faucet(
+                        &core,
+                        economic_fixtures::NETWORK,
+                    )
+                    .await
+                    .map(drop),
+                };
             }
         }
         // Each claim's carry is proven before the device pays from it.

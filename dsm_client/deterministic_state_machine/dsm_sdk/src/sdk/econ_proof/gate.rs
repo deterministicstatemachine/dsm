@@ -68,7 +68,14 @@ pub(crate) async fn parent_published(
             position: q,
             what: store::OWED_CARRY.to_string(),
             locator: transport::locator(&genesis, &device, q),
-            record: bind::encode_carry(&engine::decode_node(&node)?)?,
+            record: super::job::published_record(
+                set,
+                &genesis,
+                &device,
+                q,
+                bind::encode_carry(&engine::decode_node(&node)?)?,
+            )
+            .await?,
         },
         store::Owed {
             position: q,

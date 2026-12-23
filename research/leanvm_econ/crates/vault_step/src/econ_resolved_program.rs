@@ -3,11 +3,11 @@
 //!
 //! A resolved position is the trader's register at `q = p + 1` after Core's `sofi::lineage::derive_resolved`: the cell
 //! `K_root(q)` holds `C_q = (F, P)` (SoFi Amendment S40), and Core installs `P.R_realize` (Realized) or the parent's
-//! root (Void). What Core establishes when the position is current, and the program does not read: F's signature, the
-//! verdicts and route facts that select the outcome, the settlement and its economic effect (`T°`, `B°`, `E` and
-//! `P.R_realize`, Core's `validate_swap`, `validate_close`, `validate_release`), the vault side, the setups, finality
-//! and adoption. What the program proves is the position's place in the register's history, from the parent carry at
-//! `p`, the same for a swap of any number of legs, a close and a release:
+//! root (Void). A position is Realized when its node proves the trade's vault steps, and then its root is the one the
+//! trade gives over the parent's (`crate::econ_trade_program`); without them it is Void. What Core establishes when the
+//! position is current, and the program does not read: F's signature, the verdicts and route facts that select the
+//! outcome, the setups, finality and adoption. What the program proves is the position's place in the register's
+//! history, from the parent carry at `p`, the same for a swap, a close and a release:
 //!
 //! - `C_q` hashed to the claim entry the carry states;
 //! - F names this P at `q`; P names the parent's genesis, device and position, the parent's root as its void root,
@@ -17,9 +17,10 @@
 //!
 //! The reference refuses what the program refuses.
 use crate::econ::{TAG_CELL_ENTRY, TAG_ROOT_CLAIM_ENVELOPE};
+use crate::econ_trade_program::{self as tr, Place, Refusals, Trade};
 use crate::econ_final_program::{Slot, digest_at, slot, slot_digest};
 use crate::program::{Witness, cell, cells, digits_u128, literal};
-use crate::reference::{D32, h};
+use crate::reference::{D32, StepWitness, h};
 use crate::successor_stream::Hash;
 use isa::Program;
 use primitives::field::F128;
@@ -47,12 +48,12 @@ const fn cells_for(n: usize) -> usize {
 }
 
 /// What the program is given of a resolved position: `C_q` as `K_root(q)` holds it, a single-root parent's exact claim
-/// envelope, and the outcome Core selected.
+/// envelope, and a realized position's trade (none for a void one).
 #[derive(Clone, Copy, Debug)]
 pub struct Resolved<'a> {
     pub held: &'a [u8],
     pub parent_envelope: Option<&'a [u8]>,
-    pub realized: bool,
+    pub trade: Option<Trade<'a>>,
 }
 
 /// P's fields the program reads.
@@ -157,28 +158,36 @@ fn parent_of(s: &Slot) -> Result<Parent, String> {
 }
 
 /// Core's `derive_resolved` as the program states it, from the parent carry's genesis, device, position, root and
-/// claim: the root installed, the claim entry, E.
-fn check(r: &Resolved<'_>, parent: &Parent) -> Result<(Precommit, Outcome), String> {
+/// claim: the root installed, the claim entry, E; what the program refuses goes to `no`.
+fn check(r: &Resolved<'_>, parent: &Parent, no: &mut Refusals) -> Result<(Precommit, Outcome, tr::Streams), String> {
     let (f, p_bytes) = parts_of(r.held)?;
     let (precommit_id, f_position) = fulfillment(f)?;
     let p = precommit(p_bytes)?;
-    expect("F names P", precommit_id == h(TAG_PRECOMMIT_ID, &[p_bytes]))?;
-    expect("P's trader the parent's", p.genesis == parent.genesis && p.device == parent.device)?;
-    expect("P at the parent's position", p.position == parent.position)?;
-    expect("F at q", f_position == parent.position + 1)?;
-    expect("P's void root the parent's root", p.void_root == parent.root)?;
+    no.check("F names P", precommit_id == h(TAG_PRECOMMIT_ID, &[p_bytes]));
+    no.check("P's trader the parent's", p.genesis == parent.genesis && p.device == parent.device);
+    no.check("P at the parent's position", p.position == parent.position);
+    no.check("F at q", f_position == parent.position + 1);
+    no.check("P's void root the parent's root", p.void_root == parent.root);
     if p.conditional {
-        expect("a conditional parent's claim entry the parent's claim", p.parent_ref == parent.claim)?;
+        no.check("a conditional parent's claim entry the parent's claim", p.parent_ref == parent.claim);
     } else {
         let envelope = r.parent_envelope.ok_or("a single-root parent's claim")?;
-        expect("the parent claim's length", envelope.len() == PARENT_BYTES)?;
-        expect("the parent claim the parent carry's", h(TAG_CELL_ENTRY, &[envelope]) == parent.claim)?;
-        expect("P's reference the parent claim's", h(TAG_ROOT_CLAIM_ENVELOPE, &[envelope]) == p.parent_ref)?;
+        no.check("the parent claim's length", envelope.len() == PARENT_BYTES);
+        no.check("the parent claim the parent carry's", h(TAG_CELL_ENTRY, &[envelope]) == parent.claim);
+        no.check("P's reference the parent claim's", h(TAG_ROOT_CLAIM_ENVELOPE, &[envelope]) == p.parent_ref);
     }
-    expect("C_q's length", r.held.len() <= HELD_MAX)?;
-    let root = if r.realized { p.realize_root } else { parent.root };
+    no.check("C_q's length", r.held.len() <= HELD_MAX);
+    let (root, streams) = match &r.trade {
+        Some(t) => {
+            let at = Place { genesis: parent.genesis, device: parent.device, root: parent.root, position: parent.position + 1 };
+            let (root, streams) = tr::trade(t, &at, &p.external_commitment, no)?;
+            no.check("P's realize root the trade's", root == p.realize_root);
+            (p.realize_root, streams)
+        }
+        None => (parent.root, Vec::new()),
+    };
     let outcome = Outcome { root, claim: h(TAG_CELL_ENTRY, &[r.held]), external_commitment: p.external_commitment };
-    Ok((p, outcome))
+    Ok((p, outcome, streams))
 }
 
 /// The reference: what the position installs, from the parent carry's slot, or why the program refuses it.
@@ -186,7 +195,10 @@ pub fn resolved(r: &Resolved<'_>, parent: &Slot, position_prev: u64) -> Result<O
     let mut pa = parent_of(parent)?;
     pa.position = position_prev;
     expect("the parent at its position", crate::econ_final_program::position_cell(position_prev) == parent[1])?;
-    Ok(check(r, &pa)?.1)
+    let mut no = Refusals::default();
+    let outcome = check(r, &pa, &mut no)?.1;
+    no.none()?;
+    Ok(outcome)
 }
 
 /// The step slot (kind 2) of the position and the carry (kind 3) it states, from the parent carry's slot, its
@@ -256,11 +268,29 @@ pub fn hints(
     parent_digest: &D32,
     position_prev: u64,
     siblings: &[D32],
-) -> Result<(Vec<(&'static str, Vec<Vec<F128>>)>, Stated), String> {
+) -> Result<(HintStreams, Stated), String> {
+    let (streams, stated, no) = hints_of_refused(r, parent, parent_digest, position_prev, siblings)?;
+    no.none()?;
+    Ok((streams, stated))
+}
+
+/// The program's hint streams by name, in the order it first pops each.
+pub type HintStreams = Vec<(&'static str, Vec<Vec<F128>>)>;
+
+/// [`hints`] whatever the reference refuses, with its refusals: what a dishonest prover sends the program, which must
+/// refuse it itself.
+pub fn hints_of_refused(
+    r: &Resolved<'_>,
+    parent: &Slot,
+    parent_digest: &D32,
+    position_prev: u64,
+    siblings: &[D32],
+) -> Result<(HintStreams, Stated, Refusals), String> {
+    let mut no = Refusals::default();
     let mut pa = parent_of(parent)?;
     pa.position = position_prev;
     expect("the parent at its position", crate::econ_final_program::position_cell(position_prev) == parent[1])?;
-    let (p, outcome) = check(r, &pa)?;
+    let (p, outcome, trade) = check(r, &pa, &mut no)?;
     let mut streams: BTreeMap<&'static str, Vec<Vec<F128>>> = BTreeMap::new();
     let mut order: Vec<&'static str> = Vec::new();
     let mut put = |name: &'static str, v: Vec<F128>| {
@@ -270,12 +300,14 @@ pub fn hints(
         streams.entry(name).or_default().push(v);
     };
     let bit = |b: bool| F128::from(u128::from(b));
-    put("rv_real", vec![bit(r.realized)]);
     put("rv_cond", vec![bit(p.conditional)]);
     put("es_digits", digits_u128(u128::from(position_prev), 16));
     put("rv_held", bytes_cells(r.held, cells_for(HELD_MAX)));
     if let Some(envelope) = r.parent_envelope.filter(|_| !p.conditional) {
         put("rv_penv", bytes_cells(envelope, cells_for(PARENT_BYTES)));
+    }
+    for (name, entry) in trade {
+        put(name, entry);
     }
     let q = position_prev + 1;
     for (name, entries) in crate::history::fixed_hints(q, siblings) {
@@ -284,13 +316,14 @@ pub fn hints(
         }
     }
     let out = order.into_iter().map(|n| (n, streams.remove(n).expect("a stream"))).collect();
-    Ok((out, stated(parent, parent_digest, position_prev, &outcome, siblings)))
+    Ok((out, stated(parent, parent_digest, position_prev, &outcome, siblings), no))
 }
 
-/// The program's constants (without its placeholders) and its functions, for the node program.
+/// The program's constants (without its placeholders) and its functions, the trade's with them, for the node program.
 pub fn parts() -> (String, String) {
     let (head, defs) = SOURCE.split_once("# ---- body ----").expect("the resolved program's body");
-    (head.to_string(), defs.to_string())
+    let (trade_head, trade_defs) = tr::parts();
+    (format!("{head}\n{trade_head}"), format!("{trade_defs}\n{defs}"))
 }
 
 fn cell_list(c: &[F128]) -> String {
@@ -307,7 +340,7 @@ pub fn placeholders() -> BTreeMap<String, String> {
     let slots = crate::successor_stream::SLOTS;
     let start = |tag: &[u8]| cell_list(&crate::successor_seg_program::short_stream(&Hash::tagged(tag), slots));
     let n = |v: usize| v.to_string();
-    BTreeMap::from([
+    let mut p = BTreeMap::from([
         ("RV_HCELLS_PLACEHOLDER".to_string(), n(cells_for(HELD_MAX))),
         ("RV_PCELLS_PLACEHOLDER".to_string(), n(cells_for(PARENT_BYTES))),
         ("RV_PLEN_PLACEHOLDER".to_string(), n(PARENT_BYTES)),
@@ -320,7 +353,9 @@ pub fn placeholders() -> BTreeMap<String, String> {
         ("RV_ENV_P_PLACEHOLDER".to_string(), env_cell(ENV_P)),
         ("RV_ENV_SINGLE_PLACEHOLDER".to_string(), env_cell(ENV_SINGLE)),
         ("RV_ENV_COND_PLACEHOLDER".to_string(), env_cell(ENV_COND)),
-    ])
+    ]);
+    p.extend(tr::placeholders());
+    p
 }
 
 /// The standalone resolved program: the SoFi program's (with the step program's, the merge's and the creation
@@ -328,14 +363,21 @@ pub fn placeholders() -> BTreeMap<String, String> {
 /// digest as hints, states the carry and publishes its slot's digest.
 pub fn source() -> String {
     let sofi = crate::econ_sofi_program::source();
+    // The vault program's functions the step program leaves out: its vault step, with what a trade reads of it.
+    let vault = crate::program::SOURCE;
+    let from = vault.find("def length_split(").expect("the vault program's lengths");
+    let to = vault.find("# ================================================================== main").expect("the vault program's main");
+    let vault_defs = tr::with_exports(&vault[from..to]);
     let (rv_consts, rv_defs) = parts();
     let (head, _) = sofi.split_once("\ndef main():").expect("the SoFi program's main");
     let head = head.replacen("TWO_32 = 4294967296\n", &format!("TWO_32 = 4294967296\n{rv_consts}\n"), 1);
     format!(
-        "{head}\n{rv_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB\n    \
+        "{head}\n{vault_defs}\n{rv_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB\n    \
          sx_tab_fill0(tabs)\n    sx_tab_fill123(tabs)\n    pv = HeapBuf(38)\n    hint_witness(pv[0:38], \"rv_parent\")\n    \
          pd = HeapBuf(2)\n    hint_witness(pd[0:2], \"rv_parent_digest\")\n    own = HeapBuf(40)\n    \
-         rv_resolved(pv, pd[1], pd[GEN], own)\n    own[GEN ** 38] = 0\n    own[GEN ** 39] = 0\n    sd = ef_chunk(own, 0, GEN ** 10, 32, 10)\n    pub = GEN ** 0\n    \
+         on = StackBuf(2)\n    hint_witness(on, \"vs_on\")\n    vx = HeapBuf(2 * VS_OUT)\n    \
+         for i in unroll(0, 2):\n        if on[i] == 1:\n            vs_step(vx * GEN ** (VS_OUT * i), 0)\n    \
+         rv_resolved(pv, pd[1], pd[GEN], own, vx, on[0], on[1])\n    own[GEN ** 38] = 0\n    own[GEN ** 39] = 0\n    sd = ef_chunk(own, 0, GEN ** 10, 32, 10)\n    pub = GEN ** 0\n    \
          pub[1] = sd[0]\n    pub[GEN] = sd[1]\n    return\n"
     )
 }
@@ -352,15 +394,26 @@ pub fn program() -> Program {
 }
 
 /// The standalone program's witness and public input: the parent carry's cells and digest first, then the position's
-/// streams (from [`hints`]); the public input the digest of the carry's slot `stated` names.
+/// vault steps' and its own streams (from [`hints`]); the public input the digest of the carry's slot `stated` names.
 pub fn standalone(
-    streams: Vec<(&'static str, Vec<Vec<F128>>)>,
+    steps: &[(StepWitness, D32)],
+    streams: HintStreams,
     stated: &Stated,
     parent: &Slot,
     parent_digest: &D32,
 ) -> (Witness, [F128; 2]) {
     let mut all = vec![("rv_parent", vec![parent.to_vec()]), ("rv_parent_digest", vec![cells(parent_digest).to_vec()])];
+    all.push(("vs_on", vec![(0..2).map(|i| F128::from(u128::from(i < steps.len()))).collect()]));
     all.extend(streams);
-    let public = cells(&slot_digest(&stated.carry));
-    (all.into_iter().map(|(k, v)| (k.to_string(), v)).collect(), public)
+    let mut all: Witness = all.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+    for (w, r_prev) in steps {
+        let step = crate::reference::step(w, r_prev).expect("a step the reference takes");
+        for (name, entries) in crate::program::hints(w, r_prev, &step).0 {
+            match all.iter_mut().find(|(n, _)| *n == name) {
+                Some((_, held)) => held.extend(entries),
+                None => all.push((name, entries)),
+            }
+        }
+    }
+    (all, cells(&slot_digest(&stated.carry)))
 }

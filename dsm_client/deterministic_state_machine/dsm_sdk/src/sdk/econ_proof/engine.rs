@@ -11,8 +11,8 @@
 //! authority fact, every later step inherits it, and Core checks the current claim natively. There is no other path:
 //! a shape one proof does not take is refused with the engine's plain reason.
 //!
-//! Both engines are pinned here: the economic engine's version and program, and beta's vault engine's (the crates
-//! Core links), so a build that carries anything else refuses to prove.
+//! The engine is pinned here, its version and its program, so a build that carries anything else refuses to prove. It
+//! is the one engine of every proof: Core proves a trade's vault steps with it too (`dsm::sofi::vault_proof`).
 //!
 //! Pure: no storage, no network, no clock. Every proof is recorded as it ends (its cycles, committed words, proof bytes
 //! and the process's peak resident memory), and named in the log as it starts and ends, so the host measures its time
@@ -31,7 +31,7 @@ pub type D32 = [u8; 32];
 /// A proof of the second program and what it states.
 pub type Node = (EconomicClaims, AggregateProof);
 
-/// The economic engine's version: its own, apart from beta's vault engine.
+/// The economic engine's version.
 pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// The economic program (the second program, the narrowed carry's) under the economic engine. Re-pinned from
 /// a244922e... for the schema-3 claim (field 10, `parent_claim_ref`), which the merge checks is the step's claim before;
@@ -47,14 +47,11 @@ pub const ECON_ENGINE_TAG: &[u8] = b"leanvm-e1";
 /// entering its digests as its whole chunks' chaining values, so evidence of every length the store holds is one
 /// proof; then from 7ce55110... for the proof programs no transition runs removed (the successor and release reads
 /// one segment each, no carried policy's parse); then from 60317637... for a resolved SoFi position's one proof
-/// ([`prove_resolved`]), which reads no settlement: one proof for a swap of any number of legs, a close and a release.
+/// ([`prove_void`]), which reads no settlement: one proof for a swap of any number of legs, a close and a release;
+/// then from 82188860... for a Realized position's proof opening its trade and proving the trade's vault steps with it
+/// (SoFi Amendment S48): a proof of a Realized outcome is the trade's own, and there is no other.
 pub const ECON_PROGRAM_IV: &str =
-    "82188860f3ac1e0c529a598bd0874cdfc22256599f03dd5633ef9985f9730a71";
-/// Beta's vault engine: the crates Core links (research/leanvm), unchanged.
-pub const VAULT_ENGINE_TAG: &[u8] = b"leanvm-b3";
-/// Beta's vault program (the first program) under the vault engine.
-pub const VAULT_PROGRAM_IV: &str =
-    "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
+    "dffd40fdaec638f5377782f618a16ffb6344679a70d69b37009e44ced47aaa5c";
 
 pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
@@ -67,24 +64,12 @@ pub fn econ_program_iv() -> String {
         .fiat_shamir_iv())
 }
 
-/// Beta's vault program's IV as the vault engine this build links computes it. The program is compiled for the check
-/// and dropped (about 112 MiB on the A16), unless a vault proof already holds it.
-pub fn vault_program_iv() -> String {
-    hex(&vault_aggregation::unified_guest_iv())
-}
-
-/// Both engines are the pinned ones, or what differs.
-pub fn engines_pinned() -> Result<(), String> {
+/// The engine is the pinned one, or what differs.
+pub fn engine_pinned() -> Result<(), String> {
     if econ_verifier::TAG != ECON_ENGINE_TAG {
         return Err(format!(
             "the economic engine is {:?}, not leanvm-e1",
             String::from_utf8_lossy(econ_verifier::TAG)
-        ));
-    }
-    if vault_verifier::TAG != VAULT_ENGINE_TAG {
-        return Err(format!(
-            "the vault engine is {:?}, not leanvm-b3",
-            String::from_utf8_lossy(vault_verifier::TAG)
         ));
     }
     let econ = econ_program_iv();
@@ -93,20 +78,14 @@ pub fn engines_pinned() -> Result<(), String> {
             "the economic program's IV is {econ}, not the pinned {ECON_PROGRAM_IV}"
         ));
     }
-    let vault = vault_program_iv();
-    if vault != VAULT_PROGRAM_IV {
-        return Err(format!(
-            "the vault program's IV is {vault}, not the pinned {VAULT_PROGRAM_IV}"
-        ));
-    }
     Ok(())
 }
 
-/// Starts the economic prover's thread pool and compiles the economic program, once; the engines must be the pinned
-/// ones.
+/// Starts the economic prover's thread pool and compiles the economic program, once; the engine must be the pinned
+/// one.
 pub fn init() -> Result<(), String> {
     StableProver::init();
-    engines_pinned()
+    engine_pinned()
 }
 
 /// Whether `node` is a proof of the economic program of what it states.
@@ -417,23 +396,20 @@ pub fn prove_sofi(
 
 // ── A resolved SoFi position ────────────────────────────────────────────────
 
-/// A resolved SoFi position of this device at q (Core's `derive_resolved`): `C_q` as `K_root(q)` holds it, the
-/// single-root parent's exact claim envelope (none for a conditional parent), and the outcome Core selected.
+/// A SoFi position of this device at q that Core resolved Void (`derive_resolved`): `C_q` as `K_root(q)` holds it and
+/// the single-root parent's exact claim envelope (none for a conditional parent). A Realized position's carry is its
+/// trade's own proof, which Core makes with the vaults' steps (`dsm::sofi::vault_proof`).
 #[derive(Clone, Debug)]
-pub struct RawResolved {
+pub struct RawVoid {
     pub held: Vec<u8>,
     pub parent_envelope: Option<Vec<u8>>,
-    pub realized: bool,
 }
 
-/// The carry of a resolved SoFi position at q from its parent carry at q - 1 and its history witness, in one proof
-/// (`EconomicWork::Resolved`), for a swap of any number of legs, a close or a release: `C_q` hashed to the claim
-/// entry the carry states, F naming P at q, P naming the parent's register, position, root and claim, and the root
-/// Core installs (Void the parent's, Realized P's realize root). Core establishes the rest when the position is
-/// current: F's signature, the verdicts selecting the outcome, the settlement and its effect, the vault side,
-/// finality.
-pub fn prove_resolved(
-    raw: &RawResolved,
+/// The carry of a Void SoFi position at q from its parent carry at q - 1 and its history witness, in one proof
+/// (`EconomicWork::Resolved` with no trade): `C_q` hashed to the claim entry the carry states, F naming P at q, P
+/// naming the parent's register, position, root and claim, and the parent's root kept.
+pub fn prove_void(
+    raw: &RawVoid,
     parent: &Node,
     history: &[D32],
     rec: &mut Recorder,
@@ -441,13 +417,13 @@ pub fn prove_resolved(
     let resolved = vs::econ_resolved_program::Resolved {
         held: &raw.held,
         parent_envelope: raw.parent_envelope.as_deref(),
-        realized: raw.realized,
+        trade: None,
     };
     let w = econ_aggregation::EconomicResolved {
         resolved,
         history: history.to_vec(),
     };
-    rec.stage("resolved", || {
+    rec.stage("void", || {
         work(std::slice::from_ref(parent), EconomicWork::Resolved(&w))
     })
 }

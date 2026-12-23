@@ -714,7 +714,11 @@ async fn a_holdings_status_checks_the_root_one_hop_and_reads_the_next_cell_every
 
 /// `payer`'s second claim at `paid_at`, signed by it: it names the manifest of
 /// its step before, whose witness was built on the root two positions back, and is
-/// final along the cell routed from that root.
+/// final along the cell routed from that root. Every route of the position names
+/// one key, and a route's leader is drawn from its root, so that route may have
+/// the leader of the payer's own: there the payment is first and no second claim
+/// is ever final. The claim is then routed from another root the chain does not
+/// hold, whose leader is another member.
 async fn a_second_claim_off_the_chain(payer: &TestDevice, paid_at: u64) {
     use crate::sdk::economic_registers::{
         register_economic_root, root_cell, root_claim_settlement, RootClaimSettlement,
@@ -750,15 +754,29 @@ async fn a_second_claim_off_the_chain(payer: &TestDevice, paid_at: u64) {
         &crate::sdk::signing_authority::current_secret_key().expect("the payer's AK secret"),
     )
     .expect("the payer signs it");
-    let cell = root_cell(
-        &set,
-        NETWORK,
-        &payer.genesis,
-        &payer.device_id,
-        paid_at,
-        &two_back,
-    )
-    .expect("the cell routed from the root two back");
+    let routed_from = |root: &[u8; 32]| {
+        root_cell(
+            &set,
+            NETWORK,
+            &payer.genesis,
+            &payer.device_id,
+            paid_at,
+            root,
+        )
+        .expect("a cell of the paying position")
+    };
+    let paid = routed_from(&admitted(paid_at - 1).0);
+    let others = (0u8..32).map(|n| {
+        dsm::crypto::blake3::domain_hash_bytes(
+            dsm::common::domain_tags::TAG_DSM_TEST_TIP,
+            &[b"a root off the chain".as_slice(), &[n]].concat(),
+        )
+    });
+    let cell = std::iter::once(two_back)
+        .chain(others)
+        .map(|root| routed_from(&root))
+        .find(|cell| cell.routed().route().leader() != paid.routed().route().leader())
+        .expect("a root off the chain with a leader of its own");
     register_economic_root(&set, &cell, &claim)
         .await
         .expect("the claim is written along its route");

@@ -47,8 +47,8 @@ use super::escrow::{
     VerdictCellRead,
 };
 use super::exercise::{
-    attempt_completion, attempt_resolution, AttemptCell, AttemptCellRead, HeaderCell, HeaderRead,
-    RecognizedExercise,
+    attempt_completion, attempt_resolution, finalized_exercise, AttemptCell, AttemptCellRead,
+    HeaderCell, HeaderRead, RecognizedExercise,
 };
 use super::facts::{
     establish, establish_ground, establish_key_ground, refuted_in_hand, Established,
@@ -610,14 +610,15 @@ pub enum RebuildMissing {
 }
 
 /// What an exercise is rebuilt for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Rebuilt {
     /// The position's objects, to establish its facts: no proof record, and
     /// never what a key holds.
     Objects,
     /// The swap itself, to carry to the keys its `F` names: each leg's step
-    /// proven from the proof accepted at the leg's parent root.
-    ForItsKeys,
+    /// proven from the proof accepted at the leg's parent root, and the
+    /// trader's position from its own published proof before it.
+    ForItsKeys(super::vault_proof::TraderParent),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1783,27 +1784,32 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
     /// `F` names (SoFi Amendment S39): each leg's step is proven here, from
     /// the proof accepted with the vault at the leg's parent root, since a
     /// key recognizes a swap only with its proof. Any party that holds the
-    /// vault there proves the same step. A close or a release proves none.
+    /// vault there, and `parent`, the trader's published proof at the position
+    /// before, proves the same step.
     pub fn rebuild_exercise_for_its_keys(
         &self,
         precommit: &TraderPrecommitBody,
         fulfillment: &Signed<TraderFulfillmentBody>,
+        parent: super::vault_proof::TraderParent,
     ) -> Result<Result<RecognizedExercise, RebuildMissing>, VerifierFailure> {
-        self.rebuild(precommit, fulfillment, Rebuilt::ForItsKeys)
+        self.rebuild(precommit, fulfillment, Rebuilt::ForItsKeys(parent))
     }
 
     /// The record of each leg of the swap `objects` are, in `P`'s leg
     /// order, and the one proof of them all: each leg's step extended from
     /// the proof accepted with the vault's state at the leg's parent root,
-    /// as this verifier established it from the accepted genesis. The inner
-    /// `Err` says why they are not made.
+    /// as this verifier established it from the accepted genesis, and the
+    /// trader's side `trader` over `parent`, its proof at the position before.
+    /// The inner `Err` says why they are not made.
     pub fn leg_records(
         &self,
         objects: &ExerciseObjects<'_>,
+        trader: &super::vault_proof::TraderSide,
+        parent: &super::vault_proof::TraderParent,
     ) -> Result<Result<super::vault_proof::LegRecords, LegProofMissing>, VerifierFailure> {
         Ok(match self.leg_steps(objects)? {
             Ok(steps) => steps
-                .prove()
+                .prove(trader, parent)
                 .map_err(|e| LegProofMissing::NotProven(e.to_string())),
             Err(why) => Err(why),
         })
@@ -1906,23 +1912,28 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         // nothing (SoFi Amendment S36). Rebuilt for its keys, it carries
         // each leg's record and their one proof, made here: what holds a key
         // is recognized from the key's own bytes, records and all.
-        let records = match rebuilt {
-            Rebuilt::ForItsKeys => match self.leg_records(&objects)? {
-                Ok(records) => records,
-                Err(why) => return Ok(Err(RebuildMissing::Proof(why.to_string()))),
-            },
-            Rebuilt::Objects => super::vault_proof::LegRecords::default(),
+        type Recognize = fn(&[u8]) -> Option<RecognizedExercise>;
+        let (records, recognize): (_, Recognize) = match rebuilt {
+            Rebuilt::ForItsKeys(parent) => {
+                let trader = match super::vault_proof::TraderSide::of(&objects, &evidence.closure) {
+                    Ok(trader) => trader,
+                    Err(why) => return Ok(Err(RebuildMissing::Proof(why.to_string()))),
+                };
+                match self.leg_records(&objects, &trader, &parent)? {
+                    Ok(records) => (records, super::exercise::recognize_exercise),
+                    Err(why) => return Ok(Err(RebuildMissing::Proof(why.to_string()))),
+                }
+            }
+            Rebuilt::Objects => (
+                super::vault_proof::LegRecords::default(),
+                super::exercise::recognize_rebuilt,
+            ),
         };
         let exercise = match super::exercise::exercise_from_objects(&objects, &evidence, records) {
             Ok(exercise) => exercise,
             Err(why) => return Ok(Err(RebuildMissing::Build(why))),
         };
-        let bytes = exercise.encode();
-        Ok(match rebuilt {
-            Rebuilt::Objects => super::exercise::recognize_rebuilt(&bytes),
-            Rebuilt::ForItsKeys => super::exercise::recognize_exercise(&bytes),
-        }
-        .ok_or(RebuildMissing::Unrecognized))
+        Ok(recognize(&exercise.encode()).ok_or(RebuildMissing::Unrecognized))
     }
 
     /// Acquire what `FulfillmentConformance(F)` reads, and ask the predicate
@@ -3461,6 +3472,32 @@ impl<R: SofiReads + ?Sized> crate::economic::peer_lineage::ConditionalPositionRe
             .after(previous, parent)
             .peer_position(previous, parent, held)?;
         Ok((advanced.root, advanced.claim))
+    }
+
+    fn finalized_at(
+        &self,
+        leg: &super::wire::PrecommitLeg,
+        attempt: u64,
+        included: &[crate::route_chain::ChainSlot],
+    ) -> Result<Option<D32>, PeerLineageFailure> {
+        let undecided = |why: String| {
+            PeerLineageFailure::Incomplete(format!("the cell of the trade's vault: {why}"))
+        };
+        let cell = AttemptCell::new(
+            &leg.vault_id,
+            &leg.parent_root,
+            attempt,
+            self.members,
+            &self.set_id,
+        )
+        .map_err(|e| undecided(format!("{e:?}")))?;
+        let evidence = self
+            .reads
+            .cell(cell.routed(), &cell.keeps())
+            .map_err(|e| undecided(format!("{e:?}")))?;
+        let proven = finalized_exercise(&cell, &evidence, included)
+            .map_err(|missing| undecided(format!("{missing:?}")))?;
+        Ok(proven.map(|exercise| *exercise.external_commitment()))
     }
 }
 

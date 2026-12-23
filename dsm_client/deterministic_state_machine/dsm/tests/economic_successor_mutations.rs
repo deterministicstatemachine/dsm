@@ -553,6 +553,18 @@ impl ConditionalPositionResolver for NoConditional {
     ) -> Result<(ValidatedEconomicRoot, AcceptedClaim), PeerLineageFailure> {
         Err(incomplete("no conditional position in this store"))
     }
+
+    fn finalized_at(
+        &self,
+        leg: &dsm::sofi::wire::PrecommitLeg,
+        attempt: u64,
+        _included: &[dsm::route_chain::ChainSlot],
+    ) -> Result<Option<[u8; 32]>, PeerLineageFailure> {
+        Err(PeerLineageFailure::Incomplete(format!(
+            "no vault's cell in this test: attempt {attempt} at {:?}",
+            leg.vault_id
+        )))
+    }
 }
 
 /// Core's verdict on `(id, position)`: `accepted`, or `refused: ` and Core's

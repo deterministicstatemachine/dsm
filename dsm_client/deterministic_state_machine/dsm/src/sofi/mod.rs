@@ -46,6 +46,8 @@ pub mod facts;
 pub mod fisher_yates;
 pub mod frontier;
 pub mod lineage;
+#[cfg(test)]
+pub(crate) mod proven_trader_tests;
 pub mod publication;
 pub mod registration;
 pub mod resolution;

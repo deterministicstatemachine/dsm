@@ -8,18 +8,20 @@
 # ss_final, ss_take); the node runs it over the parent carry among its children (crates/aggregation/src/guest.rs,
 # `ec_resolve`) and states the carry at q.
 #
-# What Core establishes when the position is current, and this program does not read: the trader's signature on F,
-# the verdicts and route facts that select Realized or Void, the settlement and its economic effect (T°, B°, E and
-# `realize_root`: Core's validate_swap, validate_close, validate_release), the vault side, the setups, finality,
-# adoption. What it proves is the position's place in the register's history, from the parent carry at p, the same
-# for a swap of any number of legs, a close and a release:
+# A position is Realized when the node proves its vault steps, and only then: its root is the one the trade's own
+# settlement gives the trader over the parent's root, tied to those steps (guests/econ_trade.py). Without a vault step
+# it is Void, and leaves the parent's root.
+#
+# What Core establishes when the position is current, and this program does not read: the trader's signature on F, the
+# verdicts and route facts that select the outcome, the setups, finality, adoption. What it proves is the position's
+# place in the register's history, from the parent carry at p, the same for a swap, a close and a release:
 # - C_q, K_root(q)'s value (F in its signed envelope and P, SoFi Amendment S40), hashed to the claim entry the carry
 #   states and the next claim names (DSM Amendment A48);
 # - F names this P (its precommit id P's) at q; P names the parent's genesis, device and position p, the parent's root
 #   as its void root, and the parent's claim as its parent: a conditional parent by the claim entry the parent carry
 #   states, a single-root parent by its envelope digest, the parent claim's bytes hinted once and hashed both ways (its
 #   entry digest the parent carry's claim, its envelope digest P's reference);
-# - the root installed: Void the parent's, Realized P's realize root.
+# - the root installed: Void the parent's, Realized P's realize root, which is the trade's (`tr_trade`).
 # The carry inherits the parent's authority fact and writes q's leaf into the parent's history.
 
 RV_HCELLS = RV_HCELLS_PLACEHOLDER
@@ -100,15 +102,13 @@ def rv_p32(y):
     return z * z
 
 
-def rv_resolved(pv, pd0, pd1, own):
+def rv_resolved(pv, pd0, pd1, own, vx, real, two):
     # The carry at q from the parent carry pv (its statement digest pd0, pd1), in own's 38 cells. The parent is a
-    # carry owing nothing.
+    # carry owing nothing. The node's vault steps are at vx: one when real is 1, a second when two is 1.
     assert pv[1] == 3
     assert pv[GEN ** 32] == 0
     assert pv[GEN ** 33] == 0
     nib = nib_table()
-    real = hint_witness("rv_real")
-    assert real * real == real
     cond = hint_witness("rv_cond")
     assert cond * cond == cond
     # p, the parent's position, and q = p + 1.
@@ -183,9 +183,10 @@ def rv_resolved(pv, pd0, pd1, own):
     assert pi[0] == fp0
     assert pi[1] == fp1
 
-    # ---- the root installed: Void the parent's, Realized P's realize root (Core's, from the settlement) ----
+    # ---- the root installed: Void the parent's, Realized P's realize root, the one its trade gives ----
     rt = StackBuf(2)
     if real == 1:
+        tr_trade(pv, vx, two, e0, e1, rz0, rz1, qd, nib)
         rt[0] = rz0
         rt[1] = rz1
     else:
