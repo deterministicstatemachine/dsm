@@ -18230,6 +18230,65 @@ export class B0xWaitMark extends Message<B0xWaitMark> {
 }
 
 /**
+ * An index a wait names beside its spools: a receiver holding a transfer for
+ * the payer's carry waits for the carry's address to be appended (storage
+ * spec §7). The node looks at positions only, never at what an address names.
+ *
+ * @generated from message dsm.IndexWaitMark
+ */
+export class IndexWaitMark extends Message<IndexWaitMark> {
+  /**
+   * the index namespace, as its appends name it
+   *
+   * @generated from field: bytes namespace = 1;
+   */
+  namespace = new Uint8Array(0);
+
+  /**
+   * 32 bytes
+   *
+   * @generated from field: bytes locator = 2;
+   */
+  locator = new Uint8Array(0);
+
+  /**
+   * wake for an append at or after this sequence
+   *
+   * @generated from field: uint64 from_seq = 3;
+   */
+  fromSeq = protoInt64.zero;
+
+  constructor(data?: PartialMessage<IndexWaitMark>) {
+    super();
+    proto3.util.initPartial(data, this);
+  }
+
+  static readonly runtime: typeof proto3 = proto3;
+  static readonly typeName = "dsm.IndexWaitMark";
+  static readonly fields: FieldList = proto3.util.newFieldList(() => [
+    { no: 1, name: "namespace", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 2, name: "locator", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 3, name: "from_seq", kind: "scalar", T: 4 /* ScalarType.UINT64 */ },
+  ]);
+
+  static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): IndexWaitMark {
+    return new IndexWaitMark().fromBinary(bytes, options);
+  }
+
+  static fromJson(jsonValue: JsonValue, options?: Partial<JsonReadOptions>): IndexWaitMark {
+    return new IndexWaitMark().fromJson(jsonValue, options);
+  }
+
+  static fromJsonString(jsonString: string, options?: Partial<JsonReadOptions>): IndexWaitMark {
+    return new IndexWaitMark().fromJsonString(jsonString, options);
+  }
+
+  static equals(a: IndexWaitMark | PlainMessage<IndexWaitMark> | undefined, b: IndexWaitMark | PlainMessage<IndexWaitMark> | undefined): boolean {
+    return proto3.util.equals(IndexWaitMark, a, b);
+  }
+}
+
+/**
  * @generated from message dsm.B0xWaitRequest
  */
 export class B0xWaitRequest extends Message<B0xWaitRequest> {
@@ -18237,6 +18296,11 @@ export class B0xWaitRequest extends Message<B0xWaitRequest> {
    * @generated from field: repeated dsm.B0xWaitMark marks = 1;
    */
   marks: B0xWaitMark[] = [];
+
+  /**
+   * @generated from field: repeated dsm.IndexWaitMark index_marks = 2;
+   */
+  indexMarks: IndexWaitMark[] = [];
 
   constructor(data?: PartialMessage<B0xWaitRequest>) {
     super();
@@ -18247,6 +18311,7 @@ export class B0xWaitRequest extends Message<B0xWaitRequest> {
   static readonly typeName = "dsm.B0xWaitRequest";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "marks", kind: "message", T: B0xWaitMark, repeated: true },
+    { no: 2, name: "index_marks", kind: "message", T: IndexWaitMark, repeated: true },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): B0xWaitRequest {
@@ -18277,6 +18342,13 @@ export class B0xWaitResponse extends Message<B0xWaitResponse> {
    */
   ready: string[] = [];
 
+  /**
+   * the listed locators holding an append at or after their sequence
+   *
+   * @generated from field: repeated bytes ready_indexes = 2;
+   */
+  readyIndexes: Uint8Array[] = [];
+
   constructor(data?: PartialMessage<B0xWaitResponse>) {
     super();
     proto3.util.initPartial(data, this);
@@ -18286,6 +18358,7 @@ export class B0xWaitResponse extends Message<B0xWaitResponse> {
   static readonly typeName = "dsm.B0xWaitResponse";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 1, name: "ready", kind: "scalar", T: 9 /* ScalarType.STRING */, repeated: true },
+    { no: 2, name: "ready_indexes", kind: "scalar", T: 12 /* ScalarType.BYTES */, repeated: true },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): B0xWaitResponse {
@@ -24120,6 +24193,18 @@ export class ReceiptEvidenceA extends Message<ReceiptEvidenceA> {
    */
   fullReceiptBytes = new Uint8Array(0);
 
+  /**
+   * The acceptances this payment opens with, attached by reference (owner,
+   * 2026-12-21: "Attach by reference."): the immutable address, under
+   * DSM/receipt-evidence/B/v1, of each of the payer's B-side countersign
+   * deltas it still owes the payee, sealed for the payee, oldest first. The
+   * payment's key chains to the newest of them. A named object not yet Stored
+   * holds the payment as pending; one that does not open or verify refuses it.
+   *
+   * @generated from field: repeated bytes adjacency_addrs = 4;
+   */
+  adjacencyAddrs: Uint8Array[] = [];
+
   constructor(data?: PartialMessage<ReceiptEvidenceA>) {
     super();
     proto3.util.initPartial(data, this);
@@ -24129,6 +24214,7 @@ export class ReceiptEvidenceA extends Message<ReceiptEvidenceA> {
   static readonly typeName = "dsm.ReceiptEvidenceA";
   static readonly fields: FieldList = proto3.util.newFieldList(() => [
     { no: 3, name: "full_receipt_bytes", kind: "scalar", T: 12 /* ScalarType.BYTES */ },
+    { no: 4, name: "adjacency_addrs", kind: "scalar", T: 12 /* ScalarType.BYTES */, repeated: true },
   ]);
 
   static fromBinary(bytes: Uint8Array, options?: Partial<BinaryReadOptions>): ReceiptEvidenceA {

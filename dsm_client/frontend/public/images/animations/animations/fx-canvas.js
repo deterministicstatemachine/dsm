@@ -25,6 +25,9 @@
     return '';
   })();
 
+  // The scenes' one sound output, when its last tone ends, and the timer that puts it to sleep.
+  const sound = { out: null, end: 0, timer: null };
+
   // 3x5 pixel font for digits & symbols
   const TINY = {
     '0': ['111', '101', '101', '101', '111'],
@@ -460,12 +463,31 @@
     }
 
     // ---------- audio ----------
+    // One output for every scene, asleep whenever nothing sounds: an output left running mixes silence on
+    // the phone's audio threads (about a core on a Galaxy A16), beside whatever the wallet is proving.
     audio() {
-      if (!this._ac) {
-        try { this._ac = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return null; }
+      if (!sound.out) {
+        try { sound.out = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) { return null; }
       }
-      if (this._ac.state === 'suspended') { this._ac.resume().catch(() => {}); }
-      return this._ac;
+      return sound.out;
+    }
+
+    // `play` sounds once the output is awake, which sleeps again a moment after its last tone ends.
+    sounding(play) {
+      if (this.isMuted()) return;
+      const ac = this.audio();
+      if (!ac) return;
+      if (ac.state === 'running') play();
+      else ac.resume().then(play, (e) => console.warn('[fx-canvas] the sound output did not wake', e));
+    }
+
+    restAfter(ac, end) {
+      sound.end = Math.max(sound.end, end);
+      if (sound.timer) clearTimeout(sound.timer);
+      sound.timer = setTimeout(() => {
+        sound.timer = null;
+        ac.suspend().catch((e) => console.warn('[fx-canvas] the sound output did not go to sleep', e));
+      }, (sound.end - ac.currentTime) * 1000 + 500);
     }
 
     tone(freq, dur, type, vol, slideTo, delay) {
@@ -482,6 +504,7 @@
       g.gain.exponentialRampToValueAtTime(0.001, t0 + dur);
       osc.connect(g); g.connect(ac.destination);
       osc.start(t0); osc.stop(t0 + dur + 0.02);
+      this.restAfter(ac, t0 + dur + 0.02);
     }
 
     playSfx(name) {
@@ -502,7 +525,7 @@
         win: () => { T(523, 0.09); T(659, 0.09, 'square', 0.12, 1, 0.1); T(784, 0.16, 'square', 0.12, 1, 0.2); },
         t1: () => T(523, 0.08), t2: () => T(659, 0.08), t3: () => T(784, 0.14)
       };
-      if (M[name]) M[name]();
+      if (M[name]) this.sounding(M[name]);
     }
 
     // ---------- drawing surface ----------

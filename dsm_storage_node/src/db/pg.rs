@@ -1514,17 +1514,37 @@ pub async fn mirror_get(
         .collect()
 }
 
-/// Append a content address under `locator`. Never removed.
-pub async fn append_index(pool: &Pool, locator: &[u8], addr: &[u8]) -> Result<()> {
+/// Append a content address under `locator`. Never removed. Returns the
+/// append's sequence.
+pub async fn append_index(pool: &Pool, locator: &[u8], addr: &[u8]) -> Result<i64> {
     let mut client = pool.get().await?;
     let tx = begin_durable_write(&mut client).await?;
-    tx.execute(
-        "INSERT INTO index_entries (locator, addr) VALUES ($1, $2)",
-        &[&locator, &addr],
-    )
-    .await?;
+    let row = tx
+        .query_one(
+            "INSERT INTO index_entries (locator, addr) VALUES ($1, $2) RETURNING seq",
+            &[&locator, &addr],
+        )
+        .await?;
     tx.commit().await?;
-    Ok(())
+    Ok(row.get::<_, i64>(0))
+}
+
+/// The locators among `marks` that hold an append at or after the sequence
+/// given for each. Reads only; a device waiting on an index asks this.
+pub async fn index_ready(pool: &Pool, marks: &[(&[u8], i64)]) -> Result<Vec<Vec<u8>>> {
+    let (locators, positions): (Vec<&[u8]>, Vec<i64>) = marks.iter().copied().unzip();
+    let client = pool.get().await?;
+    let stmt = client
+        .prepare_cached(
+            "SELECT m.locator FROM unnest($1::bytea[], $2::int8[]) AS m(locator, from_seq)
+             WHERE EXISTS (
+               SELECT 1 FROM index_entries e
+               WHERE e.locator = m.locator AND e.seq >= m.from_seq
+             )",
+        )
+        .await?;
+    let rows = client.query(&stmt, &[&locators, &positions]).await?;
+    Ok(rows.into_iter().map(|r| r.get::<_, Vec<u8>>(0)).collect())
 }
 
 /// Addresses under `locator` with `seq > after`, in append order, at most

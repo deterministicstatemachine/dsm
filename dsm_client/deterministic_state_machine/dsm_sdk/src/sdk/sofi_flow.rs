@@ -2350,12 +2350,18 @@ pub(crate) async fn chain_past_withheld_pairs(
             }
             // The head the chain named was consumed while it was walked:
             // the chain stands at the record the consuming exercise carries.
+            // The header as this operation read it names the head that was
+            // consumed: the exercise is kept as its newest entry, for the
+            // operation's later contexts to find the vault at.
             Walked::Consumed(attempt) => {
                 let past = match verifier
                     .chain_past(vault_id, &head, attempt)
                     .map_err(verifier_error)?
                 {
-                    Some(past) => past,
+                    Some(past) => {
+                        keep_consuming_operation(verifier, vault_id, &head, attempt)?;
+                        past
+                    }
                     None => verifier.chain(vault_id).map_err(verifier_error)?,
                 };
                 chains.insert(*vault_id, past);
@@ -2368,6 +2374,41 @@ pub(crate) async fn chain_past_withheld_pairs(
     Err(refuse(
         "every nearby attempt key is held by an exercise whose withheld pair was registered",
     ))
+}
+
+/// Keep the exercise final at `vault_id`'s key `attempt` of `head` as the
+/// newest entry of the vault's header for the rest of the operation
+/// ([`LiveSofiReads::keep_newer_operation`]).
+fn keep_consuming_operation(
+    verifier: &Verifier<'_, LiveSofiReads<'_>>,
+    vault_id: &D32,
+    head: &D32,
+    attempt: u64,
+) -> Result<(), DsmError> {
+    let VaultGenesis::Accepted(genesis) =
+        verifier.vault_genesis(vault_id).map_err(verifier_error)?
+    else {
+        return Err(refuse("the vault's genesis is not accepted"));
+    };
+    let cell = dsm::sofi::exercise::HeaderCell::new(
+        vault_id,
+        genesis.genesis_root(),
+        verifier.members,
+        &verifier.set_id,
+    )
+    .map_err(|e| refuse(format!("the vault's header cell: {e:?}")))?;
+    let read = verifier
+        .read_attempt_cell(vault_id, head, attempt)
+        .map_err(verifier_error)?
+        .map_err(|missing| {
+            refuse(format!(
+                "the reads do not decide attempt {attempt}: {missing:?}"
+            ))
+        })?;
+    let operation = read
+        .exercise()
+        .ok_or_else(|| refuse(format!("attempt {attempt} holds no exercise")))?;
+    verifier.reads.keep_newer_operation(&cell, operation)
 }
 
 /// `V°` of one vault: its state mutation to `post_state`, and this trader's
@@ -2509,11 +2550,12 @@ async fn settle(
     core: &CoreSDK,
     set: &StorageSet,
     accepted: &AcceptedGeneses,
+    kept: &KeptReadings,
     turn: &crate::sdk::vault_proof_io::PositionTurn,
 ) -> Result<PositionOutcome, DsmError> {
     let mut last = None;
     for round in 1..=RESOLVE_ROUNDS {
-        match resolve_pending_position(core, set, accepted, turn).await? {
+        match resolve_pending_position(core, set, accepted, kept, turn).await? {
             Advanced::Installed {
                 resolution,
                 validated,
@@ -2596,7 +2638,8 @@ pub(crate) async fn exercise_draft_at_head(
     let (position, parent) = (draft.precommit().position(), *draft.precommit().void_root());
     if let Some(prepared) = prepared_fulfillment(position, &parent)? {
         let id = derive::fulfillment_id(&prepared.fulfillment()?.body);
-        let outcome = finish_prepared(core, set, accepted, &prepared, None, turn).await?;
+        let outcome =
+            finish_prepared(core, set, accepted, &ctx.kept(), &prepared, None, turn).await?;
         return Err(refuse(format!(
             "this device prepared fulfillment {} against this parent before; it was completed \
              in this request's place ({outcome:?}), and this request was not carried out",
@@ -2604,11 +2647,17 @@ pub(crate) async fn exercise_draft_at_head(
         )));
     }
     match prepare_fulfillment(set, ctx, draft, turn).await? {
-        Prepared::Published(prepared, gated) => {
-            finish_prepared(core, set, accepted, &prepared, Some(*gated), turn)
-                .await
-                .map(Drafted::Position)
-        }
+        Prepared::Published(prepared, gated) => finish_prepared(
+            core,
+            set,
+            accepted,
+            &ctx.kept(),
+            &prepared,
+            Some(*gated),
+            turn,
+        )
+        .await
+        .map(Drafted::Position),
         Prepared::HeadMoved(why) => Ok(Drafted::HeadMoved(why)),
     }
 }
@@ -3111,6 +3160,7 @@ async fn finish_prepared(
     core: &CoreSDK,
     set: &StorageSet,
     accepted: &AcceptedGeneses,
+    kept: &KeptReadings,
     prepared: &PreparedFulfillment,
     gated: Option<Gated>,
     turn: &crate::sdk::vault_proof_io::PositionTurn,
@@ -3119,7 +3169,7 @@ async fn finish_prepared(
         Some(gated) => gated,
         None => {
             let standing = standing(core)?;
-            let ctx = standing.context(set, accepted)?;
+            let ctx = standing.context_kept(set, accepted, kept)?;
             publish_gated(set, &ctx.verifier(), prepared, None).await?
         }
     };
@@ -3142,12 +3192,12 @@ async fn finish_prepared(
     fulfill(core, set, &request).await?;
     log::info!("[sofi] position: completing its fulfillment");
     if let Completion::NotTaken { position, why } =
-        complete_fulfillment(core, set, accepted, &request, &evidence, proofs).await?
+        complete_fulfillment(core, set, accepted, kept, &request, &evidence, proofs).await?
     {
         log::info!("[sofi] position {position}: stages 7 and 8 not taken by the network this pass: {why:?}");
     }
     log::info!("[sofi] position: settling");
-    settle(core, set, accepted, turn).await
+    settle(core, set, accepted, kept, turn).await
 }
 
 /// Stages 7 to 10 for the pending position: the install and the exercise
@@ -3162,14 +3212,15 @@ async fn complete_and_settle(
     accepted: &AcceptedGeneses,
     turn: &crate::sdk::vault_proof_io::PositionTurn,
 ) -> Result<PositionOutcome, DsmError> {
+    let kept = &KeptReadings::default();
     log::info!("[sofi] position: completing its fulfillment");
     if let Completion::NotTaken { position, why } =
-        complete_pending_fulfillment(core, set, accepted).await?
+        complete_pending_fulfillment(core, set, accepted, kept).await?
     {
         log::info!("[sofi] position {position}: stages 7 and 8 not taken by the network this pass: {why:?}");
     }
     log::info!("[sofi] position: settling");
-    settle(core, set, accepted, turn).await
+    settle(core, set, accepted, kept, turn).await
 }
 
 /// Amendment S16: the setup with each of `vault_ids` this device has none

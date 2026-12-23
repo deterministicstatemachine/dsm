@@ -154,7 +154,7 @@ Every response carries the node's own `node.id` in `x-dsm-node-id`.
 | `/api/v2/bytecommit/mirror/{member}/{cycle}` | GET | Every ByteCommit mirrored for a member at a cycle |
 | `/api/v2/b0x/submit` | POST | Append a write to an inbox spool; stored only when the key the inbox address is bound to granted and signed it (403 otherwise) |
 | `/api/v2/b0x/retrieve/{from_seq}` | GET | A spool's entries from a position |
-| `/api/v2/b0x/wait` | POST | Long-poll: held until one of the named spools has an entry at or after the position given for it, or the node's bound passes with none |
+| `/api/v2/b0x/wait` | POST | Long-poll: held until one of the named spools or indexes has an entry at or after the position given for it, or the node's bound passes with none |
 | `/api/v2/b0x/doorbell` | POST | Put up a device's doorbell (`B0xDoorbell`) in place of the one its key had; served only by a node configured to push (`404` otherwise) |
 | `/api/v2/b0x/doorbell/remove` | POST | Take a doorbell down (`B0xDoorbellRemove`); likewise |
 

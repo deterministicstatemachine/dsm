@@ -2802,12 +2802,23 @@ message B0xWaitMark {
   uint64 from_seq = 2; // wake for an entry at or after this position
 }
 
+// An index a wait names beside its spools: a receiver holding a transfer for
+// the payer's carry waits for the carry's address to be appended (storage
+// spec §7). The node looks at positions only, never at what an address names.
+message IndexWaitMark {
+  bytes  namespace = 1; // the index namespace, as its appends name it
+  bytes  locator   = 2; // 32 bytes
+  uint64 from_seq  = 3; // wake for an append at or after this sequence
+}
+
 message B0xWaitRequest {
-  repeated B0xWaitMark marks = 1;
+  repeated B0xWaitMark   marks       = 1;
+  repeated IndexWaitMark index_marks = 2;
 }
 
 message B0xWaitResponse {
-  repeated string ready = 1; // the listed spools holding an entry at or after their position
+  repeated string ready         = 1; // the listed spools holding an entry at or after their position
+  repeated bytes  ready_indexes = 2; // the listed locators holding an append at or after their sequence
 }
 
 // The push service a doorbell rings through: Firebase Cloud Messaging for an

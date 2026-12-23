@@ -5,7 +5,9 @@
 //! over every inbox route this device reads, and runs a sync the moment any
 //! member answers that one of them holds something new. A transfer, a reply
 //! or a certificate is then taken within a round trip of landing, instead of
-//! at the next poll.
+//! at the next poll. While it holds transfers for their payers' carries
+//! (DSM Amendment A47), the wait names those carries' indexes too, so a
+//! carry is read as it is published.
 //!
 //! A wait reads nothing and moves nothing: the sync it wakes reads the spools
 //! exactly as a poll does. While the waits cover the fleet ([`covers_fleet`])
@@ -156,6 +158,8 @@ struct MemberPlan {
     endpoint: String,
     client: reqwest::Client,
     marks: Vec<(String, u64)>,
+    /// The carries this device holds transfers for, from where each was read to.
+    indexes: Vec<dsm::types::proto::IndexWaitMark>,
 }
 
 /// What the waiter has to wait on.
@@ -174,6 +178,8 @@ enum Planned {
 struct Plan {
     members: Vec<MemberPlan>,
     addresses: BTreeSet<String>,
+    /// The locators of the payers' carries it holds transfers for.
+    carries: BTreeSet<[u8; 32]>,
     /// Members whose waits cover every delivery ([`members_to_cover`]).
     needed: usize,
 }
@@ -414,6 +420,7 @@ fn plan(resting: &Resting) -> Result<Planned, String> {
     if addresses.is_empty() {
         return Ok(Planned::NothingToHear);
     }
+    let carries = crate::sdk::payer_carries::held_carries()?;
 
     let network = crate::sdk::economic_admission_flow::committed_network_id()
         .map_err(|e| format!("no committed network: {e}"))?;
@@ -448,6 +455,18 @@ fn plan(resting: &Resting) -> Result<Planned, String> {
             endpoint: member.endpoint.clone(),
             client,
             marks,
+            // Past the node's limit the rest are read at the settlement cadence.
+            indexes: carries
+                .iter()
+                .take(crate::sdk::b0x_sdk::MAX_WAIT_INDEXES)
+                .map(|locator| dsm::types::proto::IndexWaitMark {
+                    namespace: crate::sdk::payer_carries::NS_LOCATOR
+                        .source_bytes()
+                        .to_vec(),
+                    locator: locator.to_vec(),
+                    from_seq: crate::sdk::payer_carries::unread_from(locator, &member.endpoint),
+                })
+                .collect(),
         });
     }
     // Every member resting: there is nothing to hold until one is back, and
@@ -458,6 +477,7 @@ fn plan(resting: &Resting) -> Result<Planned, String> {
     Ok(Planned::Waits(Plan {
         members,
         addresses,
+        carries,
         needed: members_to_cover(set.members().len(), quorum_k),
     }))
 }
@@ -472,8 +492,10 @@ async fn hold(plan: &Plan, resting: &Resting, holding: &mut HashSet<String>) -> 
         let endpoint = member.endpoint.clone();
         let client = member.client.clone();
         let marks = member.marks.clone();
+        let indexes = member.indexes.clone();
         waits.spawn(async move {
-            let answer = crate::sdk::b0x_sdk::wait_on_member(&client, &endpoint, &marks).await;
+            let answer =
+                crate::sdk::b0x_sdk::wait_on_member(&client, &endpoint, &marks, &indexes).await;
             (endpoint, answer)
         });
     }
@@ -514,12 +536,15 @@ async fn hold(plan: &Plan, resting: &Resting, holding: &mut HashSet<String>) -> 
                     }
                 };
                 match answer {
-                    Ok(WaitAnswer::Ready(ready)) => {
+                    Ok(WaitAnswer::Ready { spools, indexes }) => {
                         holding.insert(endpoint.clone());
                         log::info!(
-                            "[inbox_waiter] {endpoint} has new entries on {} route(s): syncing",
-                            ready.len()
+                            "[inbox_waiter] {endpoint} has new entries on {} route(s) and {} \
+                             payer carries: syncing",
+                            spools.len(),
+                            indexes.len()
                         );
+                        crate::sdk::payer_carries::note_announced(&indexes);
                         return Round::Ready;
                     }
                     Ok(WaitAnswer::Quiet) => {
@@ -551,10 +576,25 @@ async fn hold(plan: &Plan, resting: &Resting, holding: &mut HashSet<String>) -> 
     }
 }
 
-/// Whether the routes this device reads are no longer the ones `plan` waits
-/// on. Routes that cannot be worked out now count as moved: the next plan
-/// says why.
+/// Whether the routes this device reads, or the carries it holds transfers
+/// for, are no longer the ones `plan` waits on. Any that cannot be worked out
+/// now count as moved: the next plan says why.
 fn routes_moved(plan: &Plan) -> bool {
+    carries_moved(plan) || addresses_moved(plan)
+}
+
+fn carries_moved(plan: &Plan) -> bool {
+    let held = match crate::sdk::payer_carries::held_carries() {
+        Ok(held) => Some(held),
+        Err(e) => {
+            log::error!("[inbox_waiter] {e}");
+            None
+        }
+    };
+    held.as_ref() != Some(&plan.carries)
+}
+
+fn addresses_moved(plan: &Plan) -> bool {
     let Some(device) = crate::sdk::app_state::AppState::get_device_id() else {
         return plan_differs(plan, BTreeSet::new());
     };
@@ -670,6 +710,77 @@ mod tests {
         assert_eq!(members_to_cover(4, 4), 1);
     }
 
+    /// A wait that names an index is held while the index holds nothing this
+    /// process has not read, and answered, naming the locator, when an address
+    /// is appended there. Read once, that append wakes no later wait: a record
+    /// that binds nothing cannot keep the receiver syncing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[serial_test::serial]
+    async fn a_wait_on_a_payers_carry_is_answered_when_it_is_published_and_once() {
+        use crate::sdk::payer_carries::{locator, read_under, unread_from, NS_BUNDLE, NS_LOCATOR};
+        let nodes = crate::test_support::nodes::NodeSet::start().await;
+        let _config = crate::economic_fixtures::point_sdk_at(&nodes.members(), nodes.ca_pem());
+        let set = crate::sdk::storage_set::canonical_set(crate::economic_fixtures::NETWORK)
+            .expect("the pinned set");
+        let member = set.members()[0].clone();
+        let client =
+            crate::sdk::storage_node_sdk::member_client(&member.member_id, &member.endpoint)
+                .expect("a member client");
+        let carry_at = locator(&[0x61; 32], &[0x62; 32], 7);
+        let hold = || {
+            let (client, endpoint) = (client.clone(), member.endpoint.clone());
+            let mark = dsm::types::proto::IndexWaitMark {
+                namespace: NS_LOCATOR.source_bytes().to_vec(),
+                locator: carry_at.to_vec(),
+                from_seq: unread_from(&carry_at, &member.endpoint),
+            };
+            tokio::spawn(async move {
+                crate::sdk::b0x_sdk::wait_on_member(&client, &endpoint, &[], &[mark]).await
+            })
+        };
+
+        let waiting = hold();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            !waiting.is_finished(),
+            "the wait was answered before anything was published"
+        );
+
+        let writer = crate::sdk::storage_node_sdk::SetClient::new(&set).expect("a set client");
+        assert_eq!(writer.put_immutable(NS_BUNDLE, b"a record").await, 5);
+        let address = dsm::storage_object::immutable_addr(NS_BUNDLE, b"a record");
+        assert_eq!(
+            writer
+                .append_index(NS_LOCATOR.source_bytes(), &carry_at, &address)
+                .await,
+            5
+        );
+        let answer = tokio::time::timeout(Duration::from_secs(10), waiting)
+            .await
+            .expect("the wait was not answered when the record was published")
+            .expect("the waiting task")
+            .expect("the member answered the wait");
+        assert_eq!(
+            answer,
+            WaitAnswer::Ready {
+                spools: Vec::new(),
+                indexes: vec![carry_at.to_vec()],
+            }
+        );
+
+        let read = read_under(&set, NS_LOCATOR, &carry_at)
+            .await
+            .expect("the published record is read");
+        assert_eq!(read.candidates, vec![b"a record".to_vec()]);
+        let again = hold();
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            !again.is_finished(),
+            "an append already read answered a later wait"
+        );
+        again.abort();
+    }
+
     /// On the storage node's own code, over TLS as a device reaches it: a
     /// wait held at a member on a spool past its last entry is answered,
     /// naming the spool, when an envelope lands there; a wait whose mark is
@@ -702,7 +813,7 @@ mod tests {
                 vec![(address.clone(), 1)],
             );
             tokio::spawn(async move {
-                crate::sdk::b0x_sdk::wait_on_member(&client, &endpoint, &marks).await
+                crate::sdk::b0x_sdk::wait_on_member(&client, &endpoint, &marks, &[]).await
             })
         };
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -744,18 +855,34 @@ mod tests {
             .expect("the wait was not answered when the delivery landed")
             .expect("the waiting task")
             .expect("the member answered the wait");
-        assert_eq!(answer, WaitAnswer::Ready(vec![address.clone()]));
+        assert_eq!(
+            answer,
+            WaitAnswer::Ready {
+                spools: vec![address.clone()],
+                indexes: Vec::new()
+            }
+        );
 
-        let met =
-            crate::sdk::b0x_sdk::wait_on_member(&client, &member.endpoint, &[(address.clone(), 1)])
-                .await
-                .expect("the member answers");
-        assert_eq!(met, WaitAnswer::Ready(vec![address.clone()]));
+        let met = crate::sdk::b0x_sdk::wait_on_member(
+            &client,
+            &member.endpoint,
+            &[(address.clone(), 1)],
+            &[],
+        )
+        .await
+        .expect("the member answers");
+        assert_eq!(
+            met,
+            WaitAnswer::Ready {
+                spools: vec![address.clone()],
+                indexes: Vec::new()
+            }
+        );
 
         let past_the_end = {
             let (client, endpoint, marks) = (client, member.endpoint.clone(), vec![(address, 2)]);
             tokio::spawn(async move {
-                crate::sdk::b0x_sdk::wait_on_member(&client, &endpoint, &marks).await
+                crate::sdk::b0x_sdk::wait_on_member(&client, &endpoint, &marks, &[]).await
             })
         };
         tokio::time::sleep(Duration::from_millis(400)).await;
@@ -778,6 +905,7 @@ mod tests {
         let plan = Plan {
             members: Vec::new(),
             addresses: BTreeSet::new(),
+            carries: BTreeSet::new(),
             needed: 3,
         };
         let resting = Resting::default();

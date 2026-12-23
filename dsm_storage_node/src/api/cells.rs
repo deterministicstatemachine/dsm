@@ -77,7 +77,7 @@ pub(crate) fn namespace(headers: &HeaderMap) -> Result<Vec<u8>, StatusCode> {
     namespace_bytes(raw)
 }
 
-fn namespace_bytes(raw: Vec<u8>) -> Result<Vec<u8>, StatusCode> {
+pub(crate) fn namespace_bytes(raw: Vec<u8>) -> Result<Vec<u8>, StatusCode> {
     if raw.is_empty()
         || raw.len() > MAX_NAMESPACE_BYTES
         || raw.contains(&0)
@@ -94,6 +94,15 @@ pub(crate) fn digest32(b32: &str) -> Result<Vec<u8>, StatusCode> {
         return Err(StatusCode::BAD_REQUEST);
     }
     Ok(bytes)
+}
+
+/// A locator as this member keeps it: under its namespace, which holds no
+/// zero byte.
+pub(crate) fn scoped_locator(namespace: Vec<u8>, locator: &[u8]) -> Vec<u8> {
+    let mut scoped = namespace;
+    scoped.push(0);
+    scoped.extend_from_slice(locator);
+    scoped
 }
 
 /// This member's arrival record for an entry it holds.
@@ -431,15 +440,14 @@ async fn append_index(
     if !held {
         return Err(StatusCode::UNPROCESSABLE_ENTITY);
     }
-    let mut scoped = ns;
-    scoped.push(0);
-    scoped.extend_from_slice(&locator);
-    crate::db::append_index(&state.db_pool, &scoped, body.as_ref())
+    let scoped = scoped_locator(ns, &locator);
+    let seq = crate::db::append_index(&state.db_pool, &scoped, body.as_ref())
         .await
         .map_err(|e| {
             log::error!("index append: DB write failed: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    state.spool_waits.announce_index(&scoped, seq);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -468,9 +476,7 @@ async fn read_index(
 ) -> Result<Response, StatusCode> {
     let ns = namespace(&headers)?;
     let locator = digest32(&locator)?;
-    let mut scoped = ns;
-    scoped.push(0);
-    scoped.extend_from_slice(&locator);
+    let scoped = scoped_locator(ns, &locator);
     let (after, limit) = page_query(raw.as_deref())?;
     let rows = crate::db::read_index(&state.db_pool, &scoped, after, limit)
         .await

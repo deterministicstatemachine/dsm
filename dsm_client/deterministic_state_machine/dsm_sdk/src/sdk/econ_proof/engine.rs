@@ -219,12 +219,14 @@ impl Recorder {
         })
     }
 
-    /// A stage that makes one proof, recorded as it ends.
+    /// A stage that makes one proof, recorded as it ends. It waits for the process's one turn to prove, which a
+    /// trade's own proof takes too, so its peak is its own.
     pub(super) fn stages_of<T>(
         &mut self,
         stage: &str,
         make: impl FnOnce() -> Result<Many<T>, String>,
     ) -> Result<T, String> {
+        let _turn = crate::sdk::proving::TURN.blocking_lock();
         let released = super::memory::release_free();
         let reset = super::memory::reset_peak();
         let release_note = match released {
