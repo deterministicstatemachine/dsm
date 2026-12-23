@@ -1107,6 +1107,16 @@ mod tests {
         }
     }
 
+    /// The countersign deltas kept for `r`'s proposal. Its evidence half stays
+    /// beside them from the send on.
+    fn countersigns_of(r: &SenderOutboxRecord) -> Vec<SenderOutboxArtifact> {
+        load_sender_outbox_artifacts(&r.relationship_key, &r.canonical_parent, &r.proposal_nonce)
+            .expect("artifacts")
+            .into_iter()
+            .filter(|kept| kept.role == ArtifactRole::CountersignB)
+            .collect()
+    }
+
     fn with_conn<T>(f: impl FnOnce(&Connection) -> T) -> T {
         let binding = crate::storage::client_db::get_connection().expect("conn");
         let conn = binding.lock().unwrap_or_else(|e| e.into_inner());
@@ -1527,12 +1537,7 @@ mod tests {
                 "pass {pass}: counterparty head advanced to the recipient's ek_pk_b"
             );
             assert_eq!(
-                load_sender_outbox_artifacts(
-                    &r.relationship_key,
-                    &r.canonical_parent,
-                    &r.proposal_nonce,
-                )
-                .expect("artifacts"),
+                countersigns_of(&r),
                 vec![artifact.clone()],
                 "pass {pass}: the countersign delta is kept once"
             );
@@ -1576,13 +1581,7 @@ mod tests {
             "the EK head CAS ROLLED BACK with the refused pin"
         );
         assert!(
-            load_sender_outbox_artifacts(
-                &r.relationship_key,
-                &r.canonical_parent,
-                &r.proposal_nonce,
-            )
-            .expect("artifacts")
-            .is_empty(),
+            countersigns_of(&r).is_empty(),
             "the countersign delta is NOT kept when its record aborts"
         );
     }
