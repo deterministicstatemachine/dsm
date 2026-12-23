@@ -227,7 +227,7 @@ async fn lock(
 ) -> Result<Locked, DsmError> {
     let opponent_holdings = holdings_of(other, setup, side.other());
     d.enter();
-    computed_flow::create(
+    let locked = computed_flow::create(
         &d.router().core_sdk,
         &set(),
         &LockIntent {
@@ -240,7 +240,10 @@ async fn lock(
             opponent_holdings: Some(prost::Message::encode_to_vec(&opponent_holdings)),
         },
     )
-    .await
+    .await;
+    // The other player reads this vault's creation from this wallet's proof.
+    crate::test_support::two_device::carries_settled().await;
+    locked
 }
 
 async fn ready(
