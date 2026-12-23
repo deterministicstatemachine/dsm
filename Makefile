@@ -552,7 +552,10 @@ lint: ## Run all linters (cargo fmt, clippy, frontend) on the PINNED toolchain
 	fi
 	@echo "==> Linting with pinned toolchain $(RUST_PIN)"
 	@PATH="$(RUST_PIN_BIN):$$PATH" bash ci/check_toolchain_consistency.sh
-	rustup run $(RUST_PIN) cargo fmt --all -- --check
+	@# The workspace's own packages, then the vault engine's workspace. `--all` would also reach
+	@# research/leanvm_econ, a vendored copy kept byte for byte as its source is (VENDORED_FROM).
+	rustup run $(RUST_PIN) cargo fmt -- --check
+	cd research/leanvm && rustup run $(RUST_PIN) cargo fmt -- --check
 	rustup run $(RUST_PIN) cargo clippy --all-targets -- -D warnings
 	cd $(FRONTEND_DIR) && \
 		[ -s $$HOME/.nvm/nvm.sh ] && . $$HOME/.nvm/nvm.sh; \
@@ -562,7 +565,8 @@ lint: ## Run all linters (cargo fmt, clippy, frontend) on the PINNED toolchain
 
 .PHONY: fmt
 fmt: ## Auto-format Rust code
-	cargo fmt --all
+	cargo fmt
+	cd research/leanvm && cargo fmt
 
 .PHONY: audit
 audit: ## Security audit (cargo-audit on every tracked Cargo.lock + cargo-deny)
@@ -729,7 +733,8 @@ release-preflight: ## Run the full pre-tag release gate (lint, test, audit, CI s
 	@echo "╚══════════════════════════════════════════════════════════╝"
 	@echo ""
 	@echo "── [1/8] Lint ──────────────────────────────────────────────"
-	cargo fmt --all -- --check
+	cargo fmt -- --check
+	cd research/leanvm && cargo fmt -- --check
 	cargo clippy --all-targets -- -D warnings
 	@echo ""
 	@echo "── [2/8] Rust tests ────────────────────────────────────────"
