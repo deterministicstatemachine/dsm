@@ -741,7 +741,7 @@ pub async fn published_record(
 /// each vault's cell, the step its proof states, and each vault's creation with its finalization, as this device
 /// accepted the vault.
 /// `None` at the register's first position.
-async fn stands_on(
+pub(crate) async fn stands_on(
     set: &crate::sdk::storage_set::StorageSet,
     genesis: &D32,
     device: &D32,

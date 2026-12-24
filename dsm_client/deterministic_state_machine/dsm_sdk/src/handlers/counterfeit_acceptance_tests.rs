@@ -1092,6 +1092,358 @@ fn refused_for_the_creation((credited, why): (u64, Vec<String>)) {
     );
 }
 
+/// B's payment to C of what B's trade with A's vault paid, before C reads it: its record's carry, what B included with
+/// it, and the published record of the two, held by no member until a test publishes one.
+struct PaidFromAVault {
+    p: Pair,
+    c: TestDevice,
+    /// The cell the vault's creation holds.
+    cell: dsm::economic::register::RootCell,
+    vault_id: [u8; 32],
+    /// Another vault of A's, created and funded.
+    other_vault: [u8; 32],
+    position: u64,
+    carry: Vec<u8>,
+    on: dsm::economic::payer_carry::StandsOn,
+}
+
+/// The payment, and A as it stood before it created the vault.
+async fn paid_from_a_vault() -> (PaidFromAVault, StatedParent) {
+    use super::node_e2e_tests as market;
+    use crate::sdk::econ_proof::{bind, engine, job, store};
+    let p = Pair::boot(500, 200).await;
+    let mut c = TestDevice::create("C", 0x0C);
+    c.boot(&p.fleet).await;
+    c.add_and_establish(&p.b).await;
+    p.b.add_and_establish(&c).await;
+    let tkn = market::create_token(&p.a, "TKN", 10_000).await;
+    p.a.enter();
+    let core = p.a.router().core_sdk.clone();
+    let before = validated_root_or_activate(&core).expect("A's admitted root");
+    let (tree, pre_state) = producer_tree_and_pre_state(&before).expect("A's tree");
+    let set = crate::sdk::storage_set::canonical_set(NETWORK).expect("canonical set");
+    let cell = crate::sdk::economic_registers::root_cell(
+        &set,
+        NETWORK,
+        &p.a.genesis,
+        &p.a.device_id,
+        before.economic_position() + 1,
+        &before.economic_root(),
+    )
+    .expect("the creation's cell");
+    let vault_id = market::create_vault(&p.a, (market::era(), 100), (tkn, 1_000)).await;
+    let other_vault = market::create_vault(&p.a, (market::era(), 50), (tkn, 500)).await;
+    market::adopt(&p.b, &tkn).await;
+    market::set_up(&p.b, &vault_id).await;
+    let m = market::Market {
+        vault_id,
+        era: market::era(),
+        tkn,
+    };
+    market::realized_trade(&p, &m, 10).await;
+    market::adopt(&c, &tkn).await;
+    let sent = p.b.send_token(&c, "TKN", 5).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    crate::test_support::two_device::carries_settled().await;
+    p.b.enter();
+    let position = market::admitted_position(&p.b);
+    let files = store::Files::of_this_device().expect("B's prover store");
+    let own = store::at(&files, |s| s.carry_at(position))
+        .expect("read")
+        .expect("the payment's own proof");
+    let carry = bind::encode_carry(&engine::decode_node(&own).expect("a node")).expect("a record");
+    let on = job::stands_on(&set, &p.b.genesis, &p.b.device_id, position, &carry)
+        .await
+        .expect("what the payment stands on")
+        .expect("a step past the first position");
+    let paid = PaidFromAVault {
+        p,
+        c,
+        cell,
+        vault_id,
+        other_vault,
+        position,
+        carry,
+        on,
+    };
+    paid.withdraw(&paid.on).await;
+    paid.c.enter();
+    refused_without_a_proof(verify(&paid.p.b, position).await);
+    let before = StatedParent {
+        tree,
+        pre_state,
+        parent_claim: before.claim_entry(),
+    };
+    (paid, before)
+}
+
+impl PaidFromAVault {
+    /// No member holds the payment's record with `on` included.
+    async fn withdraw(&self, on: &dsm::economic::payer_carry::StandsOn) {
+        let members: Vec<String> = self
+            .p
+            .nodes
+            .members()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        self.p
+            .nodes
+            .lose_object(&members, &on.included_in(&self.carry))
+            .await;
+        crate::sdk::storage_node_sdk::forget_served();
+    }
+
+    /// What C, new to B and to A, answers to the payment when `on` is what its record includes.
+    async fn answered(&self, on: &dsm::economic::payer_carry::StandsOn) -> Result<(), String> {
+        use crate::sdk::econ_proof::transport;
+        let set = crate::sdk::storage_set::canonical_set(NETWORK).expect("canonical set");
+        self.p.b.enter();
+        transport::publish(
+            &set,
+            &transport::locator(&self.p.b.genesis, &self.p.b.device_id, self.position),
+            &on.included_in(&self.carry),
+        )
+        .await
+        .expect("published");
+        crate::sdk::storage_node_sdk::forget_served();
+        self.c.enter();
+        let answer = verify(&self.p.b, self.position).await;
+        self.withdraw(on).await;
+        answer.map(|_| ()).map_err(|why| why.to_string())
+    }
+
+    /// B's payment with what it includes of its trade changed by `change`.
+    fn changed(
+        &self,
+        change: impl FnOnce(&mut dsm::economic::payer_carry::StandsOnTrade),
+    ) -> dsm::economic::payer_carry::StandsOn {
+        let mut on = self.on.clone();
+        change(on.trade.as_mut().expect("the payment stands on a trade"));
+        assert_ne!(on, self.on, "the change changes something");
+        on
+    }
+}
+
+const NOT_CREATED: &str = "its vaults' creations are not shown final";
+const NOT_LANDED: &str = "no finalization of that trade at its vaults' cells is included";
+
+/// A trade's step statement that names `creations`: what the payer's software writes, not what was proven.
+fn restated(trade: &mut dsm::economic::payer_carry::StandsOnTrade) {
+    let mut origins = econ_vault_step::econ_origin::Origins::default();
+    for (slot, vault) in origins.iter_mut().zip(&trade.creations) {
+        *slot = vault.creation.digest();
+    }
+    trade.step.origin = econ_vault_step::econ_origin::trade_digest(&origins);
+}
+
+/// What C answers to each change of what the payment includes, one at a time: each refused for its rule, and then the
+/// payment as it was, accepted. A reader takes at most eight records under one payment's locator, so a test changes at
+/// most seven things.
+async fn refused_changed_and_accepted_as_it_was(
+    paid: &PaidFromAVault,
+    cases: &[(&str, &str, dsm::economic::payer_carry::StandsOn)],
+) {
+    assert!(cases.len() < crate::sdk::payer_carries::CANDIDATES_AT_MOST);
+    let mut wrong = Vec::new();
+    for (name, rule, on) in cases {
+        match paid.answered(on).await {
+            Err(why) if why.contains(rule) => {}
+            Err(why) => wrong.push(format!("{name}: refused, and not for this rule: {why}")),
+            Ok(()) => wrong.push(format!("{name}: ACCEPTED")),
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    paid.answered(&paid.on)
+        .await
+        .expect("the payment as it was is accepted");
+}
+
+/// A's other vault's creation, as B accepted it.
+fn the_other_creation(paid: &PaidFromAVault) -> dsm::economic::payer_carry::CreatedVault {
+    assert_ne!(paid.vault_id, paid.other_vault);
+    paid.p.b.enter();
+    let set = crate::sdk::storage_set::canonical_set(NETWORK).expect("canonical set");
+    crate::sdk::econ_proof::job::created_vault(&set, &paid.other_vault)
+        .expect("B accepts A's other vault")
+}
+
+/// DSM Amendment A53: the creations a payment includes are the ones its trade was proven over. The payer changes which
+/// creation it names, and restates the trade over it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_payment_naming_another_creation_than_its_trades_is_never_accepted() {
+    let (paid, _) = paid_from_a_vault().await;
+    let other = the_other_creation(&paid);
+    let elsewhere = paid.c.genesis;
+    let cases = [
+        (
+            "no creation",
+            NOT_CREATED,
+            paid.changed(|t| t.creations.clear()),
+        ),
+        (
+            "the creation twice",
+            NOT_CREATED,
+            paid.changed(|t| t.creations.push(t.creations[0].clone())),
+        ),
+        (
+            "another vault's creation",
+            NOT_CREATED,
+            paid.changed(|t| t.creations = vec![other.clone()]),
+        ),
+        (
+            "another vault's creation, restated",
+            NOT_CREATED,
+            paid.changed(|t| {
+                t.creations = vec![other.clone()];
+                restated(t);
+            }),
+        ),
+        (
+            "another vault's creation beside it, restated",
+            NOT_CREATED,
+            paid.changed(|t| {
+                t.creations.push(other.clone());
+                restated(t);
+            }),
+        ),
+        (
+            "another claim, restated",
+            NOT_CREATED,
+            paid.changed(|t| {
+                t.creations[0].creation.claim = elsewhere;
+                restated(t);
+            }),
+        ),
+        (
+            "another network, restated",
+            NOT_CREATED,
+            paid.changed(|t| {
+                t.creations[0].creation.network = elsewhere;
+                restated(t);
+            }),
+        ),
+    ];
+    refused_changed_and_accepted_as_it_was(&paid, &cases).await;
+}
+
+/// DSM Amendments A52 and A53: the finalizations a payment includes are the ones made at its trade's cell and at its
+/// vault's, and the trade's step is the one proven.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_payment_with_another_finalization_than_its_trades_is_never_accepted() {
+    let (paid, _) = paid_from_a_vault().await;
+    let other = the_other_creation(&paid);
+    let elsewhere = paid.c.genesis;
+    let cases = [
+        (
+            "a creation with no finalization",
+            NOT_CREATED,
+            paid.changed(|t| t.creations[0].finalization.clear()),
+        ),
+        (
+            "another creation's finalization",
+            NOT_CREATED,
+            paid.changed(|t| {
+                t.creations[0].finalization = other.finalization.clone();
+            }),
+        ),
+        (
+            "another claim",
+            NOT_CREATED,
+            paid.changed(|t| t.creations[0].creation.claim = elsewhere),
+        ),
+        (
+            "a trade step nobody proved",
+            NOT_CREATED,
+            paid.changed(|t| t.step.root = elsewhere),
+        ),
+        (
+            "a trade with no finalization",
+            NOT_LANDED,
+            paid.changed(|t| t.finalization = vec![Vec::new()]),
+        ),
+        (
+            "a trade with a creation's finalization",
+            NOT_LANDED,
+            paid.changed(|t| {
+                t.finalization = vec![other.finalization.clone()];
+            }),
+        ),
+    ];
+    refused_changed_and_accepted_as_it_was(&paid, &cases).await;
+}
+
+/// A vault whose creation lost its cell to another claim of its owner's. The payer includes that very claim as the
+/// vault's creation, with the finalization that is genuinely its own: the vault's identity is the same, the cell holds
+/// the claim, and only the trade's proof says the vault was not made by it. Refused, whatever the payer restates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_payment_naming_the_claim_that_displaced_its_vaults_creation_is_never_accepted() {
+    let (mut paid, before) = paid_from_a_vault().await;
+    let cell = paid.cell.clone();
+    paid.p.nodes.erase_cell(cell.routed().key()).await;
+    let members: Vec<String> = paid
+        .p
+        .nodes
+        .members()
+        .into_iter()
+        .map(|(id, _, _)| id)
+        .collect();
+    paid.p.nodes.take_down(&members).await;
+    paid.p.nodes.bring_up(&members).await;
+    paid.p.a.enter();
+    client_db::route_writes::forget_writes_in(cell.routed().namespace())
+        .expect("A's record of its writes");
+    let transfer = signed_transfer(&paid.p.a, &paid.p.b, 1);
+    let state = chain_state(&paid.p.a, &paid.p.b, &transfer, 0x71);
+    let standing = step_over(&paid.p.a, before, state, &transfer).await;
+    crate::sdk::storage_node_sdk::forget_served();
+    paid.c.enter();
+    let set = crate::sdk::storage_set::canonical_set(NETWORK).expect("canonical set");
+    let seats = crate::sdk::route_seats::NodeSeats::new(&set).expect("the seats");
+    let evidence =
+        crate::sdk::route_seats::read_cell_kept(&seats, cell.routed(), &cell.keeps(), |evidence| {
+            crate::sdk::route_seats::root_claim_final(&cell, evidence)
+        })
+        .await;
+    let (_, proof) = dsm::economic::register::root_completion(&cell, &evidence)
+        .expect("the cell is read")
+        .expect("the standing claim is final");
+    assert_eq!(
+        proof.value, standing.objects.claim,
+        "the claim that displaced the creation holds its cell"
+    );
+    let relabelled = |t: &mut dsm::economic::payer_carry::StandsOnTrade| {
+        t.creations[0].creation.claim = dsm::storage_cell::entry_digest(&proof.value);
+        t.creations[0].finalization = proof.slots.clone();
+    };
+    let cases = [
+        ("the creation that lost its cell", paid.on.clone()),
+        (
+            "the standing claim as the creation",
+            paid.changed(relabelled),
+        ),
+        (
+            "the standing claim as the creation, the trade restated over it",
+            paid.changed(|t| {
+                relabelled(t);
+                restated(t);
+            }),
+        ),
+    ];
+    let mut taken = Vec::new();
+    for (name, on) in &cases {
+        match paid.answered(on).await {
+            Err(why) if why.contains(NOT_CREATED) => {}
+            Err(why) => taken.push(format!("{name}: refused, and not for this rule: {why}")),
+            Ok(()) => taken.push(format!("{name}: ACCEPTED")),
+        }
+    }
+    assert!(taken.is_empty(), "{taken:#?}");
+}
+
 /// SoFi §17.4: a trade that did not land pays nobody. The payment is B's next
 /// step after the trade.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
