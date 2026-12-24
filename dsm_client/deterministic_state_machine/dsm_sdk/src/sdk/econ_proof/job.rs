@@ -30,8 +30,9 @@
 //! Everything a job reads of the device (its frozen objects, the roots, the state Core kept of a payer, the carry Core
 //! accepted) is captured in the device's own context when the job is made, and each device has its own store
 //! ([`store::Files`]): the prover never reads whichever device is entered later in a process that holds several.
-//! A job that cannot finish records a FAIL with its reason, and every later carry of the register fails with it (each
-//! rests on its parent): nothing is proven in place of what is missing.
+//! A job whose position does not prove records a FAIL with its reason, and every later carry of the register fails with
+//! it (each rests on its parent): nothing is proven in place of what is missing. A job that could not read something yet
+//! records nothing and is made again ([`Outcome::LetGo`]): evidence that cannot be obtained yet is not a verdict.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -43,6 +44,7 @@ use dsm::common::domain_tags as tags;
 use dsm::economic::credit::{CreditSource, CreditSourceNativeReserveRelease};
 use dsm::economic::lineage::AdmittedEconomicPosition;
 use dsm::economic::native_reserve::{NativeReserveState, SuccessorRead, VerifiedRelease};
+use dsm::economic::provenance::PeerLineageFailure;
 use econ_aggregation::endpoint::{accept_reserve_head, reserve_cells_to_read, ReserveCell, ReserveHead};
 
 use super::bind::{self, NativeDebit, NativeOwn};
@@ -58,8 +60,8 @@ const FETCH_SPACING: std::time::Duration = std::time::Duration::from_secs(2);
 /// A reserve cell read that is not decided yet (held at the leader, or unavailable) is read again this many times at
 /// most, `FETCH_SPACING` apart.
 const RESERVE_READ_ATTEMPTS: u64 = 60;
-/// How many generations below a claim's the claimant looks for a published reserve carry to extend. Past this, the
-/// claim's row is a FAIL: no catch-up reconstructs the reserve's history from further back.
+/// How many generations below a claim's the claimant looks for a published reserve carry to extend. With none there, the
+/// job is let go until one is published: no catch-up reconstructs the reserve's history from further back.
 pub const RESERVE_CATCH_UP_AT_MOST: u64 = 8;
 /// A proven job waits at most this many times `FETCH_SPACING` for its position to be admitted. Past it, the job is
 /// let go with no verdict: an admission held for resume makes its job again when it finishes ([`super::admitted`]).
@@ -99,6 +101,10 @@ pub enum Admission {
 
 /// How many times a job reads a record it waits on: `scheduled` while its admission is awaited, once in a restore.
 fn reads_at_most(job: &Job, scheduled: u64) -> u64 {
+    #[cfg(test)]
+    if let Some(most) = *held(&READS_AT_MOST) {
+        return scheduled.min(most);
+    }
     match job.admission {
         Admission::Awaited => scheduled,
         Admission::Established => 1,
@@ -207,7 +213,7 @@ pub struct PayerHeld {
 }
 
 /// Each device's queue, by its store's database file.
-static QUEUES: Mutex<BTreeMap<PathBuf, mpsc::Sender<Job>>> = Mutex::new(BTreeMap::new());
+static QUEUES: Mutex<BTreeMap<PathBuf, mpsc::Sender<Work>>> = Mutex::new(BTreeMap::new());
 /// Every position queued or being worked on, by store: a resumed admission that finishes again is not queued twice.
 static QUEUED: Mutex<BTreeSet<(PathBuf, u64)>> = Mutex::new(BTreeSet::new());
 /// Admitted positions, with the root and claim each was admitted with, for the job waiting on it.
@@ -225,6 +231,9 @@ static OWED: Mutex<BTreeMap<PathBuf, usize>> = Mutex::new(BTreeMap::new());
 /// Publishes a test fails, from the next one on, as an unreachable fleet would.
 #[cfg(test)]
 static FAILING_PUBLISHES: Mutex<u64> = Mutex::new(0);
+/// How many times a test's jobs read what they wait on, where it is fewer than the schedule allows.
+#[cfg(test)]
+static READS_AT_MOST: Mutex<Option<u64>> = Mutex::new(None);
 
 fn held<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     match m.lock() {
@@ -276,21 +285,31 @@ pub fn forget_admitted(files: &store::Files, position: u64) {
     held(&ADMITTED).remove(&(files.db.clone(), position));
 }
 
-/// Starts the prover thread of the device whose store is `files`, unless it runs. The thread compiles the economic
+/// Starts the prover thread of the device whose store is `files`, unless it runs, and has it publish what the store
+/// owes: records a job kept and no member took before the process that made them ended. The thread compiles the economic
 /// program before its first job, so the device's first payment does not wait for that.
-pub fn start(files: &store::Files) -> Result<(), String> {
-    prover_of(&mut held(&QUEUES), &files.db).map(drop)
+pub fn publish_owed(
+    files: &store::Files,
+    set: crate::sdk::storage_set::StorageSet,
+    runtime: tokio::runtime::Handle,
+) -> Result<(), String> {
+    let send = prover_of(&mut held(&QUEUES), &files.db)?;
+    let Some(retry) = Retry::if_owed(files, &set, &runtime, epoch()) else {
+        return Ok(());
+    };
+    send.send(Work::Owed(retry))
+        .map_err(|e| format!("the econ-prover thread is gone: {e}"))
 }
 
 /// The way in to the prover thread of the store at `db`, which is started the first time.
 fn prover_of(
-    queues: &mut BTreeMap<PathBuf, mpsc::Sender<Job>>,
+    queues: &mut BTreeMap<PathBuf, mpsc::Sender<Work>>,
     db: &std::path::Path,
-) -> Result<mpsc::Sender<Job>, String> {
+) -> Result<mpsc::Sender<Work>, String> {
     if let Some(send) = queues.get(db) {
         return Ok(send.clone());
     }
-    let (send, receive) = mpsc::channel::<Job>();
+    let (send, receive) = mpsc::channel::<Work>();
     std::thread::Builder::new()
         .name("econ-prover".into())
         .spawn(move || run_queue(receive))
@@ -311,7 +330,7 @@ pub fn enqueue(job: Job) -> Result<(), String> {
     let of = job.epoch;
     runnable_more(of);
     let db = job.store.db.clone();
-    if let Err(e) = send.send(job) {
+    if let Err(e) = send.send(Work::Job(Box::new(job))) {
         runnable_less(of);
         held(&QUEUED).remove(&key);
         queues.remove(&db);
@@ -360,6 +379,13 @@ pub fn owed_anywhere() -> usize {
 #[cfg(test)]
 pub fn fail_publishes(count: u64) {
     *held(&FAILING_PUBLISHES) = count;
+}
+
+/// From now on each job reads what it waits on at most `most` times, until the SDK points at a new fleet: a test of
+/// storage nobody can reach does not wait out the schedule.
+#[cfg(test)]
+pub fn read_no_more_than(most: u64) {
+    *held(&READS_AT_MOST) = Some(most);
 }
 
 /// The store of `files` owes `count` records, as a job or a retry of the epoch `of` found it. What an earlier epoch
@@ -411,11 +437,19 @@ pub fn abandon_all() {
     held(&WITHHELD).clear();
     held(&OWED).clear();
     *held(&FAILING_PUBLISHES) = 0;
+    *held(&READS_AT_MOST) = None;
     ADMITTED_NOTICE.notify_all();
     FINISHED_NOTICE.notify_all();
 }
 
-fn run_queue(receive: mpsc::Receiver<Job>) {
+/// What a prover thread is handed.
+enum Work {
+    Job(Box<Job>),
+    /// Records the store owes from before this process, to publish now.
+    Owed(Retry),
+}
+
+fn run_queue(receive: mpsc::Receiver<Work>) {
     let ready = engine::init();
     match &ready {
         Ok(()) => log::info!("[econ-proof] engine pinned (leanvm-e1); economic program compiled"),
@@ -425,11 +459,11 @@ fn run_queue(receive: mpsc::Receiver<Job>) {
     // Where records are owed, and how many retries in a row found members that took none of them.
     let mut owed_at: Option<Retry> = None;
     loop {
-        let job = match owed_at.take() {
+        let work = match owed_at.take() {
             Some(retry) => match receive.recv_timeout(retry.delay()) {
-                Ok(job) => {
+                Ok(work) => {
                     owed_at = Some(retry);
-                    job
+                    work
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     owed_at = retry.again();
@@ -438,9 +472,20 @@ fn run_queue(receive: mpsc::Receiver<Job>) {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             },
             None => match receive.recv() {
-                Ok(job) => job,
+                Ok(work) => work,
                 Err(mpsc::RecvError) => break,
             },
+        };
+        let job = match work {
+            Work::Job(job) => *job,
+            // Asked for at a sync, which reached the storage nodes: published at once, whatever wait was running.
+            Work::Owed(retry) => {
+                owed_at = match owed_at.take() {
+                    Some(running) => running.again(),
+                    None => retry.again(),
+                };
+                continue;
+            }
         };
         let position = job.position;
         if !current(&job) {
@@ -486,7 +531,7 @@ fn run_queue(receive: mpsc::Receiver<Job>) {
             Outcome::LetGo(why) => log::info!("[econ-proof] job-let-go position={position}: {why}"),
         }
         if owed_at.is_none() {
-            owed_at = Retry::if_owed(&job);
+            owed_at = Retry::if_owed(&job.store, &job.set, &job.runtime, job.epoch);
         }
         finished(&job);
     }
@@ -505,17 +550,22 @@ struct Retry {
 }
 
 impl Retry {
-    /// The retry of what `job`'s store owes, if it owes anything.
-    fn if_owed(job: &Job) -> Option<Retry> {
-        match store::at(&job.store, |s| s.owed()) {
+    /// The retry of what the store of `files` owes the members of `set`, if it owes anything, in the epoch `of`.
+    fn if_owed(
+        files: &store::Files,
+        set: &crate::sdk::storage_set::StorageSet,
+        runtime: &tokio::runtime::Handle,
+        of: u64,
+    ) -> Option<Retry> {
+        match store::at(files, |s| s.owed()) {
             Ok(owed) if owed.is_empty() => None,
             Ok(owed) => {
-                note_owed(job.epoch, &job.store, owed.len());
+                note_owed(of, files, owed.len());
                 Some(Retry {
-                    set: job.set.clone(),
-                    runtime: job.runtime.clone(),
-                    store: job.store.clone(),
-                    epoch: job.epoch,
+                    set: set.clone(),
+                    runtime: runtime.clone(),
+                    store: files.clone(),
+                    epoch: of,
                     misses: 0,
                 })
             }
@@ -587,6 +637,7 @@ async fn publish_record(
         store::OWED_CARRY => transport::publish(set, &owed.locator, &owed.record).await,
         store::OWED_OBJECTS => transport::publish_objects(set, &owed.locator, &owed.record).await,
         store::OWED_WITNESS => transport::publish_witness(set, &owed.locator, &owed.record).await,
+        store::OWED_RESERVE => transport::publish_reserve(set, &owed.locator, &owed.record).await,
         store::OWED_ROWS => {
             let sealed = crate::sdk::head_rows::decode_sealed(&owed.record)
                 .map_err(|e| format!("the owed rows at position {}: {e}", owed.position))?;
@@ -873,14 +924,16 @@ async fn parent_claim(
         ))
 }
 
-/// What a job came to: a row for the position, or let go with no verdict (its position not admitted in time, or a new
-/// fleet), so that a later admission of the position makes its job again.
+/// What a job came to: a row for the position, or let go with no verdict (its position not admitted in time, a new
+/// fleet, or a record the storage nodes did not give it), so that the position's job is made again: at its admission,
+/// at the next sync ([`super::resume_head`]) or before the next claim ([`super::gate`]).
 pub enum Outcome {
     Row(Box<MetricsRow>),
     LetGo(String),
 }
 
-/// Why a job stopped short: a FAIL with its reason, or let go.
+/// Why a job stopped short: a FAIL with its reason, or let go. What could not be read yet is let go, never a FAIL: it
+/// says nothing of the position, and a FAIL is final.
 enum Stop {
     Fail(String),
     LetGo(String),
@@ -1224,7 +1277,30 @@ fn wait_admitted(job: &Job, own: &Own) -> Result<(), Stop> {
     }
 }
 
-fn parent_carry(job: &Job) -> Result<Option<Node>, String> {
+/// Why a job without `what` of its parent position `prev` stopped: a FAIL when the parent's own job came to a verdict
+/// (every later carry rests on it), and let go when it came to none, as its job is made again and this one after it.
+fn without_parent(job: &Job, prev: u64, what: &str) -> Stop {
+    let read = store::at(&job.store, |s| {
+        Ok((s.job_verdict(prev)?, s.last_row(prev)?))
+    });
+    match read {
+        Err(why) => Stop::Fail(why),
+        Ok((None, _)) => Stop::LetGo(format!(
+            "no {what} at the parent position {prev}, whose job came to no verdict yet"
+        )),
+        Ok((Some(_), row)) => {
+            let row = match row {
+                Some((role, verdict, reason)) => format!("its row: {role} {verdict} {reason}"),
+                None => "no row".into(),
+            };
+            Stop::Fail(format!(
+                "no {what} at the parent position {prev} ({row}): every later carry rests on it"
+            ))
+        }
+    }
+}
+
+fn parent_carry(job: &Job) -> Result<Option<Node>, Stop> {
     let prev = job
         .position
         .checked_sub(1)
@@ -1233,24 +1309,19 @@ fn parent_carry(job: &Job) -> Result<Option<Node>, String> {
         return Ok(None);
     }
     let Some((_, bytes)) = store::at(&job.store, |s| s.carry_of(prev))? else {
-        let row = match store::at(&job.store, |s| s.last_row(prev))? {
-            Some((role, verdict, reason)) => format!("its row: {role} {verdict} {reason}"),
-            None => "no row: no job worked on it on this device".into(),
-        };
-        return Err(format!(
-            "no carry at the parent position {prev} ({row}): every later carry rests on it"
-        ));
+        return Err(without_parent(job, prev, "carry"));
     };
-    engine::decode_node(&bytes).map(Some)
+    Ok(Some(engine::decode_node(&bytes)?))
 }
 
-fn history_for(job: &Job) -> Result<Vec<D32>, String> {
+fn history_for(job: &Job) -> Result<Vec<D32>, Stop> {
     if job.position == 1 {
         return Ok(history::first());
     }
-    let bytes = store::at(&job.store, |s| s.history_for(job.position))?
-        .ok_or(format!("no history witness for position {}", job.position))?;
-    history::from_bytes(&bytes)
+    let Some(bytes) = store::at(&job.store, |s| s.history_for(job.position))? else {
+        return Err(without_parent(job, job.position - 1, "history witness"));
+    };
+    Ok(history::from_bytes(&bytes)?)
 }
 
 /// Keeps this device's checked carry at the job's position and the history witness for the next.
@@ -1463,7 +1534,8 @@ fn credit(
                 }
                 checked
             },
-        )?;
+        )
+        .map_err(Stop::LetGo)?;
         log::info!(
             "[econ-proof] fetch-end payee position={position} attempts={}",
             row.fetch_attempts
@@ -1481,6 +1553,7 @@ fn credit(
         };
         let locator = transport::locator(&payer_genesis, &payer_device, payer_position);
         let mut carry_len = 0;
+        let mut unread = None;
         let payer_carry = || {
             // The carry Core accepted the debit through (DSM Amendment A47): verified and bound there, so this
             // credit extends those very bytes and never verifies them again.
@@ -1508,7 +1581,8 @@ fn credit(
                     row.payer_carry_verified = Some(Check::of(&checked));
                     checked.map(|()| carry.clone())
                 },
-            )?;
+            )
+            .inspect_err(|why| unread = Some(why.clone()))?;
             log::info!(
                 "[econ-proof] carry-wait-end payee position={position} attempts={}",
                 row.fetch_attempts
@@ -1523,7 +1597,11 @@ fn credit(
             parent.as_ref(),
             &witness,
             &mut rec,
-        )?;
+        );
+        let carry = match unread {
+            Some(why) => return Err(Stop::LetGo(why)),
+            None => carry?,
+        };
         row.bundle_bytes = (objects_len + carry_len) as u64;
         // Nothing of the position is kept before it is admitted, as it was proven.
         wait_admitted(job, own)?;
@@ -1560,7 +1638,14 @@ fn creation(job: &Job, own: &Own) -> Outcome {
                 commit,
                 &job.runtime,
             )
-            .map_err(|e| format!("the token's anchored policy: {e:?}"))?,
+            .map_err(|e| {
+                let why = format!("the token's anchored policy: {e:?}");
+                if matches!(e, PeerLineageFailure::Incomplete(_)) {
+                    Stop::LetGo(why)
+                } else {
+                    Stop::Fail(why)
+                }
+            })?,
         };
         let raw = raw_step(job, own);
         let carry = engine::prove_create(&raw, &policy, parent.as_ref(), &witness, &mut rec)?;
@@ -1665,6 +1750,10 @@ fn faucet(job: &Job, own: &Own, src: &CreditSourceNativeReserveRelease) -> Outco
     let mut row = MetricsRow::new("faucet", position);
     let mut rec = Recorder::new(format!("faucet position={position}"));
     let outcome = (|| -> Result<(), Stop> {
+        // This device's own parent carry first (none at the register's first position): without it no claim's carry can
+        // be made, whatever the reserve's lineage holds.
+        let own_parent = parent_carry(job)?;
+        let witness = history_for(job)?;
         let (network, set_id, set) = (&job.network, job.set.id(), &job.set);
         let g = src.generation;
         let top = g.checked_sub(1).ok_or("a release at generation 0")?;
@@ -1675,7 +1764,7 @@ fn faucet(job: &Job, own: &Own, src: &CreditSourceNativeReserveRelease) -> Outco
         }
         // The newest published reserve carry below the claim's generation, authenticated as DSM's; R_0 if none is
         // published and R_0 is within reach.
-        let base = reserve_base(job, set, &set_id, &r0, top, &mut row)?;
+        let base = reserve_base(job, set, &set_id, &r0, top, &mut row).map_err(Stop::LetGo)?;
         let (mut parent, mut siblings, mut step, from) = match base {
             None => (None, history::first(), *r0.predecessor(), 0),
             Some((node, c, siblings)) => (Some(node), siblings, c.step, c.generation),
@@ -1683,6 +1772,7 @@ fn faucet(job: &Job, own: &Own, src: &CreditSourceNativeReserveRelease) -> Outco
         log::info!("[econ-proof] reserve faucet position={position} generation={g} extends generation {from}");
         // Forward only: each next release as Core reads it final at its parent's successor cell.
         let mut release_g = Vec::new();
+        let mut reserve_owed = Vec::new();
         for n in from.saturating_add(1)..=g {
             let state = r0
                 .at_generation(n - 1, step)
@@ -1710,18 +1800,20 @@ fn faucet(job: &Job, own: &Own, src: &CreditSourceNativeReserveRelease) -> Outco
                 carry: rc.clone(),
                 siblings: next.clone(),
             })?;
-            let published = job
-                .runtime
-                .block_on(transport::publish_reserve(set, &set_id, n, &bundle))
-                .map_err(|e| format!("publishing RC_{n}: {e}"))?;
-            log::info!(
-                "[econ-proof] reserve published generation={n} bytes={} members_took_object={} members_took_index={}",
-                bundle.len(),
-                published.took_object,
-                published.took_index
+            // For the next claimant to extend. This claim's own proof rests on RC_n itself, not on who holds it, so a
+            // bundle no member took is owed like any record a job kept, and the claim's carry is proven all the same.
+            let owed = publish_kept(
+                job,
+                vec![store::Owed {
+                    position: n,
+                    what: store::OWED_RESERVE.to_string(),
+                    locator: transport::reserve_locator(&set_id, n),
+                    record: bundle,
+                }],
             );
-            if published.took_object == 0 || published.took_index == 0 {
-                return Err(format!("no member took RC_{n} or its index entry").into());
+            if !owed.is_empty() {
+                log::info!("[econ-proof] RC_{n}: {owed}");
+                reserve_owed.push(owed);
             }
             parent = Some(rc);
             siblings = next;
@@ -1731,9 +1823,6 @@ fn faucet(job: &Job, own: &Own, src: &CreditSourceNativeReserveRelease) -> Outco
             }
         }
         let reserve = parent.ok_or("no reserve carry at the claim's generation")?;
-        // This device's own parent carry: none at the register's first position.
-        let own_parent = parent_carry(job)?;
-        let witness = history_for(job)?;
         let raw = raw_step(job, own);
         let carry = engine::prove_faucet(
             &raw,
@@ -1748,7 +1837,9 @@ fn faucet(job: &Job, own: &Own, src: &CreditSourceNativeReserveRelease) -> Outco
         let s = own_check(&carry, &native_own(job, own), "faucet", &mut row)?;
         row.carry_bytes = keep(job, "faucet", &carry, &witness, &s)?;
         let record = bind::encode_carry(&carry)?;
-        row.reason = publish_kept(job, own_records(job, record)?);
+        let owed = publish_kept(job, own_records(job, record)?);
+        reserve_owed.extend((!owed.is_empty()).then_some(owed));
+        row.reason = reserve_owed.join("; ");
         Ok(())
     })();
     row.stages = rec.stages;
@@ -1793,18 +1884,18 @@ fn read_cell(
 }
 
 /// The release Core reads final at `state`'s successor cell, and the state it installs; read again while the cell is
-/// held at the leader or unavailable, at most [`RESERVE_READ_ATTEMPTS`] times.
+/// held at the leader or unavailable, at most [`RESERVE_READ_ATTEMPTS`] times. Still undecided then, the job is let go.
 fn final_successor(
     job: &Job,
     set: &crate::sdk::storage_set::StorageSet,
     state: &NativeReserveState,
     generation: u64,
-) -> Result<(VerifiedRelease, NativeReserveState), String> {
+) -> Result<(VerifiedRelease, NativeReserveState), Stop> {
     let mut last = String::new();
     let attempts = reads_at_most(job, RESERVE_READ_ATTEMPTS);
     for attempt in 1..=attempts {
         if !current(job) {
-            return Err("the SDK points at another fleet".into());
+            return Err(Stop::LetGo("the SDK points at another fleet".into()));
         }
         match job
             .runtime
@@ -1814,7 +1905,8 @@ fn final_successor(
             Ok(SuccessorRead::Open) => {
                 return Err(format!(
                     "R_{generation}'s successor cell is open: no release succeeds it"
-                ))
+                )
+                .into())
             }
             Ok(SuccessorRead::LeaderHeld { .. }) => {
                 last = "held at the leader, not final yet".into()
@@ -1826,15 +1918,16 @@ fn final_successor(
             std::thread::sleep(FETCH_SPACING);
         }
     }
-    Err(format!(
+    Err(Stop::LetGo(format!(
         "R_{generation}'s successor cell after {attempts} reads: {last}"
-    ))
+    )))
 }
 
 /// The newest reserve carry published at a generation from `top` down (at most [`RESERVE_CATCH_UP_AT_MOST`] of them)
 /// that Core's reads authenticate as DSM's: the parent's successor cell final with the carry's release, the head's
 /// final with a later one (the claim's own release or one to catch up through). With the siblings of its next leaf.
-/// None when nothing is published there and the search reached generation 1: the lineage starts at R_0.
+/// None when nothing is published there and the search reached generation 1: the lineage starts at R_0. `Err` when none
+/// is within reach yet: a claimant may still owe one.
 fn reserve_base(
     job: &Job,
     set: &crate::sdk::storage_set::StorageSet,
@@ -1964,7 +2057,7 @@ fn settle(mut row: MetricsRow, outcome: Result<(), Stop>) -> Outcome {
 }
 
 /// The first record under a locator that binds (`bind`), with its size, read up to `FETCH_ATTEMPTS` times (`read`).
-/// Missing, late or unbound, the job fails with every candidate's reason.
+/// Missing, late or unbound, the job is let go with every candidate's reason: the payer may publish it yet.
 fn fetch_bound<T, R>(
     job: &Job,
     row: &mut MetricsRow,

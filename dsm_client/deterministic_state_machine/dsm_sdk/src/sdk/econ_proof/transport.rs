@@ -271,21 +271,13 @@ pub fn reserve_bundle_names(
     Ok(())
 }
 
-/// Put RC_g's bundle at every member and append its address under its generation's locator.
+/// Put RC_g's bundle at every member and append its address under its generation's locator ([`reserve_locator`]).
 pub async fn publish_reserve(
     set: &StorageSet,
-    set_id: &D32,
-    generation: u64,
+    locator: &D32,
     bundle: &[u8],
 ) -> Result<Published, DsmError> {
-    publish_under(
-        set,
-        NS_RESERVE_BUNDLE,
-        NS_RESERVE_LOCATOR,
-        &reserve_locator(set_id, generation),
-        bundle,
-    )
-    .await
+    publish_under(set, NS_RESERVE_BUNDLE, NS_RESERVE_LOCATOR, locator, bundle).await
 }
 
 /// What one read of a reserve locator found: the bundles that name its generation and set, in index order.
