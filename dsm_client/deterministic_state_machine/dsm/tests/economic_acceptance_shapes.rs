@@ -589,6 +589,17 @@ impl ConditionalPositionResolver for NoConditional {
             leg.vault_id
         )))
     }
+
+    fn created_at(
+        &self,
+        creation: &dsm::economic::payer_carry::Creation,
+        _included: &[dsm::route_chain::ChainSlot],
+    ) -> Result<Option<[u8; 32]>, PeerLineageFailure> {
+        Err(PeerLineageFailure::Incomplete(format!(
+            "no owner's cell in this test: position {}",
+            creation.position
+        )))
+    }
 }
 
 /// Core's verdict on `(id, position)`: `accepted`, or `refused: ` and Core's

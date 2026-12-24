@@ -209,6 +209,34 @@ pub fn root_completion(
     completion_proof(&cell.cell, evidence, claim_at(cell))
 }
 
+/// The entry digest of the single-root claim `slots`, the completion proof made
+/// for it, proves final at a root cell against the reads in `evidence` (storage
+/// spec §9); `None` when it proves none.
+pub fn finalized_claim(
+    cell: &RootCell,
+    evidence: &CellEvidence,
+    slots: &[crate::route_chain::ChainSlot],
+) -> Result<Option<[u8; 32]>, Missing> {
+    use crate::route_chain::{check_completion_proof, ProofRefusal};
+    let CellReading::Held {
+        object: RegisteredEconomicClaim::SingleRoot(_),
+        value,
+        ..
+    } = read_root_cell(cell, evidence)?
+    else {
+        return Ok(None);
+    };
+    let proof = CompletionProof {
+        value,
+        slots: slots.to_vec(),
+    };
+    match check_completion_proof(&cell.cell, evidence, &proof, claim_at(cell)) {
+        Ok(..) => Ok(Some(crate::storage_cell::entry_digest(&proof.value))),
+        Err(ProofRefusal::Invalid(..)) => Ok(None),
+        Err(ProofRefusal::Missing(missing)) => Err(missing),
+    }
+}
+
 /// `s(q)` — the seed of a trader's position cells (Part II §7.2), consumed
 /// by the leader shuffle for `K_ful(q)` and `K_root(q)`. `parent_root` is the
 /// validated economic root at `q - 1`, or the genesis root for the first

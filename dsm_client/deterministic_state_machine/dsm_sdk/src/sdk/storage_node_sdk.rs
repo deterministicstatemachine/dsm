@@ -647,6 +647,13 @@ impl CellPages {
 /// register incarnation, the cell's namespace and key, and the index.
 type ServedAt = (String, String, [u8; 32], Vec<u8>, [u8; 32], u64);
 
+/// Forget what members served this process, where a test's next device is a
+/// process that read nothing yet.
+#[cfg(test)]
+pub(crate) fn forget_served() {
+    *SERVED.lock() = ServedEntries::default();
+}
+
 /// What members served at cells' arrival indexes in this process. A
 /// member's arrival log only
 /// grows (storage spec §6): what it served at an index is what it holds

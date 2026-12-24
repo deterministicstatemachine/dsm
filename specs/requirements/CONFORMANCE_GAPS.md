@@ -7781,12 +7781,12 @@ Found on the developer storage set, 2026-11-17, by Sennite's shop suite (`test/r
 
 | Spec | Rows | Met | Partial | Missing | Violated | Not code | Deferred |
 |---|---|---|---|---|---|---|---|
-| DSM high-level (MR-DSM) | 443 | 290 | 57 | 28 | 0 | 41 | 27 |
-| SoFi (MR-SOFI) | 490 | 410 | 18 | 14 | 1 | 44 | 3 |
+| DSM high-level (MR-DSM) | 445 | 292 | 57 | 28 | 0 | 41 | 27 |
+| SoFi (MR-SOFI) | 493 | 413 | 18 | 14 | 1 | 44 | 3 |
 | dBTC (MR-DBTC) | 135 | 0 | 0 | 0 | 0 | 0 | 135 |
 | Storage node (MR-STOR) | 165 | 82 | 13 | 40 | 0 | 20 | 10 |
 | Storage §14 lines added after the pin (STOR-014) | 11 | 11 | 0 | 0 | 0 | 0 | 0 |
-| **All** | **1244** | **793** | **88** | **82** | **1** | **105** | **175** |
+| **All** | **1249** | **798** | **88** | **82** | **1** | **105** | **175** |
 
 ## 8 Per-requirement results
 
@@ -8237,6 +8237,8 @@ Found on the developer storage set, 2026-11-17, by Sennite's shop suite (`test/r
 | MR-DSM-0446 | Met | `dsm_sdk::handlers::app_router_impl` | `dsm_sdk::handlers::bilateral_finality_tests::a_send_that_could_not_catch_up_is_refused_with_nothing_debited` | DSM Amendment A51 (2026-12-21). |
 | MR-DSM-0447 | Met | `dsm::economic::payer_carry::StandsOn`; `dsm_sdk::sdk::econ_proof::job::published_record`; `dsm_sdk::sdk::econ_proof::job::stands_on` | `dsm_sdk::handlers::node_e2e_tests::a_trader_who_has_traded_can_pay` | DSM Amendment A52 (2026-12-22). |
 | MR-DSM-0448 | Met | `dsm::economic::peer_lineage::Verifier::includes_its_trades_finalization`; `dsm::sofi::exercise::finalized_exercise` | `dsm_sdk::handlers::counterfeit_acceptance_tests::a_payment_from_a_trade_that_never_landed_is_never_accepted` | DSM Amendment A52 (2026-12-22). A trade that lost its vault's key, stated Realized and paid from, is refused with no finalization included and with the winner's. |
+| MR-DSM-0449 | Met | `dsm::economic::payer_carry::StandsOnTrade`; `dsm_sdk::sdk::econ_proof::job::stands_on`; `dsm_sdk::sdk::econ_proof::job::created_vault` | `dsm_sdk::handlers::counterfeit_acceptance_tests::a_payment_from_a_trade_in_a_created_vault_is_accepted`; `dsm_sdk::handlers::sofi_restore_e2e_tests::a_wallet_restored_after_a_realized_trade_pays_from_it` | DSM Amendment A53 (2026-12-23). |
+| MR-DSM-0450 | Met | `dsm::economic::peer_lineage::Verifier::includes_its_trades_finalization`; `dsm::economic::payer_carry::StandsOnTrade::proven_creations`; `dsm::economic::register::finalized_claim` | `dsm_sdk::handlers::counterfeit_acceptance_tests::a_payment_from_a_trade_in_a_vault_never_created_is_never_accepted`; `dsm_sdk::handlers::counterfeit_acceptance_tests::a_payment_from_a_trade_in_a_vault_whose_creation_is_nowhere_is_never_accepted` | DSM Amendment A53 (2026-12-23). A vault whose creation another claim of its owner's displaced, and one whose creation no member holds, pay a new receiver nothing. |
 
 ### 8.2 SoFi settlement specification
 
@@ -8732,6 +8734,9 @@ Found on the developer storage set, 2026-11-17, by Sennite's shop suite (`test/r
 | MR-SOFI-0488 | Met | `dsm::sofi::vault_proof::LegSteps::prove`; `dsm::sofi::vault_proof::check_records` | `dsm::sofi::exercise::tests::a_recognized_exercise_yields_the_traders_realized_carry` | SoFi Amendment S48 (2026-12-22). The program's own test of a realized root with no vault steps is in the leanVM workspace, and the Lean of the old and the new rule in its core acceptance development. |
 | MR-SOFI-0489 | Met | `dsm::sofi::vault_proof::LegSteps::prove`; `dsm::sofi::vault_proof::TraderSide::of` | `dsm::sofi::exercise::tests::a_recognized_exercise_yields_the_traders_realized_carry` | SoFi Amendment S48 (2026-12-22). The refusals (wrong amounts, tokens, vaults or roots, an entry too many or too few, a debit past the balance) are tests of the program and its reference in the leanVM workspace. |
 | MR-SOFI-0490 | Met | `dsm::sofi::exercise::recognize_exercise` | `dsm::sofi::exercise::tests::an_exercise_carrying_another_trades_proof_is_nothing` | SoFi Amendment S48 (2026-12-22). |
+| MR-SOFI-0491 | Met | `dsm::sofi::vault_proof::LegSteps::prove`; `dsm::sofi::vault_proof::creation_carry` | `dsm::sofi::vault_proof::tests::a_proven_step_verifies_and_each_relied_on_field_changed_is_refused` | SoFi Amendment S49 (2026-12-23). The program's own refusals (a made-up vault, a setup's or a payment's proof given as a creation, a prover that says a creation is there) are tests in the leanVM workspace, and the Lean of the rule before and after in its core acceptance development. |
+| MR-SOFI-0492 | Met | `dsm::sofi::vault_proof::LegSteps::prove`; `dsm::sofi::vault_proof::check_records` | `dsm::sofi::vault_proof::tests::a_proven_step_verifies_and_each_relied_on_field_changed_is_refused` | SoFi Amendment S49 (2026-12-23). |
+| MR-SOFI-0493 | Met | `dsm::sofi::vault_proof::check_records`; `dsm::sofi::vault_proof::CheckedRecord::proven_from` | `dsm::sofi::vault_proof::tests::a_proven_step_verifies_and_each_relied_on_field_changed_is_refused` | SoFi Amendment S49 (2026-12-23). |
 
 ### 8.3 dBTC native specification
 

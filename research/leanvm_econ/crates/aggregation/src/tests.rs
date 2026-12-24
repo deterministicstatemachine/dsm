@@ -349,12 +349,17 @@ const FIRST_PROGRAM_IV: &str = "7f489e0e997e500b879cb88c0ceebf2ca13c7951c1f3a2aa
 /// trace, `E` opened once there, `T°` and `B°` held to what the steps did, every balance checked, the root installed the
 /// one `T°` gives over the parent's; no vault step is proven outside a trader's position. 424,729 instructions (compiled
 /// for 2^20). Was 82188860f3ac1e0c529a598bd0874cdfc22256599f03dd5633ef9985f9730a71.
+///
+/// Re-pinned for a vault's first trade proving the vault's creation (`econ_origin`; owner, 2026-12-23: "Yes, build
+/// it"): a first step in a vault takes the owner's creation carry as a child and starts at the root that creation
+/// states, a later one opens the creation its vault's chain descends from, and a trade's position names both. Was
+/// dffd40fdaec638f5377782f618a16ffb6344679a70d69b37009e44ced47aaa5c.
 #[test]
 fn the_economic_program_is_pinned() {
     assert_eq!(hex_iv(GuestVersion::V2), SECOND_PROGRAM_IV);
 }
 
-const SECOND_PROGRAM_IV: &str = "dffd40fdaec638f5377782f618a16ffb6344679a70d69b37009e44ced47aaa5c";
+const SECOND_PROGRAM_IV: &str = "d4bf889b7fb4db18f16ad691ee1d7f94016c75cc9a6a5ee204b3cc948c9db1f5";
 
 /// Beta's vault program as the vault engine (`leanvm-b3`, main) computes its IV, measured on main's build.
 const BETA_VAULT_ENGINE_FIRST_PROGRAM_IV: &str = "a67e878f059545b98f6bd92cd2bac93c1eae09bf56ff863cba67477aaad659ab";
@@ -1660,7 +1665,18 @@ fn the_second_program_proves_no_vault_step_alone() {
     // The first program proves the step alone; the second does not.
     let (first_claims, first_proof, _) = vault_nodes(&steps[..1]).remove(0);
     assert!(first_proof.verify(&first_claims));
-    assert_eq!(node(&[], &step_of(&steps[0])).err(), Some(AggregateError::ProvingFailed), "a vault step alone");
+    assert_eq!(
+        node(&[], &step_of(&steps[0])).err(),
+        Some(AggregateError::InvalidInput(super::CREATION_MISSING)),
+        "a vault step alone"
+    );
+    // Nor for a prover that says a creation is there.
+    super::hints::CREATED_BY.set(Some((0, [7; 32])));
+    assert_eq!(
+        node(&[], &step_of(&steps[0])).err(),
+        Some(AggregateError::ProvingFailed),
+        "a vault step alone, said to be over its vault's creation"
+    );
     // The first program's proof: no proof of the second, and no child of the second's node.
     let as_second = EconomicClaims {
         claims: first_claims,

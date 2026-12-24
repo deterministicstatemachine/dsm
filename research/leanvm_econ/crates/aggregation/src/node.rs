@@ -145,6 +145,13 @@ impl EconomicStepKind<'_> {
             Self::Sofi(s, _) => s.successor.operation_digest,
         }
     }
+    /// The genesis root of the vault the step creates, which its carry states; zeros for every other step.
+    fn origin(&self) -> [u8; 32] {
+        match self {
+            Self::Sofi(s, _) => vault_step::econ_sofi_program::origin(s),
+            Self::Debit(_) | Self::Faucet(_) | Self::Credit(_) | Self::Create(..) => [0; 32],
+        }
+    }
     /// The step program's streams and the statement it makes, from `root_prev` at `position_prev`.
     fn hints(&self, position_prev: u64, root_prev: &[u8; 32]) -> (Vec<(String, Vec<Vec<F128>>)>, [u8; 32]) {
         use vault_step::econ_program as ep;
@@ -212,7 +219,7 @@ pub struct EconomicTransition<'a> {
 /// owing nothing: C_q's entry its claim, the root installed, its history leaf written.
 ///
 /// A realized position carries its trade: the same proof proves the trade's vault steps, each over its vault's chain
-/// proof among the children (a first step over none), opens E once, holds the trader's write set T° to what those steps
+/// proof among the children (a first step over the carry of the vault's creation, [`CREATION_MISSING`]), opens E once, holds the trader's write set T° to what those steps
 /// did, and installs the root T° gives over the parent's. A position proving no vault step is void and keeps the
 /// parent's root. What Core establishes when the position is current is not read in it: F's signature, the verdicts and
 /// route facts selecting the outcome, the setups, finality. A position without its parent carry ([`PARENT_MISSING`]) or
@@ -221,6 +228,9 @@ pub struct EconomicResolved<'a> {
     pub resolved: vault_step::econ_resolved_program::Resolved<'a>,
     /// The siblings of q in the register's history before (`vault_step::history::Fixed`).
     pub history: Vec<[u8; 32]>,
+    /// The vaults' creations each trade's proof among the children states, opened (`vault_step::econ_origin`): one for
+    /// each such proof a step of this trade extends, in any order.
+    pub opened: Vec<vault_step::econ_origin::Origins>,
 }
 
 /// Research build: the second program's economic work.
@@ -614,7 +624,13 @@ fn aggregate_node<P: Prover>(
         (0..claims::VAULT_SLOTS).map(|slot| bit(slot < vault.len())).collect(),
     );
     let mut vault_chains = Vec::with_capacity(vault.len());
-    for VaultStep { witness, r_prev } in vault {
+    // The second program's: each step's vault's creation, from the creation's carry or the trade the step extends.
+    let mut origins: vault_step::econ_origin::Origins = Default::default();
+    let opened: &[vault_step::econ_origin::Origins] = match &economic_work {
+        Some(EconomicWork::Resolved(rp)) => &rp.opened,
+        _ => &[],
+    };
+    for (at, VaultStep { witness, r_prev }) in vault.iter().enumerate() {
         let public = vault_step::reference::step(witness, r_prev).map_err(AggregateError::InvalidInput)?;
         let (streams, _) = vault_step::program::hints(witness, r_prev, &public);
         for (name, entries) in streams {
@@ -652,6 +668,31 @@ fn aggregate_node<P: Prover>(
         hints.push("vs_chained", vec![bit(prev.is_some())]);
         if let Some((child, slot, _, _)) = prev {
             hints.push("vs_extends", vec![count(child), count(slot)]);
+        }
+        if version == GuestVersion::V2 {
+            use vault_step::econ_origin as origin;
+            match prev {
+                Some((child, slot, _, _)) => {
+                    let stated = child_economic[child].map(|e| e.origin);
+                    let held = opened
+                        .iter()
+                        .find(|o| stated == Some(origin::trade_digest(o)))
+                        .ok_or(AggregateError::InvalidInput(ORIGIN_NOT_OPENED))?;
+                    hints.push("or_opened", origin::origins_cells(held));
+                    origins[at] = held[slot];
+                }
+                None => {
+                    let created_by = child_economic.iter().enumerate().find_map(|(child, e)| {
+                        let e = e.as_ref().filter(|e| e.kind == EconomicKind::Carry && e.origin == public.r_prev)?;
+                        Some((child, creation_of(e).digest()))
+                    });
+                    #[cfg(test)]
+                    let created_by = super::hints::CREATED_BY.take().or(created_by);
+                    let (child, creation) = created_by.ok_or(AggregateError::InvalidInput(CREATION_MISSING))?;
+                    hints.push("or_from", vec![count(child)]);
+                    origins[at] = creation;
+                }
+            }
         }
         vault_chains.push(claims::VaultChain {
             vault_id: public.vault_id,
@@ -807,7 +848,7 @@ fn aggregate_node<P: Prover>(
             claim: [0; 32],
             owed: statement,
             history,
-            keys: [0; 32],
+            origin: step.origin(),
         };
         let slot = ef::slot_of(stated.kind.mark(), stated.position, stated.digests());
         let step_digest = ef::slot_digest(&slot);
@@ -877,7 +918,7 @@ fn aggregate_node<P: Prover>(
         let (child, carry, commitment) = parent.ok_or(AggregateError::InvalidInput(PARENT_MISSING))?;
         hints.push("ec_extends", vec![count(child)]);
         let slot = ef::slot_of(carry.kind.mark(), carry.position, carry.digests());
-        let (streams, stated) = rv::hints(&rp.resolved, &slot, &commitment, carry.position, &rp.history)
+        let (streams, stated) = rv::hints(&rp.resolved, &slot, &commitment, carry.position, &rp.history, &origins)
             .map_err(|_| AggregateError::InvalidInput(RESOLVED_REFUSED))?;
         push_all(&mut hints, streams.into_iter().map(|(n, e)| (n.to_string(), e)).collect(), &|_| false);
         let o = stated.outcome;
@@ -901,7 +942,7 @@ fn aggregate_node<P: Prover>(
             claim: o.claim,
             owed: [0; 32],
             history: ef::digest_at(&stated.carry, 34),
-            keys: [0; 32],
+            origin: ef::digest_at(&stated.carry, 36),
         });
         debug_assert!(economic.is_some_and(|e| ef::slot_of(e.kind.mark(), e.position, e.digests()) == stated.carry));
     }
@@ -960,6 +1001,44 @@ pub(super) fn b3_cells(words: &[u32; 8]) -> [F128; 2] {
 /// the proof reads no authority evidence.
 pub const AUTHORITY_NOT_INHERITED: &str =
     "a step whose authority its parent carry does not hold: the transition's proof reads no authority evidence";
+/// A trade's refusal, before proving, of a vault's first step without the carry of the vault's creation among the
+/// children.
+pub const CREATION_MISSING: &str = "a vault's first trade with no proof of the vault's creation among the children";
+/// A trade's refusal, before proving, of a step over an earlier trade whose vaults' creations are not opened.
+pub const ORIGIN_NOT_OPENED: &str = "a step over an earlier trade whose vaults' creations are not opened";
+
+/// The creation a creation's carry is of.
+pub fn creation_of(e: &EconomicStatement) -> vault_step::econ_origin::Creation {
+    vault_step::econ_origin::Creation {
+        network: e.network,
+        genesis: e.genesis,
+        device: e.device,
+        position: e.position,
+        claim: e.claim,
+        root_prev: e.root_prev,
+    }
+}
+
+/// The step statement of the resolved position whose carry states `carry`: what the next step's carry names as its
+/// proof before ([`stated_digest`] of it).
+pub fn resolved_step(carry: &EconomicStatement) -> EconomicStatement {
+    EconomicStatement {
+        kind: EconomicKind::Step,
+        anchors: carry.authority,
+        authority: [0; 32],
+        proof: [0; 32],
+        claim: [0; 32],
+        history: [0; 32],
+        ..*carry
+    }
+}
+
+/// A statement's digest, as a carry names its step's.
+pub fn stated_digest(s: &EconomicStatement) -> [u8; 32] {
+    use vault_step::econ_final_program as ef;
+    ef::slot_digest(&ef::slot_of(s.kind.mark(), s.position, s.digests()))
+}
+
 /// A resolved position's refusal, before proving, of one the reference refuses (`econ_resolved_program::resolved`).
 pub const RESOLVED_REFUSED: &str = "a resolved SoFi position the reference refuses";
 /// A transition's refusal, before proving, of a step after the first with no parent carry among the children.

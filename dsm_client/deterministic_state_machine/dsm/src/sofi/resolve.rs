@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::ccb::StorageSetMembers;
 use crate::economic::lineage::{AcceptedClaim, ValidatedEconomicRoot};
 use crate::economic::provenance::{PeerLineageFailure, ValidatedPeerTransition};
-use crate::economic::register::{root_completion};
+use crate::economic::register::{finalized_claim, root_completion, RootCell};
 use crate::economic::state::EconomicLeafState;
 use crate::economic::tree::EconomicSmt;
 use crate::route_chain::{
@@ -270,6 +270,14 @@ pub trait SofiReads {
         device_id: &D32,
         position: u64,
     ) -> Result<VaultOwner, PeerLineageFailure>;
+    /// Every carry record published for the register `(genesis, device_id)` at
+    /// `position`, exact bytes; nothing is verified.
+    fn carries(
+        &self,
+        genesis: &D32,
+        device_id: &D32,
+        position: u64,
+    ) -> Result<Vec<Vec<u8>>, ReadFailure>;
     /// This device's own record of vault `vault_id`'s state leaf at the
     /// generation it established `root` at, or `None` when it established no
     /// generation there. Every other leaf an operation reads is proven by
@@ -746,8 +754,9 @@ impl VaultOwner {
 }
 
 /// What a device keeps of a vault genesis it accepted (SoFi Amendment S43):
-/// the exact preimage bytes, the owner's creation operation the walk of the
-/// owner's lineage validated, and the token policy bytes acceptance read.
+/// the exact preimage bytes, the owner's creation the walk of the owner's
+/// lineage validated and its finalization, and the token policy bytes
+/// acceptance read.
 /// Re-accepted from these by [`kept_genesis_accepted`]; the owner's lineage
 /// is not walked again.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -755,6 +764,9 @@ pub struct KeptGenesis {
     pub preimage: Vec<u8>,
     pub owner: KeptOwnerCreation,
     pub token_policies: BTreeMap<D32, Vec<u8>>,
+    /// The completion proof of the owner's claim at its creation, which a
+    /// payment standing on a trade in the vault includes.
+    pub finalization: Vec<crate::route_chain::ChainSlot>,
 }
 
 /// The evidence a genesis verdict is bound to: the immutable address of the
@@ -1503,7 +1515,11 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
         record: super::vault_proof::CheckedRecord,
     ) -> Result<super::vault_proof::ProvenVaultHead, VerifierFailure> {
         record
-            .proven_from(vault_id, genesis.genesis_root())
+            .proven_from(
+                vault_id,
+                genesis.genesis_root(),
+                &genesis.creation().digest(),
+            )
             .map_err(|why| {
                 VerifierFailure::Refused(format!(
                     "vault {}: a record's chain: {why:?}",
@@ -2344,9 +2360,12 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
                                     genesis: *owner.peer_genesis(),
                                     device_id: *owner.peer_devid(),
                                     position: owner.validated_root().economic_position(),
+                                    claim: owner.validated_root().claim_entry(),
+                                    root_prev: owner.witness().pre_economic_root,
                                     operation: operation.clone(),
                                 },
                                 token_policies,
+                                finalization: self.creation_finalization(accepted.creation())?,
                             },
                         )?;
                     }
@@ -2361,6 +2380,61 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             Some(why) => Ok(VaultGenesis::Refused(format!("{why:?}"))),
             None => not_published(),
         }
+    }
+
+    /// The cell of the register position `creation` was made at.
+    fn creation_cell(
+        &self,
+        creation: &econ_vault_step::econ_origin::Creation,
+    ) -> Result<RootCell, VerifierFailure> {
+        RootCell::new(
+            &creation.genesis,
+            &creation.device,
+            creation.position,
+            &creation.root_prev,
+            self.members,
+            &self.set_id,
+        )
+        .map_err(|e| VerifierFailure::Refused(format!("the vault's creation cell: {e:?}")))
+    }
+
+    /// The completion proof of the owner's claim that created the vault, from
+    /// the reads of its cell. A claim not final there yet is one more read
+    /// later, never a refusal.
+    fn creation_finalization(
+        &self,
+        creation: &econ_vault_step::econ_origin::Creation,
+    ) -> Result<Vec<crate::route_chain::ChainSlot>, VerifierFailure> {
+        let unread =
+            |why: String| VerifierFailure::Read(format!("the vault's creation cell: {why}"));
+        let cell = self.creation_cell(creation)?;
+        let evidence = self.reads.cell(cell.routed(), &cell.keeps())?;
+        root_completion(&cell, &evidence)
+            .map_err(|missing| unread(format!("{missing:?}")))?
+            .map(|(_, proof)| proof)
+            .filter(|proof| crate::storage_cell::entry_digest(&proof.value) == creation.claim)
+            .map(|proof| proof.slots)
+            .ok_or_else(|| unread("the owner's claim is not final there".to_string()))
+    }
+
+    /// The owner's carry at the vault's creation, which the vault's first
+    /// trade is proven over: of the ones published under the owner's locator,
+    /// the one that verifies and states this very creation.
+    fn creation_carry(&self, genesis: &AcceptedVaultGenesis) -> Result<Vec<u8>, VerifierFailure> {
+        let creation = genesis.creation();
+        let mut refusals = Vec::new();
+        for record in self
+            .reads
+            .carries(&creation.genesis, &creation.device, creation.position)?
+        {
+            match super::vault_proof::creation_carry(record, genesis) {
+                Ok(carry) => return Ok(carry),
+                Err(why) => refusals.push(why.to_string()),
+            }
+        }
+        Err(VerifierFailure::Read(format!(
+            "no published proof is the vault's creation: {refusals:?}"
+        )))
     }
 
     /// `kept` re-accepted for `vault_id` over its own bytes, or why not.
@@ -2519,9 +2593,12 @@ impl<R: SofiReads + ?Sized> Verifier<'_, R> {
             return Ok(None);
         };
         if root == genesis.genesis_root() {
-            return super::vault_proof::genesis_tree(&genesis)
-                .map(|tree| Some(LegParent::Genesis(Box::new(tree))))
-                .map_err(|e| VerifierFailure::Refused(format!("the genesis tree: {e}")));
+            let tree = super::vault_proof::genesis_tree(&genesis)
+                .map_err(|e| VerifierFailure::Refused(format!("the genesis tree: {e}")))?;
+            let carry = self.creation_carry(&genesis)?;
+            return Ok(Some(LegParent::Genesis(Box::new(
+                super::vault_proof::GenesisVault { tree, carry },
+            ))));
         }
         if !self.chain_until(vault_id, root)?.names(root) {
             return Ok(None);
@@ -3498,6 +3575,31 @@ impl<R: SofiReads + ?Sized> crate::economic::peer_lineage::ConditionalPositionRe
         let proven = finalized_exercise(&cell, &evidence, included)
             .map_err(|missing| undecided(format!("{missing:?}")))?;
         Ok(proven.map(|exercise| *exercise.external_commitment()))
+    }
+
+    fn created_at(
+        &self,
+        creation: &econ_vault_step::econ_origin::Creation,
+        included: &[crate::route_chain::ChainSlot],
+    ) -> Result<Option<D32>, PeerLineageFailure> {
+        let undecided = |why: String| {
+            PeerLineageFailure::Incomplete(format!("the cell of a vault's creation: {why}"))
+        };
+        let cell = RootCell::new(
+            &creation.genesis,
+            &creation.device,
+            creation.position,
+            &creation.root_prev,
+            self.members,
+            &self.set_id,
+        )
+        .map_err(|e| undecided(format!("{e:?}")))?;
+        let evidence = self
+            .reads
+            .cell(cell.routed(), &cell.keeps())
+            .map_err(|e| undecided(format!("{e:?}")))?;
+        finalized_claim(&cell, &evidence, included)
+            .map_err(|missing| undecided(format!("{missing:?}")))
     }
 }
 

@@ -13,6 +13,7 @@
 use lean_vm_core::cpu::execute;
 use primitives::field::F128;
 use vault_step::econ_final_program::{Slot, slot, slot_digest};
+use vault_step::econ_origin::Origins;
 use vault_step::econ_resolved_program::{self as rv, Resolved};
 use vault_step::history::{Entry, Fixed};
 use vault_step::reference::h;
@@ -23,6 +24,10 @@ include!("common/sofi_trade.rs");
 
 type Fields = std::collections::BTreeMap<&'static str, &'static [u8]>;
 type D32 = [u8; 32];
+
+/// The vaults' creations each position here is given, as the node takes them from the creations' carries; the node tests
+/// (`aggregation/tests/sofi_resolved.rs`) take the real ones.
+const MADE: Origins = [[0x11; 32], [0x22; 32]];
 
 fn fields() -> Fields {
     vault_step::econ::vector_fields(RESOLVED).expect("the resolved vector")
@@ -151,8 +156,9 @@ fn the_program_states_each_resolved_position_and_refuses_the_rest() {
         let r = resolved(&f, row, &trade);
         let vs = steps(&r);
         let pa = parent(&f, row, parent_claim(&f, row));
-        let (streams, stated) = rv::hints(&r, &pa.slot, &pa.digest, pa.position, &pa.siblings).unwrap_or_else(|e| panic!("{row}: {e}"));
-        let (w, public) = rv::standalone(vs, streams.clone(), &stated, &pa.slot, &pa.digest);
+        let (streams, stated) = rv::hints(&r, &pa.slot, &pa.digest, pa.position, &pa.siblings, &MADE).unwrap_or_else(|e| panic!("{row}: {e}"));
+        let (w, public) = rv::standalone(vs, streams.clone(), &stated, &pa.slot, &pa.digest, &MADE);
+        assert_eq!(rv::step_of(&stated.carry), stated.step, "{row}: the step from its carry");
         let t = std::time::Instant::now();
         let ran = execute(&program, &w, public);
         match &ran {
@@ -168,27 +174,35 @@ fn the_program_states_each_resolved_position_and_refuses_the_rest() {
             Err(e) => panic!("{row}: the program refuses an accepted position: {e:?}"),
         }
         assert!(runs(&program, &w, public), "{row}");
+        // Other creations than its vaults': a realized position naming another, or none, and a void one naming any.
+        let created = r.trade.map(|_| &MADE);
+        let others: &[Option<&Origins>] = if created.is_some() { &[None, Some(&[[0x33; 32], MADE[1]])] } else { &[Some(&MADE)] };
+        for other in others {
+            let forged = rv::stated(&pa.slot, &pa.digest, pa.position, &stated.outcome, &pa.siblings, *other);
+            let (w, public) = rv::standalone(vs, streams.clone(), &forged, &pa.slot, &pa.digest, &MADE);
+            assert!(!runs(&program, &w, public), "{row}: a carry naming other creations");
+        }
         // Another root for the stated outcome: Realized stating the parent's, Void stating the realized one's.
         let other = if r.trade.is_some() { d32(field(&f, row, "root_prev")) } else { d32(field(&f, "r2", "root")) };
         let wrong = rv::Outcome { root: if other == stated.outcome.root { [7; 32] } else { other }, ..stated.outcome };
-        let forged = rv::stated(&pa.slot, &pa.digest, pa.position, &wrong, &pa.siblings);
-        let (w2, public2) = rv::standalone(vs, streams.clone(), &forged, &pa.slot, &pa.digest);
+        let forged = rv::stated(&pa.slot, &pa.digest, pa.position, &wrong, &pa.siblings, created);
+        let (w2, public2) = rv::standalone(vs, streams.clone(), &forged, &pa.slot, &pa.digest, &MADE);
         assert!(!runs(&program, &w2, public2), "{row}: a carry naming another root");
         // Another parent: the same streams over a parent carry whose claim is another.
         let other_parent = parent(&f, row, h(b"research/sofi-resolved/another", &[row.as_bytes()]));
-        let moved = rv::stated(&other_parent.slot, &other_parent.digest, pa.position, &stated.outcome, &other_parent.siblings);
-        let (w3, public3) = rv::standalone(vs, streams.clone(), &moved, &other_parent.slot, &other_parent.digest);
+        let moved = rv::stated(&other_parent.slot, &other_parent.digest, pa.position, &stated.outcome, &other_parent.siblings, created);
+        let (w3, public3) = rv::standalone(vs, streams.clone(), &moved, &other_parent.slot, &other_parent.digest, &MADE);
         assert!(!runs(&program, &w3, public3), "{row}: over another parent");
         // A tampered C_q: the reference refuses it, and the program refuses it sent in the accepted position's place.
         let bent = tampered(r.held);
         let bent_r = Resolved { held: &bent, ..r };
         assert!(rv::resolved(&bent_r, &pa.slot, pa.position).is_err(), "{row}: the reference takes a tampered C_q");
-        let (bent_streams, _) = rv::hints(&r, &pa.slot, &pa.digest, pa.position, &pa.siblings).expect("streams");
+        let (bent_streams, _) = rv::hints(&r, &pa.slot, &pa.digest, pa.position, &pa.siblings, &MADE).expect("streams");
         let bent_streams: Vec<_> = bent_streams
             .into_iter()
             .map(|(n, v)| if n == "rv_held" { (n, vec![held_cells(&bent, &v[0])]) } else { (n, v) })
             .collect();
-        let (w4, public4) = rv::standalone(vs, bent_streams, &stated, &pa.slot, &pa.digest);
+        let (w4, public4) = rv::standalone(vs, bent_streams, &stated, &pa.slot, &pa.digest, &MADE);
         assert!(!runs(&program, &w4, public4), "{row}: a tampered C_q");
     }
 }
@@ -406,7 +420,7 @@ fn a_trade_that_never_could_be_has_no_position() {
     let mut t = Forged::of(&f, "r1");
     let own = parent(&f, "r1", parent_claim(&f, "r1"));
     let r = resolved_of(&t, f.get("r1_parent").copied());
-    let (streams, _) = rv::hints(&r, &own.slot, &own.digest, own.position, &own.siblings).expect("B's own position");
+    let (streams, _) = rv::hints(&r, &own.slot, &own.digest, own.position, &own.siblings, &MADE).expect("B's own position");
     let other = h(b"research/sofi-resolved/another device", &[]);
     let pa = parent_of(&f, "r1", parent_claim(&f, "r1"), other);
     let root = d32(field(&f, "r1", "root"));
@@ -417,8 +431,8 @@ fn a_trade_that_never_could_be_has_no_position() {
     assert!(rv::resolved(&r, &pa.slot, pa.position).is_err(), "the reference takes another trader's trade");
     let streams = streams.into_iter().map(|(n, v)| if n == "rv_held" { (n, vec![held_cells(&t.held, &v[0])]) } else { (n, v) }).collect();
     let outcome = rv::Outcome { root, claim: h(vault_step::econ::TAG_CELL_ENTRY, &[&t.held]), external_commitment: t.steps[0].0.external_commitment };
-    let stated = rv::stated(&pa.slot, &pa.digest, pa.position, &outcome, &pa.siblings);
-    let (w, public) = rv::standalone(&t.steps, streams, &stated, &pa.slot, &pa.digest);
+    let stated = rv::stated(&pa.slot, &pa.digest, pa.position, &outcome, &pa.siblings, Some(&MADE));
+    let (w, public) = rv::standalone(&t.steps, streams, &stated, &pa.slot, &pa.digest, &MADE);
     match execute(&program, &w, public) {
         Ok(_) => wrong.push("another trader's trade: the program takes it".into()),
         Err(e) => eprintln!("TOKEN another trader's trade: refused at {}", e.site),
@@ -435,7 +449,7 @@ fn resolved_of<'a>(t: &'a Forged, envelope: Option<&'a [u8]>) -> Resolved<'a> {
 /// the program takes it when there are none and refuses it when there is one.
 fn sent(program: &isa::Program, what: &str, t: &Forged, pa: &Parent, envelope: Option<&[u8]>, refusals: &[&str]) -> Option<String> {
     let r = resolved_of(t, envelope);
-    let (streams, stated, mut no) = match rv::hints_of_refused(&r, &pa.slot, &pa.digest, pa.position, &pa.siblings) {
+    let (streams, stated, mut no) = match rv::hints_of_refused(&r, &pa.slot, &pa.digest, pa.position, &pa.siblings, &MADE) {
         Ok(x) => x,
         Err(why) => return Some(format!("{what}: no streams: {why}")),
     };
@@ -443,7 +457,7 @@ fn sent(program: &isa::Program, what: &str, t: &Forged, pa: &Parent, envelope: O
     if no.0 != refusals {
         return Some(format!("{what}: the reference refuses {:?}, not {refusals:?}", no.0));
     }
-    let (w, public) = rv::standalone(&t.steps, streams, &stated, &pa.slot, &pa.digest);
+    let (w, public) = rv::standalone(&t.steps, streams, &stated, &pa.slot, &pa.digest, &MADE);
     match execute(program, &w, public) {
         Ok(ran) if refusals.is_empty() && ran.unconstrained_reads.is_empty() => {
             eprintln!("TOKEN {what}: taken");
@@ -467,11 +481,11 @@ fn a_realized_root_needs_its_vault_steps() {
     for row in ["r1", "r4", "m1", "c1"] {
         let pa = parent(&f, row, parent_claim(&f, row));
         let r = Resolved { held: field(&f, row, "held"), parent_envelope: f.get(format!("{row}_parent").as_str()).copied(), trade: None };
-        let (streams, void) = rv::hints(&r, &pa.slot, &pa.digest, pa.position, &pa.siblings).expect("the void position");
+        let (streams, void) = rv::hints(&r, &pa.slot, &pa.digest, pa.position, &pa.siblings, &MADE).expect("the void position");
         assert_eq!(void.outcome.root, d32(field(&f, row, "root_prev")), "{row}: a void position keeps the parent's root");
         let claimed = rv::Outcome { root: d32(field(&f, row, "root")), ..void.outcome };
-        let stated = rv::stated(&pa.slot, &pa.digest, pa.position, &claimed, &pa.siblings);
-        let (w, public) = rv::standalone(&[], streams, &stated, &pa.slot, &pa.digest);
+        let stated = rv::stated(&pa.slot, &pa.digest, pa.position, &claimed, &pa.siblings, Some(&MADE));
+        let (w, public) = rv::standalone(&[], streams, &stated, &pa.slot, &pa.digest, &MADE);
         assert!(!runs(&program, &w, public), "{row}: a realized root with no vault step");
     }
     let mut t = Forged::of(&f, "m1");

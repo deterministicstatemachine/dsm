@@ -966,6 +966,132 @@ async fn a_debit_that_takes_less_than_it_sends_is_never_accepted() {
     .await;
 }
 
+/// What became of the claim that created the vault, once the trade in it was
+/// done.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Creation {
+    /// It stands at its owner's cell.
+    Stands,
+    /// No member holds anything at that cell.
+    Nowhere,
+    /// Another claim of the owner's, one that made no vault, holds the cell.
+    AnotherClaim,
+}
+
+/// C's answer to B's payment of what B's trade with A's vault paid: the tokens
+/// C was credited, and why its sync refused the payment, if it did. C is new
+/// to both. The vault's creation is `creation` when B pays.
+async fn paid_from_a_trade_in_a_vault(creation: Creation) -> (u64, Vec<String>) {
+    use super::node_e2e_tests as market;
+    let mut p = Pair::boot(500, 200).await;
+    let mut c = TestDevice::create("C", 0x0C);
+    c.boot(&p.fleet).await;
+    c.add_and_establish(&p.b).await;
+    p.b.add_and_establish(&c).await;
+    let tkn = market::create_token(&p.a, "TKN", 10_000).await;
+
+    // A as it stood before the creation.
+    p.a.enter();
+    let core = p.a.router().core_sdk.clone();
+    let before = validated_root_or_activate(&core).expect("A's admitted root");
+    let (tree, pre_state) = producer_tree_and_pre_state(&before).expect("A's tree");
+    let set = crate::sdk::storage_set::canonical_set(NETWORK).expect("canonical set");
+    let cell = crate::sdk::economic_registers::root_cell(
+        &set,
+        NETWORK,
+        &p.a.genesis,
+        &p.a.device_id,
+        before.economic_position() + 1,
+        &before.economic_root(),
+    )
+    .expect("the creation's cell");
+
+    let vault_id = market::create_vault(&p.a, (market::era(), 100), (tkn, 1_000)).await;
+    assert_eq!(
+        market::admitted_position(&p.a),
+        before.economic_position() + 1
+    );
+    market::adopt(&p.b, &tkn).await;
+    market::set_up(&p.b, &vault_id).await;
+    let m = market::Market {
+        vault_id,
+        era: market::era(),
+        tkn,
+    };
+    market::realized_trade(&p, &m, 10).await;
+    market::adopt(&c, &tkn).await;
+
+    if creation != Creation::Stands {
+        p.nodes.erase_cell(cell.routed().key()).await;
+    }
+    if creation == Creation::AnotherClaim {
+        // Each member reads its store again: none holds the lost creation.
+        let members: Vec<String> = p.nodes.members().into_iter().map(|(id, _, _)| id).collect();
+        p.nodes.take_down(&members).await;
+        p.nodes.bring_up(&members).await;
+        // Nor does A's software, which writes the cell as if for the first time.
+        p.a.enter();
+        client_db::route_writes::forget_writes_in(cell.routed().namespace())
+            .expect("A's record of its writes");
+        let transfer = signed_transfer(&p.a, &p.b, 1);
+        let state = chain_state(&p.a, &p.b, &transfer, 0x71);
+        let over = StatedParent {
+            tree,
+            pre_state,
+            parent_claim: before.claim_entry(),
+        };
+        let other = step_over(&p.a, over, state, &transfer).await;
+        assert_eq!(other.position, before.economic_position() + 1);
+    }
+
+    // C is a process of its own: no node ever served it that cell.
+    crate::sdk::storage_node_sdk::forget_served();
+    c.enter();
+    let held = market::balance(&c, &tkn);
+    let sent = p.b.send_token(&c, "TKN", 5).await;
+    c.enter();
+    assert!(sent.success, "{:?}", sent.error_message);
+    let synced = c.sync().await;
+    c.enter();
+    (market::balance(&c, &tkn) - held, synced.errors)
+}
+
+/// SoFi Amendment S49: what a vault paid is accepted while the vault's
+/// creation stands where its owner's register holds it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_payment_from_a_trade_in_a_created_vault_is_accepted() {
+    assert_eq!(
+        paid_from_a_trade_in_a_vault(Creation::Stands).await,
+        (5, Vec::new())
+    );
+}
+
+/// A vault whose creation no member holds: the payment is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_payment_from_a_trade_in_a_vault_whose_creation_is_nowhere_is_never_accepted() {
+    refused_for_the_creation(paid_from_a_trade_in_a_vault(Creation::Nowhere).await);
+}
+
+/// A vault whose owner proved its creation and registered another step in its
+/// place, so the funds it states were never put in: the payment is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_payment_from_a_trade_in_a_vault_never_created_is_never_accepted() {
+    refused_for_the_creation(paid_from_a_trade_in_a_vault(Creation::AnotherClaim).await);
+}
+
+/// C was credited nothing, and because the vault's creation is not final.
+fn refused_for_the_creation((credited, why): (u64, Vec<String>)) {
+    assert_eq!(credited, 0, "{why:?}");
+    assert!(
+        why.iter()
+            .any(|why| why.contains("its vaults' creations are not shown final")),
+        "refused, and not for the creation: {why:?}"
+    );
+}
+
 /// SoFi §17.4: a trade that did not land pays nobody. The payment is B's next
 /// step after the trade.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1139,10 +1265,16 @@ async fn paid_from_a_trade_that_never_landed() -> Result<(), String> {
     })
     .expect("a proof over the trade's own");
     let record = bind::encode_carry(&proven).expect("a record");
+    let vault = crate::sdk::econ_proof::job::created_vault(&set, &m.vault_id)
+        .expect("the vault's creation, as B accepted it");
     for finalization in [Vec::new(), vec![of_the_winner]] {
         let on = dsm::economic::payer_carry::StandsOn {
             claim: pending.claim.clone(),
-            finalization,
+            trade: Some(dsm::economic::payer_carry::StandsOnTrade {
+                finalization,
+                step: econ_aggregation::resolved_step(&stated),
+                creations: vec![vault.clone()],
+            }),
         };
         transport::publish(
             &set,

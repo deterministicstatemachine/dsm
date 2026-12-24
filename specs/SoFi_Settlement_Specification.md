@@ -2322,6 +2322,15 @@ every later trader find it by walking.
 > - **One engine.** Vault steps and economic positions are proven by one engine and one program, pinned by its digest. No proof of the earlier vault engine is taken, and vault chains start again under this program. Nothing is carried across. Where DSM Amendment A47 states the economic engine apart from a vault engine, there is this one.
 > - **What the proof does not state.** That the vault's key took the trade. That is finality, read from the key; a receiver holds it from what the payer includes with its next step (DSM Amendment A52).
 
+> **Amendment S49 (owner, 2026-12-23) — a vault's first trade proves the vault's creation.** Owner's words, 2026-12-23: "If everything's secure on the initial, it just needs to be able to be that it can't be faked. It doesn't mean they need to check it. There are other ways of doing that."; and, asked whether to build it, "Yes, build it". Before it a vault's chain could start at any generation-0 state its prover wrote down.
+>
+> - **The first trade (amends Amendments S45 and S48).** The proof of the first operation in a vault takes in the proof of the owner's position that created the vault: the owner's carry there, which states the genesis root the creation put the reserves in and owes nothing. A vault no such proof states has no first trade, and so no trade.
+> - **Later trades inherit it.** A later operation's proof extends the proof of the vault's operation before it and takes the vault's creation from that proof. Nothing before that one proof is read, and the creation is not proven again.
+> - **What a trade's proof states.** The creation of each of its vaults, in the operation's order: the network, the owner's genesis and device, the position, the claim and the root before it, under one digest. The proof's encoding is version 3 and carries what opens that digest; versions 1 and 2 are burned.
+> - **What a reader checks.** That the opening is the proof's own, and, for a vault it holds the accepted genesis of, that the creation named is that vault's. A device that trades with a vault accepts the vault's creation from its owner's register itself, as before, and keeps the creation's completion proof with the genesis.
+> - **What the proof does not state.** That the creation's claim is final. A receiver holds it from what the payer includes (DSM Amendment A53).
+> - **One program.** The program's digest changes with this amendment. No proof of the earlier program is taken, and nothing is carried across.
+
 <!-- spec-section: SOFI-032 -->
 ### 32 Closing a vault
 draft_close builds B ◦ = Close{vault_id, parent_root, setup_ref, reserve_a, reserve_b} as a one hop route against

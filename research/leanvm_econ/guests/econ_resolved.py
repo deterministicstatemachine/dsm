@@ -22,7 +22,9 @@
 #   states, a single-root parent by its envelope digest, the parent claim's bytes hinted once and hashed both ways (its
 #   entry digest the parent carry's claim, its envelope digest P's reference);
 # - the root installed: Void the parent's, Realized P's realize root, which is the trade's (`tr_trade`).
-# The carry inherits the parent's authority fact and writes q's leaf into the parent's history.
+# The carry inherits the parent's authority fact and writes q's leaf into the parent's history. A Realized position
+# states its vaults' creations (`or_trade`), in its step's statement as in its carry's, so the next step, which names
+# this step's digest as its proof before, names them too.
 
 RV_HCELLS = RV_HCELLS_PLACEHOLDER
 RV_PCELLS = RV_PCELLS_PLACEHOLDER
@@ -102,9 +104,10 @@ def rv_p32(y):
     return z * z
 
 
-def rv_resolved(pv, pd0, pd1, own, vx, real, two):
+def rv_resolved(pv, pd0, pd1, own, vx, real, two, org):
     # The carry at q from the parent carry pv (its statement digest pd0, pd1), in own's 38 cells. The parent is a
-    # carry owing nothing. The node's vault steps are at vx: one when real is 1, a second when two is 1.
+    # carry owing nothing. The node's vault steps are at vx: one when real is 1, a second when two is 1; their vaults'
+    # creations at org, two cells each (guests/econ_origin.py), the second's zeros without a second step.
     assert pv[1] == 3
     assert pv[GEN ** 32] == 0
     assert pv[GEN ** 33] == 0
@@ -185,13 +188,19 @@ def rv_resolved(pv, pd0, pd1, own, vx, real, two):
 
     # ---- the root installed: Void the parent's, Realized P's realize root, the one its trade gives ----
     rt = StackBuf(2)
+    og = StackBuf(2)
     if real == 1:
         tr_trade(pv, vx, two, e0, e1, rz0, rz1, qd, nib)
         rt[0] = rz0
         rt[1] = rz1
+        t0, t1 = or_trade(org)
+        og[0] = t0
+        og[1] = t1
     else:
         rt[0] = pv[GEN ** 10]
         rt[1] = pv[GEN ** 11]
+        og[0] = 0
+        og[1] = 0
 
     # ---- the step at q, as the transition's (its statement digest the carry's proof), and the carry ----
     ps = HeapBuf(40)
@@ -219,10 +228,14 @@ def rv_resolved(pv, pd0, pd1, own, vx, real, two):
     ps[GEN ** 27] = pd1
     for i in unroll(28, 34):
         ps[GEN ** i] = 0
-    ps[GEN ** 34] = pv[GEN ** 34]
-    ps[GEN ** 35] = pv[GEN ** 35]
-    for i in unroll(36, 40):
-        ps[GEN ** i] = 0
+    # The history before is the parent's own, which cells 26-27 name: the step's statement is its carry's alone
+    # (econ_resolved_program::step_of), so the payer states it from the carry.
+    ps[GEN ** 34] = 0
+    ps[GEN ** 35] = 0
+    ps[GEN ** 36] = og[0]
+    ps[GEN ** 37] = og[1]
+    ps[GEN ** 38] = 0
+    ps[GEN ** 39] = 0
     sd = ef_chunk(ps, 0, GEN ** 10, 32, 10)
     own[1] = 3
     for i in unroll(1, 20):
@@ -253,6 +266,6 @@ def rv_resolved(pv, pd0, pd1, own, vx, real, two):
     h0, h1 = hx_fixed(he, pv[GEN ** 34], pv[GEN ** 35])
     own[GEN ** 34] = h0
     own[GEN ** 35] = h1
-    own[GEN ** 36] = 0
-    own[GEN ** 37] = 0
+    own[GEN ** 36] = og[0]
+    own[GEN ** 37] = og[1]
     return

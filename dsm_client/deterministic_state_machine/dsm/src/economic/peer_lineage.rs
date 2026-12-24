@@ -346,6 +346,16 @@ pub trait ConditionalPositionResolver {
         attempt: u64,
         included: &[crate::route_chain::ChainSlot],
     ) -> Result<Option<[u8; 32]>, PeerLineageFailure>;
+
+    /// The entry digest of the claim that `included` proves final at the cell
+    /// of the register position `creation` names: the completion proof made
+    /// for it, checked by Core's own check. `None` when it proves none, and
+    /// `Incomplete` while the cell's reads do not decide it.
+    fn created_at(
+        &self,
+        creation: &econ_vault_step::econ_origin::Creation,
+        included: &[crate::route_chain::ChainSlot],
+    ) -> Result<Option<[u8; 32]>, PeerLineageFailure>;
 }
 
 /// What one check of a peer cost, in lookup stages: one carry verified for
@@ -1948,10 +1958,13 @@ impl Verifier<'_> {
     }
 
     /// Whether a carried step that stands on what a SoFi trade paid includes
-    /// that trade's finalization. A carry states a trade's result and never
-    /// that the vault's cell took the trade; the finalization made when the
-    /// cell did says so, and only the trade that took the cell has one. No
-    /// position of the payer's is read for it.
+    /// that trade's finalization, and its vaults' creations with theirs. A
+    /// carry states a trade's result and never that the vault's cell took the
+    /// trade; the finalization made when the cell did says so, and only the
+    /// trade that took the cell has one. The trade's proof descends from its
+    /// vaults' creations and names them, and never says one was registered;
+    /// the finalization made at its owner's cell says so. No position of the
+    /// payer's is read for it.
     fn includes_its_trades_finalization(
         &self,
         record: &[u8],
@@ -1974,10 +1987,13 @@ impl Verifier<'_> {
             return Ok(Ok(()));
         }
         let refused = Ok(Err(CarryRefusal::TradeNotFinalized { position: before }));
-        if precommit.legs().len() != on.finalization.len() {
+        let Some(trade) = on.trade else {
+            return refused;
+        };
+        if precommit.legs().len() != trade.finalization.len() {
             return refused;
         }
-        for (leg, included) in precommit.legs().iter().zip(&on.finalization) {
+        for (leg, included) in precommit.legs().iter().zip(&trade.finalization) {
             let named = fulfillment
                 .attempts()
                 .iter()
@@ -1990,6 +2006,34 @@ impl Verifier<'_> {
                 .finalized_at(leg, named.attempt, included)
                 .map_err(|failure| at_position(before, failure))?;
             if holds != Some(*precommit.external_commitment()) {
+                return refused;
+            }
+        }
+        let refused = Ok(Err(CarryRefusal::VaultNotCreated { position: before }));
+        let Some(creations) = trade.proven_creations(carried) else {
+            return refused;
+        };
+        let made: std::collections::BTreeSet<[u8; 32]> = creations
+            .iter()
+            .map(|vault| {
+                let c = &vault.creation;
+                crate::sofi::derive::vault_id(&c.genesis, &c.device, c.position)
+            })
+            .collect();
+        let legs: std::collections::BTreeSet<[u8; 32]> =
+            precommit.legs().iter().map(|leg| leg.vault_id).collect();
+        if made != legs || creations.len() != precommit.legs().len() {
+            return refused;
+        }
+        for vault in creations {
+            if vault.creation.network != carried.register_set {
+                return refused;
+            }
+            let holds = self
+                .conditional
+                .created_at(&vault.creation, &vault.finalization)
+                .map_err(|failure| at_position(before, failure))?;
+            if holds != Some(vault.creation.claim) {
                 return refused;
             }
         }
@@ -2702,6 +2746,17 @@ mod tests {
             Err(PeerLineageFailure::Incomplete(format!(
                 "no vault's cell in this test: attempt {attempt} at {:?}",
                 leg.vault_id
+            )))
+        }
+
+        fn created_at(
+            &self,
+            creation: &econ_vault_step::econ_origin::Creation,
+            _included: &[crate::route_chain::ChainSlot],
+        ) -> Result<Option<[u8; 32]>, PeerLineageFailure> {
+            Err(PeerLineageFailure::Incomplete(format!(
+                "no owner's cell in this test: position {}",
+                creation.position
             )))
         }
 
@@ -3632,6 +3687,17 @@ mod tests {
             )))
         }
 
+        fn created_at(
+            &self,
+            creation: &econ_vault_step::econ_origin::Creation,
+            _included: &[crate::route_chain::ChainSlot],
+        ) -> Result<Option<[u8; 32]>, PeerLineageFailure> {
+            Err(PeerLineageFailure::Incomplete(format!(
+                "no owner's cell in this test: position {}",
+                creation.position
+            )))
+        }
+
         fn resolve(
             &self,
             _previous: &ValidatedEconomicRoot,
@@ -4048,10 +4114,12 @@ mod tests {
             root_prev,
             root,
             claim_prev: [0x0C; 32],
+            proof_prev: [0x0B; 32],
             claim: [0x0D; 32],
             terms: [0x0E; 32],
             history: [0x0F; 32],
             authority: [0x10; 32],
+            origin: [0x11; 32],
         }
     }
 

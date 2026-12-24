@@ -3088,17 +3088,19 @@ pub(crate) mod fixtures {
 
     /// Fixture token `i` with the policy flags `flags`.
     pub(crate) fn token_policy_bytes_with(i: u8, flags: u8) -> Vec<u8> {
-        token_policy_bytes_of(&G, &dev(), &trader_keys().0, i, flags)
+        token_policy_bytes_of(&G, &dev(), &trader_keys().0, i, flags, 1_000_000_000)
     }
 
     /// Fixture token `i` with the policy flags `flags`, created by the device
-    /// `(genesis, device_id)`, `signer` its one signer.
+    /// `(genesis, device_id)`, `signer` its one signer, at a genesis supply of
+    /// `supply`.
     pub(crate) fn token_policy_bytes_of(
         genesis: &D32,
         device_id: &D32,
         signer: &[u8],
         i: u8,
         flags: u8,
+        supply: u64,
     ) -> Vec<u8> {
         use crate::economic::token_policy::{
             ReleaseRule, ALLOWLIST_KIND_NONE, SUPPLY_CLASS_NATIVE, TOKEN_KIND_FUNGIBLE,
@@ -3124,7 +3126,7 @@ pub(crate) mod fixtures {
         blob.extend_from_slice(&(alias.len() as u16).to_be_bytes());
         blob.extend_from_slice(alias.as_bytes());
         blob.push(6);
-        blob.extend_from_slice(&1_000_000_000u128.to_be_bytes());
+        blob.extend_from_slice(&u128::from(supply).to_be_bytes());
         blob.extend_from_slice(&0u16.to_be_bytes());
         blob.extend_from_slice(&0u16.to_be_bytes());
         blob.push(ALLOWLIST_KIND_NONE);

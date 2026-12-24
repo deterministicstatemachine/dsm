@@ -5217,6 +5217,9 @@ async fn a_vault_over_a_token_whose_policy_forbids_transfer_is_refused_before_an
     let notx = create_non_transferable_token(&p.a, "NOTX").await;
     let era = era();
     let before = holdings(&p.a, &[era, notx]);
+    // The proof of NOTX's creation goes out on its own thread.
+    crate::test_support::two_device::carries_settled().await;
+    p.a.enter();
     let rows = rows_on_the_nodes(&p).await;
     let request = generated::SofiCreateVaultRequest {
         token_a_policy_commit: era.to_vec(),
@@ -6900,6 +6903,14 @@ impl dsm::sofi::resolve::SofiReads for CountingReads<'_> {
         self.owner_walks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         self.live.vault_owner(genesis, device_id, position)
+    }
+    fn carries(
+        &self,
+        genesis: &[u8; 32],
+        device_id: &[u8; 32],
+        position: u64,
+    ) -> Result<Vec<Vec<u8>>, dsm::sofi::resolve::ReadFailure> {
+        self.live.carries(genesis, device_id, position)
     }
     fn vault_state_at(
         &self,

@@ -3988,6 +3988,14 @@ board up, not that it was never broken afterwards.
 > - **No position is read back.** The receiver reads the vault's key the trade names and nothing of the payer's earlier positions. Nothing is added to a proof, no member judges anything, and a member keeps no new record.
 > - **What does not change.** The carry, the claim, the finality rules, and acceptance as Amendments A14, A47, A48 and A50 state it.
 
+> **Amendment A53 (owner, 2026-12-23) — a payer that stands on a trade includes its vaults' creations.** Owner's words, 2026-12-23: "If everything's secure on the initial, it just needs to be able to be that it can't be faked. It doesn't mean they need to check it. There are other ways of doing that."; and, asked whether to build it (the vault's first trade takes in the proof of the vault's creation, later trades inherit it, and the payer includes the creation's finalization, which Core requires), "Yes, build it". Amendment A52 shows that a trade took its vault's key. It does not show that the vault was ever made: a proof can state a vault its owner never funded, or one whose creation another claim displaced.
+>
+> - **What the proof states.** A trade's proof names the creation of each of its vaults: the owner's register, the position, the claim and the root before it (SoFi Amendment S49). It cannot state that the claim is final. That is read from the register.
+> - **What is included (amends Amendment A52).** Beside the trade's finalization the payer includes, for each vault in the trade's order, the creation as the trade's proof names it and the completion proof (storage spec §9) of the owner's claim at its root cell. The payer kept both when it accepted the vault to trade with it.
+> - **What Core checks.** The creations included are the ones the trade's proof states, one for each vault of the trade and no other, on the receiver's network. Each creation's claim is final at its root cell, its completion proof checked against the reads of that cell as any completion proof is. A step without them, or with another creation, or one whose cell another claim holds, is refused (`CarryRefused`) and never accepted. A cell whose reads do not decide it is read again later.
+> - **What a receiver reads.** For each vault of the trade the payer stands on, one public cell more than Amendment A52 reads. It reads nothing else of the vault's owner, no history of the vault and no earlier position of the payer's. A step that stands on no trade includes and reads none of this.
+> - **What does not change.** The finality rules, and acceptance as Amendments A14, A47, A48, A50 and A52 state it.
+
 <!-- spec-section: DSM-HL-073 -->
 ### 73 Conflict-Local Finality as a State Property
 DSM uses finality in a specific sense.

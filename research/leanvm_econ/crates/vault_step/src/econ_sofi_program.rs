@@ -45,6 +45,14 @@ pub fn placeholders() -> BTreeMap<String, String> {
     ])
 }
 
+/// What a SoFi step's carry states in its cells 36-37: the genesis root of the vault it creates; zeros for a setup.
+pub fn origin(step: &SofiStep<'_>) -> D32 {
+    match step.semantic.kind {
+        SofiKind::Setup => [0; 32],
+        SofiKind::Vault | SofiKind::Escrow => step.semantic.root,
+    }
+}
+
 /// What the program states of a SoFi step, at the position after the state it advances.
 pub fn sofi_statement(step: &SofiStep<'_>, root_prev: &D32) -> D32 {
     let (s, m) = (&step.successor, &step.manifest);
@@ -184,7 +192,7 @@ pub fn source() -> String {
     );
     format!(
         "{head}\n{merge_defs}\n{create_defs}\n{sofi_defs}\n\ndef main():\n    tabs = StackBuf(TAB_CELLS)\n    assert addr(tabs) == TAB\n    \
-         sx_tab_fill0(tabs)\n    sx_tab_fill123(tabs)\n    out = HeapBuf(29)\n    es_sofi(out)\n    pub = GEN ** 0\n    \
+         sx_tab_fill0(tabs)\n    sx_tab_fill123(tabs)\n    out = HeapBuf(31)\n    es_sofi(out)\n    pub = GEN ** 0\n    \
          pub[1] = out[GEN ** 10]\n    pub[GEN] = out[GEN ** 11]\n    return\n"
     )
 }

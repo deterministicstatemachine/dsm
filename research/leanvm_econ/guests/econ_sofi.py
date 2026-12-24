@@ -570,4 +570,7 @@ def es_sofi(out):
     out[GEN ** 22] = 0
     out[GEN ** 23] = 0
     out[GEN ** 24] = 0
+    # A creation's genesis root, which its carry states (cells 36-37); a setup's zeros.
+    out[GEN ** 29] = kc * xr0
+    out[GEN ** 30] = kc * xr1
     return

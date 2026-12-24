@@ -14,10 +14,12 @@ Every extraction in this round is taken against exactly these bytes:
 
 | File | `git hash-object` | Lines |
 |---|---|---|
-| `specs/DSM_High_Level_Explainer.md` | `5ce752a08c727a7244a1a2a73a17735ce1a2587c` | 4658 |
-| `specs/SoFi_Settlement_Specification.md` | `0f410b9d709daf7dad3b4753fe2e2daba5e8fad9` | 3242 |
+| `specs/DSM_High_Level_Explainer.md` | `52a5599b644992458086eee936c0510130d39d12` | 4666 |
+| `specs/SoFi_Settlement_Specification.md` | `fcd7bf4290074293df0ca507705f9f6af228c317` | 3251 |
 | `specs/dBTC_Native_Specification.md` | `233a3e72a5b16a023af830f4c8ffaad4ba9391a8` | 2160 |
 | `specs/DSM_Storage_Node_Specification.md` | `341cde0a9623de0542e5b89f3172b4f6c05b1beb` | 655 |
+
+Explainer and SoFi pins updated 2026-12-23, for SoFi Amendment S49, a vault's first trade proves the vault's creation and later ones inherit it, and DSM Amendment A53, a payer that stands on a trade includes its vaults' creations and Core refuses the step without them (owner, 2026-12-23: "it just needs to be able to be that it can't be faked. It doesn't mean they need to check it."; "Yes, build it"). MR-SOFI-0491 to 0493 and MR-DSM-0449 and 0450 added. Each amendment is inserted after the one before it, so no earlier line moves.
 
 Explainer and SoFi pins updated 2026-12-22, for SoFi Amendment S48, a trade's one proof is its trader's position too (owner, 2026-12-22: "Tie it into the vault proof."; "Yes, build it"), and DSM Amendment A52, a payer that stands on a trade includes the trade's finalization and Core refuses the step without it (owner, 2026-12-22: "they have to have the finalization of it."; "You just add it to the core."). MR-SOFI-0488 to 0490 and MR-DSM-0447 and 0448 added; MR-SOFI-0474, MR-SOFI-0477 and MR-DSM-0424 restated.
 
@@ -280,7 +282,7 @@ Reconciled on 2026-09-22 from two extractions: `claude-chat` (798 rows) and `cha
 | DSM_Storage_Node_Specification.md | 128 | 122 | 6 |
 | **Total** | **859** | **652** | **207** |
 
-Added afterwards by amendment (§7.1): DSM 173, SoFi 159, storage 37, for 1233 canonical requirements in all.
+Added afterwards by amendment (§7.1): DSM 175, SoFi 162, storage 37, for 1238 canonical requirements in all.
 
 Columns: **ID** is the canonical ID (`MR-<spec>-nnnn`, in document order). **Sources** are the extraction IDs merged into the row (`cc:` claude-chat, `gpt:` chatgpt); the first source locates the quote. **Flags** carry the findings in §8.7 that bear on the row.
 
@@ -731,6 +733,8 @@ Columns: **ID** is the canonical ID (`MR-<spec>-nnnn`, in document order). **Sou
 | MR-DSM-0446 | prohibition | explicit | No payment is debited or staged when the sync before it could not read the device's inboxes from enough members to meet every delivery; it is refused with the reason. | amendment: DSM Amendment A51 (2026-12-21) | owner | none |
 | MR-DSM-0447 | obligation | explicit | A payer publishes a carry past its register's first position with the exact claim the step stands on, and, where that claim is a SoFi trade whose realized root the step stands on, with the completion proof made for that trade at each vault's key, in P's leg order. | amendment: DSM Amendment A52 (2026-12-22) | owner | none |
 | MR-DSM-0448 | prohibition | explicit | A step that stands on a trade's realized root is not accepted unless, for every leg, the completion proof included with it proves this trade's exercise, by its external commitment, final at that vault's key; a step without the claim its carry names, without that finalization or with another trade's is refused, and no earlier position of the payer's is read to decide it. | amendment: DSM Amendment A52 (2026-12-22) | owner | none |
+| MR-DSM-0449 | obligation | explicit | A payer whose step stands on a trade's realized root publishes with it, for each vault of the trade in the trade's order, the creation the trade's proof names and the completion proof of the owner's claim at that creation's root cell. | amendment: DSM Amendment A53 (2026-12-23) | owner | none |
+| MR-DSM-0450 | prohibition | explicit | A step that stands on a trade's realized root is not accepted unless the creations included with it are the ones the trade's proof states, one for each vault of the trade and no other, on the receiver's network, and each creation's claim is proven final at its root cell; the receiver reads that one cell a vault and nothing else of the vault's owner or history. | amendment: DSM Amendment A53 (2026-12-23) | owner | none |
 
 ### 8.2 SoFi settlement specification
 
@@ -1226,6 +1230,9 @@ Columns: **ID** is the canonical ID (`MR-<spec>-nnnn`, in document order). **Sou
 | MR-SOFI-0488 | invariant | explicit | An exercise's one proof proves the operation's step in each of its vaults and, in the same proof, the trader's Realized position at q over its carry at q − 1. A position is proven Realized only by the proof that proves its vault steps; proven without them it keeps its parent's root (Void). | amendment: SoFi Amendment S48 (2026-12-22) | owner | none |
 | MR-SOFI-0489 | invariant | explicit | That proof opens E once and holds the settlement's vaults, parent roots, tokens and amounts to the vault steps proven beside it, and the trader's write set to exactly the settlement's movements and one relationship entry a vault, over the root before; each balance after is the one before plus or minus the amount, never wrapped, and the root installed is the one the write set gives, P's realize root. A trade its trader could not pay for has no proof. | amendment: SoFi Amendment S48 (2026-12-22) | owner | none |
 | MR-SOFI-0490 | prohibition | explicit | An exercise whose proof states another position than its own F and P (claim, register, q, storage set, root before or root after) is no exercise and holds no key, another trade's proof and the same trade's proof at another attempt included. | amendment: SoFi Amendment S48 (2026-12-22) | owner | none |
+| MR-SOFI-0491 | prohibition | explicit | The first operation in a vault has no proof but one that takes in the owner's carry at the position that created the vault, stating that vault's genesis root and owing nothing: a vault no proven creation states has no trade. | amendment: SoFi Amendment S49 (2026-12-23) | owner | none |
+| MR-SOFI-0492 | invariant | explicit | A trade's proof states, under one digest, the creation of each of its vaults in the operation's order (network, owner's genesis and device, position, claim, root before); a later operation takes the vault's creation from the one proof it extends and reads nothing before it. | amendment: SoFi Amendment S49 (2026-12-23) | owner | none |
+| MR-SOFI-0493 | prohibition | explicit | An exercise's proof is encoding version 3 and carries the opening of the creations it states: a proof of version 1 or 2, one whose opening is not its own, and one that names another creation for a vault whose accepted genesis the reader holds are refused. | amendment: SoFi Amendment S49 (2026-12-23) | owner | none |
 
 ### 8.3 dBTC native specification
 

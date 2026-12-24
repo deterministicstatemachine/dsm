@@ -3,6 +3,7 @@ pub mod bundle_seg_program;
 pub mod credit_facts;
 pub mod econ;
 pub mod econ_final;
+pub mod econ_origin;
 pub mod econ_final_program;
 pub mod econ_create_program;
 pub mod econ_sofi_program;

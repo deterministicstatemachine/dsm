@@ -819,6 +819,7 @@ pub struct AcceptedVaultGenesis {
     preimage: VaultGenesisPreimage,
     genesis_root: D32,
     terms: GenesisTerms,
+    creation: econ_vault_step::econ_origin::Creation,
 }
 
 impl AcceptedVaultGenesis {
@@ -831,7 +832,16 @@ impl AcceptedVaultGenesis {
     ) -> Self {
         let vault_id = preimage.vault_id();
         let genesis_root = genesis_root(&vault_id, &preimage.state).expect("the genesis state");
+        let creation = econ_vault_step::econ_origin::Creation {
+            network: preimage.state.storage_set_id,
+            genesis: preimage.owner_genesis,
+            device: preimage.owner_device_id,
+            position: preimage.create_position,
+            claim: [0xC1; 32],
+            root_prev: [0xC2; 32],
+        };
         Self {
+            creation,
             vault_id,
             preimage,
             genesis_root,
@@ -857,6 +867,13 @@ impl AcceptedVaultGenesis {
     /// `R_0`.
     pub fn genesis_root(&self) -> &D32 {
         &self.genesis_root
+    }
+
+    /// The owner's creation of the vault: its register's position, the claim
+    /// accepted there and the root before it. What the vault's first trade is
+    /// proven over, and what every proof of the vault's chain descends from.
+    pub fn creation(&self) -> &econ_vault_step::econ_origin::Creation {
+        &self.creation
     }
 
     /// What `V_0` commits the vault to.
@@ -964,6 +981,8 @@ pub fn genesis_accepted(
             genesis: owner.peer_genesis(),
             device_id: owner.peer_devid(),
             position: owner.validated_root().economic_position(),
+            claim: owner.validated_root().claim_entry(),
+            root_prev: owner.witness().pre_economic_root,
             operation: owner.verified_operation().ok_or(GenesisRefusal::Invalid(
                 GenesisInvalid::NotTheCreationTheOwnerMade,
             ))?,
@@ -992,6 +1011,8 @@ pub fn kept_genesis_accepted(
             genesis: &owner.genesis,
             device_id: &owner.device_id,
             position: owner.position,
+            claim: owner.claim,
+            root_prev: owner.root_prev,
             operation: &owner.operation,
         },
         token_policies,
@@ -1005,6 +1026,10 @@ pub struct KeptOwnerCreation {
     pub genesis: D32,
     pub device_id: D32,
     pub position: u64,
+    /// The entry digest of the claim accepted at `position`.
+    pub claim: D32,
+    /// The owner's root before it.
+    pub root_prev: D32,
     pub operation: crate::types::operations::Operation,
 }
 
@@ -1013,6 +1038,8 @@ struct OwnerCreation<'a> {
     genesis: &'a D32,
     device_id: &'a D32,
     position: u64,
+    claim: D32,
+    root_prev: D32,
     operation: &'a crate::types::operations::Operation,
 }
 
@@ -1130,11 +1157,20 @@ fn creation_accepted(
             }
         }
     };
+    let creation = econ_vault_step::econ_origin::Creation {
+        network: pinned,
+        genesis: *owner.genesis,
+        device: *owner.device_id,
+        position: owner.position,
+        claim: owner.claim,
+        root_prev: owner.root_prev,
+    };
     Ok(AcceptedVaultGenesis {
         vault_id,
         preimage,
         genesis_root,
         terms,
+        creation,
     })
 }
 
@@ -2714,6 +2750,10 @@ pub(crate) mod genesis_acceptance {
         creation_of(state, market_bytes, pair)
     }
 
+    /// The owner's claim at its creation, and its root before.
+    const CLAIM: D32 = [0xC1; 32];
+    const ROOT_PREV: D32 = [0xC2; 32];
+
     fn accept_at(c: &Creation, position: u64) -> Result<AcceptedVaultGenesis, GenesisRefusal> {
         creation_accepted(
             NETWORK,
@@ -2722,6 +2762,8 @@ pub(crate) mod genesis_acceptance {
                 genesis: &G,
                 device_id: &dev(),
                 position,
+                claim: CLAIM,
+                root_prev: ROOT_PREV,
                 operation: &c.operation,
             },
             &c.token_policies,
@@ -2801,6 +2843,8 @@ pub(crate) mod genesis_acceptance {
             genesis: G,
             device_id: dev(),
             position: P_CREATE,
+            claim: CLAIM,
+            root_prev: ROOT_PREV,
             operation: c.operation.clone(),
         };
         let accepted = kept_genesis_accepted(NETWORK, &c.preimage_bytes, &kept, &c.token_policies)

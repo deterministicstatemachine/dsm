@@ -705,7 +705,7 @@ pub fn position_cell(position: u64) -> F128 {
 
 /// A slot's cells: the mark, the position, then the eighteen digests in the node's order (network, genesis, device,
 /// root before, root, claim before, proof before, operation, witness, anchors, manifest, authority, parent, proof,
-/// claim, owed, history, keys).
+/// claim, owed, history, origin).
 pub fn slot(mark: u8, position: u64, digests: &[D32; 18]) -> Slot {
     let mut out = [F128::new(0, 0); SLOT_CELLS];
     out[0] = F128::from(u128::from(mark));
@@ -748,7 +748,8 @@ pub fn carry_history(step: &Slot, claim: &Claim, siblings: &[D32]) -> D32 {
 
 /// The carry the merge makes of a step slot whose statement digest is `step_digest`, with the claim registered for
 /// it: kind 3, the step's fields, the step's terms (cells 20-21), the step's digest as its proof, the claim id, owing
-/// nothing (its one proof closes the facts), the history root with this position written, and cells 36-37 zero.
+/// nothing (its one proof closes the facts), the history root with this position written, and the step's cells 36-37
+/// (the genesis root of the vault it creates, else zero).
 pub fn carry(step: &Slot, step_digest: &D32, owed: &Owed, claim: &Claim, siblings: &[D32]) -> Slot {
     let mut out = *step;
     out[0] = F128::from(3u128);
@@ -759,8 +760,6 @@ pub fn carry(step: &Slot, step_digest: &D32, owed: &Owed, claim: &Claim, sibling
     out[30..32].copy_from_slice(&cells(&claim.entry_digest));
     out[32..34].copy_from_slice(&[F128::from(0u128); 2]);
     out[34..36].copy_from_slice(&cells(&carry_history(step, claim, siblings)));
-    // Cells 36-37: unused (zero) since the carry holds no EK keys.
-    out[36..38].copy_from_slice(&[F128::from(0u128); 2]);
     out
 }
 

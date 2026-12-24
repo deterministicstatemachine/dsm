@@ -736,8 +736,10 @@ pub async fn published_record(
     )
 }
 
-/// What the step at `position` stands on, included with its carry `record`: this device's claim one position before and, where
-/// the step stands on what a trade there paid, the finalization this device kept of the trade at each vault's cell.
+/// What the step at `position` stands on, included with its carry `record`: this device's claim one position before and,
+/// where the step stands on what a trade there paid, what shows that trade: the finalization this device kept of it at
+/// each vault's cell, the step its proof states, and each vault's creation with its finalization, as this device
+/// accepted the vault.
 /// `None` at the register's first position.
 async fn stands_on(
     set: &crate::sdk::storage_set::StorageSet,
@@ -755,8 +757,9 @@ async fn stands_on(
     let claim = parent_claim(set, genesis, device, before, stated.claim_prev).await?;
     let trade = dsm::sofi::exercise::trade_of_claim(&claim)
         .filter(|(precommit, _)| *precommit.realize_root() == stated.root_prev);
-    let mut finalization = Vec::new();
+    let mut shown = None;
     if let Some((precommit, fulfillment)) = trade {
+        let mut finalization = Vec::new();
         for leg in precommit.legs() {
             let attempt = fulfillment
                 .attempts()
@@ -778,11 +781,60 @@ async fn stands_on(
                 ))?;
             finalization.push(kept);
         }
+        let own = store::at(&store::Files::of_this_device()?, |s| s.carry_at(before))?.ok_or(
+            format!("this device kept no carry of its trade at {before}"),
+        )?;
+        let step = engine::statement(&engine::decode_node(&own)?)
+            .map(|stated| econ_aggregation::resolved_step(&stated))
+            .ok_or("the trade's carry states nothing")?;
+        let creations = precommit
+            .legs()
+            .iter()
+            .map(|leg| created_vault(set, &leg.vault_id))
+            .collect::<Result<Vec<_>, String>>()?;
+        shown = Some(dsm::economic::payer_carry::StandsOnTrade {
+            finalization,
+            creations: dsm::economic::payer_carry::in_proven_order(&step, creations).ok_or(
+                format!("the trade at {before} was proven over other creations of its vaults"),
+            )?,
+            step,
+        });
     }
     Ok(Some(dsm::economic::payer_carry::StandsOn {
         claim,
-        finalization,
+        trade: shown,
     }))
+}
+
+/// The creation of vault `vault_id` and the finalization made for it, as this device kept them when it accepted the
+/// vault. A device that kept none (a restored one) accepts the vault first, as any trader does.
+pub(crate) fn created_vault(
+    set: &crate::sdk::storage_set::StorageSet,
+    vault_id: &D32,
+) -> Result<dsm::economic::payer_carry::CreatedVault, String> {
+    let reads = crate::sdk::sofi_reads::VerifierContext::new(set, None, None)
+        .map_err(|e| format!("SoFi reads: {e}"))?;
+    let genesis = match reads
+        .verifier()
+        .vault_genesis(vault_id)
+        .map_err(|e| format!("the vault's creation: {e:?}"))?
+    {
+        dsm::sofi::resolve::VaultGenesis::Accepted(genesis) => genesis,
+        dsm::sofi::resolve::VaultGenesis::NotPublished => {
+            return Err("the vault's genesis is not published".into())
+        }
+        dsm::sofi::resolve::VaultGenesis::OwnerUnresolved(why)
+        | dsm::sofi::resolve::VaultGenesis::Refused(why) => {
+            return Err(format!("the vault's creation: {why}"))
+        }
+    };
+    let kept = crate::storage::client_db::sofi_vault_genesis::kept(vault_id)
+        .map_err(|e| format!("the vault's creation: {e}"))?
+        .ok_or("this device kept nothing of the vault's creation")?;
+    Ok(dsm::economic::payer_carry::CreatedVault {
+        creation: *genesis.creation(),
+        finalization: kept.finalization,
+    })
 }
 
 /// The exact bytes of this device's claim at `before`, the one its next carry names by the entry digest `named`: as this device kept it when it was admitted, or, for the head a restore installed, as its own register holds
