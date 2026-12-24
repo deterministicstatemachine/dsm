@@ -1265,3 +1265,139 @@ async fn a_repeated_payments_vector_is_what_cores_checks_of_the_credits_read() {
         out.len()
     );
 }
+
+/// How many reserve-lineage bundles the storage nodes serve for the generation of `device`'s faucet claim at
+/// `position`.
+#[cfg(feature = "econ-proof")]
+async fn reserve_bundles_of_the_claim(device: &TestDevice, position: u64) -> usize {
+    use dsm::economic::credit::CreditSource;
+    device.enter();
+    let own = crate::sdk::econ_proof::job::own_admitted(position).expect("the admitted claim");
+    let generation = match own.witness().credit_sources.as_slice() {
+        [CreditSource::NativeReserveRelease(src)] => src.generation,
+        other => panic!("position {position} is a faucet claim: {other:?}"),
+    };
+    let set = crate::sdk::storage_set::canonical_set(crate::economic_fixtures::NETWORK)
+        .expect("canonical set");
+    crate::sdk::econ_proof::transport::reserve_candidates(&set, &set.id(), generation)
+        .await
+        .expect("the members answer")
+        .bundles
+        .len()
+}
+
+/// A WALLET CUT OFF WHILE IT PUBLISHES ITS FIRST PROOF CARRIES ON (found on a phone, 2026-12-24: the person left the
+/// wallet, Android cut its network, no member took the reserve's bundle, and the position was a FAIL for good). A
+/// claims from the faucet and every publish of that claim's job fails: the reserve's bundle first, then A's carry, its
+/// witness and its rows. The claim's carry is proven and kept all the same, each record is owed until a member takes
+/// it, the reserve's bundle is there for the next claimant, and A pays B from the claim.
+/// MUTATION CONTROL: `faucet` stopping where no member took the reserve's bundle records a FAIL at 1: red.
+#[cfg(feature = "econ-proof")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_wallet_cut_off_while_it_publishes_its_first_proof_carries_on() {
+    use crate::sdk::econ_proof::{job, store};
+    let p = Pair::boot(0, 0).await;
+    job::fail_publishes(4);
+    p.a.fund_admitted(100).await;
+    assert_eq!(carry_verdict(&p.a, 1).as_deref(), Some("PASS"));
+    let files = store::Files::of_this_device().expect("A's store");
+    let (_, _, reason) = store::at(&files, |s| s.last_row(1))
+        .expect("the store reads")
+        .expect("a row for the claim");
+    assert!(
+        reason.contains("the reserve at position") && reason.contains("the carry at position 1"),
+        "both were owed: {reason}"
+    );
+    assert_eq!(
+        store::at(&files, |s| s.owed()).expect("the store reads"),
+        Vec::new(),
+        "every record was taken"
+    );
+    assert_eq!(
+        reserve_bundles_of_the_claim(&p.a, 1).await,
+        1,
+        "the next claimant finds the reserve's bundle"
+    );
+
+    let sent = p.a.send(&p.b, 10).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    let synced = p.b.sync().await;
+    assert!(synced.success, "{:?}", synced.errors);
+    assert_eq!(p.b.era_balance(), 10, "B accepted A's first payment");
+}
+
+/// The job of `position` in the store of `files` ended, whatever its records still wait for.
+#[cfg(feature = "econ-proof")]
+async fn job_ended(files: &crate::sdk::econ_proof::store::Files, position: u64) {
+    let files = files.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::sdk::econ_proof::job::wait_unqueued(&files, position)
+    })
+    .await
+    .expect("the job ends");
+}
+
+/// STORAGE NOBODY COULD REACH IS NO VERDICT ON A POSITION. A's claim is admitted with no carry made, and the job
+/// proving it runs while every member is down: it is let go, with nothing recorded against the position. At the next
+/// sync with the members back the job is made again and passes. The wallet then ends owing its records, as one the
+/// system stops in the background: the next one publishes them at its first sync, and A pays B from the claim.
+/// MUTATION CONTROL: an unread reserve cell as a FAIL (`final_successor`) leaves the position failed for good: red.
+/// Without `job::publish_owed` the owed records stay owed after the restart: red.
+#[cfg(feature = "econ-proof")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn storage_nobody_could_reach_is_no_verdict_on_a_position() {
+    use crate::sdk::econ_proof::{job, resume_head, store};
+    let mut p = Pair::boot(0, 0).await;
+    p.a.makes_no_carries();
+    p.a.fund_admitted(100).await;
+    assert_eq!(carry_verdict(&p.a, 1), None, "no job ran for the claim");
+
+    // The job runs in a new process with every member down.
+    job::abandon_all();
+    job::read_no_more_than(1);
+    crate::sdk::final_reads::forget_everything();
+    let every: Vec<String> = p.nodes.nodes.iter().map(|n| n.member_id.clone()).collect();
+    p.nodes.take_down(&every).await;
+    p.a.enter();
+    resume_head(&p.a.router().core_sdk);
+    let files = store::Files::of_this_device().expect("A's store");
+    assert!(job::is_queued(&files, 1), "the head's job is made");
+    job_ended(&files, 1).await;
+    assert_eq!(
+        carry_verdict(&p.a, 1),
+        None,
+        "an outage says nothing of the position"
+    );
+
+    // The members are back, and take nothing the job publishes yet.
+    p.nodes.bring_up(&every).await;
+    p.a.enter();
+    job::fail_publishes(1_000);
+    resume_head(&p.a.router().core_sdk);
+    job_ended(&files, 1).await;
+    assert_eq!(carry_verdict(&p.a, 1).as_deref(), Some("PASS"));
+    assert_ne!(
+        store::at(&files, |s| s.owed()).expect("the store reads"),
+        Vec::new(),
+        "its records are owed"
+    );
+
+    // The process ends owing them; the next one publishes them.
+    job::abandon_all();
+    let synced = p.a.sync().await;
+    assert!(synced.success, "{:?}", synced.errors);
+    p.a.enter();
+    assert_eq!(
+        store::at(&files, |s| s.owed()).expect("the store reads"),
+        Vec::new(),
+        "every record was taken after the restart"
+    );
+    assert_eq!(reserve_bundles_of_the_claim(&p.a, 1).await, 1);
+    let sent = p.a.send(&p.b, 10).await;
+    assert!(sent.success, "{:?}", sent.error_message);
+    let synced = p.b.sync().await;
+    assert!(synced.success, "{:?}", synced.errors);
+    assert_eq!(p.b.era_balance(), 10, "B accepted A's first payment");
+}

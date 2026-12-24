@@ -36,8 +36,9 @@ pub struct Store {
 /// it and its index entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Owed {
+    /// This device's position, or a reserve bundle's generation.
     pub position: u64,
-    /// [`OWED_CARRY`], [`OWED_WITNESS`], [`OWED_OBJECTS`] or [`OWED_ROWS`].
+    /// [`OWED_CARRY`], [`OWED_WITNESS`], [`OWED_OBJECTS`], [`OWED_ROWS`] or [`OWED_RESERVE`].
     pub what: String,
     pub locator: [u8; 32],
     pub record: Vec<u8>,
@@ -52,6 +53,8 @@ pub const OWED_OBJECTS: &str = "objects";
 /// Owed head rows (`crate::sdk::head_rows::Sealed`, as `encode_sealed` records it), published under the head rows
 /// locator: every part, then the manifest naming them.
 pub const OWED_ROWS: &str = "rows";
+/// An owed reserve-lineage bundle (RC_g and the siblings of leaf g + 1), published under its generation's locator.
+pub const OWED_RESERVE: &str = "reserve";
 
 /// A device's store files: its database and its TSV.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]

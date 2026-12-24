@@ -56,7 +56,7 @@ pub(crate) async fn parent_published(
     let Some((_, node)) = store::at(&files, |s| s.carry_of(q))? else {
         let row = match store::at(&files, |s| s.last_row(q))? {
             Some((role, verdict, reason)) => format!("its row: {role} {verdict} {reason}"),
-            None => "no job made it".into(),
+            None => "no job came to a verdict on it".into(),
         };
         return Err(format!(
             "no carry at position {q} ({row}): the claim at {position} waits for it"

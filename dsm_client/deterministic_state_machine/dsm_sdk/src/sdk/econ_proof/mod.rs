@@ -13,7 +13,9 @@
 //!   accepted it (`crate::sdk::payer_carries::accepted`), else read under the payer's locator and bound to the debit
 //!   Core accepted ([`bind`]). Nothing is kept or published until Core admits the position ([`admitted`]) with the
 //!   claim and root proven. Each device checks its own carry against its native post-state.
-//! - A missing, late, invalid or unbound carry is a FAIL row, never a fallback ([`store`]).
+//! - A carry that does not prove or bind is a FAIL row, never a fallback ([`store`]). What the storage nodes did not give
+//!   yet (a payer's record, a reserve cell) is no verdict: the job is let go and made again at the next sync, or before
+//!   the next claim ([`gate`]).
 //! - What each proof cost, what was read on each path and at which positions ([`meter`]), goes to the rows; times come
 //!   from the log's own stamps on the host (`scripts/econ_bench.py`), as no clock is read here.
 //! - A faucet claim's carry rests on RC_g, the reserve-lineage carry of its release: built from the newest reserve
@@ -231,9 +233,9 @@ pub(crate) fn resume_at(core: &crate::sdk::core_sdk::CoreSDK, position: u64) {
     }
 }
 
-/// At start, and on each sync: the admitted head's job, when the store holds no carry of it and no job ran for it
-/// ([`resume_at`]). One job per position, never a retry. With the carry held, the prover is only started
-/// ([`job::start`]).
+/// At start, and on each sync: the admitted head's job, when no job came to a verdict on it ([`resume_at`]): none ran,
+/// one was let go, or the process ended before one finished. A position with a verdict is never worked on again. With
+/// the carry held, the prover is started and publishes what the store still owes ([`job::publish_owed`]).
 pub(crate) fn resume_head(core: &crate::sdk::core_sdk::CoreSDK) {
     let head = match crate::storage::client_db::economic_lineage::get_admitted() {
         Ok(Some(head)) => head.economic_position(),
@@ -251,7 +253,11 @@ pub(crate) fn resume_head(core: &crate::sdk::core_sdk::CoreSDK) {
     };
     match store::at(&files, |s| s.carry_of(head)) {
         Ok(Some(_)) => {
-            if let Err(why) = job::start(&files) {
+            // Kept, and the process ended before its records were published: they go out with the job made again.
+            if no_job_because(&files, head).is_none() {
+                return resume_at(core, head);
+            }
+            if let Err(why) = publish_owed(&files) {
                 log::error!("[econ-proof] the prover was not started: {why}");
             }
         }
@@ -264,6 +270,17 @@ pub(crate) fn resume_head(core: &crate::sdk::core_sdk::CoreSDK) {
         },
         Err(why) => log::error!("[econ-proof] the store, at the head {head}: {why}"),
     }
+}
+
+/// The prover of `files` started, and what the store owes published on it ([`job::publish_owed`]).
+fn publish_owed(files: &store::Files) -> Result<(), String> {
+    let network = crate::sdk::economic_admission_flow::committed_network_id()
+        .map_err(|e| format!("the network: {e}"))?;
+    let set = crate::sdk::storage_set::canonical_set(&network)
+        .map_err(|e| format!("the register set: {e}"))?;
+    let runtime =
+        tokio::runtime::Handle::try_current().map_err(|e| format!("outside the runtime: {e}"))?;
+    job::publish_owed(files, set, runtime)
 }
 
 /// Whether `position` of this device is a step a carry is proven of (a successor step, or a resolved SoFi position):
