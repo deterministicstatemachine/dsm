@@ -64,6 +64,10 @@ async fn an_open_wallet_with_nothing_to_do_only_holds_its_waits() {
     p.b.enter();
     put_app(Screen::Shown);
     p.release_background_poller();
+    // A backup loop an earlier test of this binary left running would be kept
+    // by the start below, with that test's trades still to wait out
+    // (`AFTER_AN_OPERATION`): the wallet watched here starts its own.
+    wallet_backup_flow::stop_for_test();
     let started = p.b.invoke("inbox.startPoller", &()).await;
     assert!(started.success, "{:?}", started.error_message);
 
