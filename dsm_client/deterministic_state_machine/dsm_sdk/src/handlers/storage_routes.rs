@@ -1520,11 +1520,10 @@ impl AppRouterImpl {
                     }
                     continue;
                 }
-                // The history shows the credit from here, as the balance does,
+                // The history shows the transfer from here, as the balance does,
                 // and not only once this device's own admission is finished
-                // below (2026-12-25: an account's receiving screen, which reads
-                // the history, showed goods 6 s after they were credited). A row
-                // that could not be stored is stored before the release.
+                // below. A row that could not be stored is stored before the
+                // release.
                 if let Err(e) =
                     ensure_received_history(&self.wallet, &v, &sender_b32, &self_device_b32)
                 {
