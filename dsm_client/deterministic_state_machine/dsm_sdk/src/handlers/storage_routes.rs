@@ -1520,6 +1520,15 @@ impl AppRouterImpl {
                     }
                     continue;
                 }
+                // The history shows the transfer from here, as the balance does,
+                // and not only once this device's own admission is finished
+                // below. A row that could not be stored is stored before the
+                // release.
+                if let Err(e) =
+                    ensure_received_history(&self.wallet, &v, &sender_b32, &self_device_b32)
+                {
+                    failures.push(format!("split transfer {name} history: {e}"));
+                }
                 // ── FINISH the admission (3.5b PR4): publish → register →
                 // validate → admit. Runs with the relationship lock still held
                 // but needs no lock semantics of its own; the terminal admission
@@ -1561,7 +1570,8 @@ impl AppRouterImpl {
             }
 
             // ACCEPTED — in this pass or an earlier one. The history row, from
-            // the verified operation, before anything is released.
+            // the verified operation, before anything is released: already there
+            // unless an earlier pass stopped before it.
             if let Err(e) = ensure_received_history(&self.wallet, &v, &sender_b32, &self_device_b32)
             {
                 failures.push(format!("split transfer {name} history: {e}"));
