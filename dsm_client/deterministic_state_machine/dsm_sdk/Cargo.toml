@@ -70,7 +70,7 @@ econ_isa = { package = "isa", path = "../../../research/leanvm_econ/crates/isa",
 econ_verifier = { package = "verifier", path = "../../../research/leanvm_econ/crates/verifier", optional = true }
 
 # JNI for Android integration
-jni = { version = "0.21", optional = true }
+jni = { version = "0.22", optional = true }
 
 
 # Protobuf support
