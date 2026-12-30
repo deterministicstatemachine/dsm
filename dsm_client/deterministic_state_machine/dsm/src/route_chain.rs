@@ -982,7 +982,7 @@ pub struct CellEvidence {
 /// is open, or one recognized object holds it with a chain that has gone as
 /// far as `state`. `object` is what the caller's recognizer made of the value
 /// and `id` the recognizer's name for it, whose meaning is the recognizer's
-/// (an entry digest at a root cell, `E` at an attempt cell). `value` is the
+/// (an entry digest at a root cell, the fulfillment id at an attempt cell). `value` is the
 /// exact bytes of the leader link: whoever carries what holds the cell
 /// carries these, never bytes found again by `id`.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -1314,7 +1314,7 @@ mod tests {
     ) -> Established {
         let e = *p.external_commitment();
         let held_by = match shape {
-            Shape::Realized | Shape::Invalid => e,
+            Shape::Realized | Shape::Invalid => derive::fulfillment_id(f),
             Shape::Void => d(0x0E),
         };
         let legs = p

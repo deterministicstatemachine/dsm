@@ -1452,7 +1452,7 @@ async fn a_payment_from_a_trade_that_never_landed_is_never_accepted() {
     refused_as_a_trade_that_never_landed(paid_from_a_trade_that_never_landed().await);
 }
 
-fn refused_as_a_trade_that_never_landed(answered: Result<(), String>) {
+pub(super) fn refused_as_a_trade_that_never_landed(answered: Result<(), String>) {
     match answered {
         Err(why) => assert!(
             why.contains("no finalization of that trade at its vaults' cells is included"),
@@ -1464,6 +1464,161 @@ fn refused_as_a_trade_that_never_landed(answered: Result<(), String>) {
     }
 }
 
+/// A trade B's software states Realized whatever its vaults' cells took.
+pub(super) struct StatedRealized {
+    /// B's position of the trade.
+    pub(super) q: u64,
+    pub(super) exercise: dsm::sofi::exercise::RecognizedExercise,
+    /// What `K_root(q)` holds.
+    pub(super) claim: Vec<u8>,
+    /// The trade's result over B's leaves before it.
+    pub(super) posts: Vec<([u8; 32], Option<dsm::economic::state::EconomicLeafState>)>,
+    pub(super) tree: dsm::economic::tree::EconomicSmt,
+    pub(super) pre_state: crate::sdk::economic_admission_flow::AdmittedPreState,
+    pub(super) siblings: Vec<[u8; 32]>,
+    pub(super) held_before: u64,
+    /// What B's records include of the trade's landing, one record each.
+    pub(super) finalizations: Vec<Vec<Vec<dsm::route_chain::ChainSlot>>>,
+}
+
+/// What `c` answers to the payment `b` makes from `lie`: `b` publishes the
+/// proof the trade's own exercise carries and pays `c` everything the trade
+/// would have given it.
+pub(super) async fn paid_from_a_trade_stated_realized(
+    b: &TestDevice,
+    c: &TestDevice,
+    tkn: [u8; 32],
+    lie: StatedRealized,
+) -> Result<(), String> {
+    use super::node_e2e_tests as market;
+    use crate::sdk::econ_proof::{bind, engine, history, transport};
+    let set = crate::sdk::storage_set::canonical_set(NETWORK).expect("canonical set");
+    let (q, posts, siblings) = (lie.q, lie.posts, lie.siblings);
+    let (mut tree, mut pre_state) = (lie.tree, lie.pre_state);
+
+    // The trade's result, as if it had landed.
+    for (key, post) in posts {
+        let value = match &post {
+            Some(leaf) => leaf.leaf_value().expect("a leaf value"),
+            None => dsm::economic::tree::ABSENT_LEAF,
+        };
+        tree.insert(key, value);
+        if let Some(dsm::economic::state::EconomicLeafState::Balance(b)) = post {
+            pre_state.balances.insert(b.policy_commit, b.amount);
+        }
+    }
+    assert_eq!(tree.root(), *lie.exercise.precommit().realize_root());
+    let received = pre_state.balances[&tkn] - lie.held_before;
+    assert!(received > 0, "the trade would have paid B");
+    let carry = lie
+        .exercise
+        .realized_carry()
+        .expect("the trade's own proof");
+    transport::publish(
+        &set,
+        &transport::locator(&b.genesis, &b.device_id, q),
+        &carry,
+    )
+    .await
+    .expect("published");
+
+    // B pays C from it.
+    b.enter();
+    let parent = bind::decode_carry(&carry).expect("a carry").0;
+    let stated = engine::statement(&parent).expect("a statement");
+    pre_state.economic_position = stated.position + 1;
+    let transfer = signed_token_transfer(b, c, tkn, "TKN", received);
+    let step_state = chain_state(b, c, &transfer, 0x61);
+    let (embedded_parent, tip) = (step_state.embedded_parent, step_state.compute_chain_tip());
+    let over = StatedParent {
+        tree,
+        pre_state,
+        parent_claim: dsm::storage_cell::entry_digest(&lie.claim),
+    };
+    let paid = step_over(b, over, step_state, &transfer).await;
+    let siblings = history::next(&siblings, &history::entry_of(&stated)).expect("history");
+    let mut rec = engine::Recorder::new("unlanded".into());
+    let proven = tokio::task::block_in_place(|| {
+        engine::prove_payment(&paid.objects, &parent, &siblings, &mut rec)
+    })
+    .expect("a proof over the trade's own");
+    let record = bind::encode_carry(&proven).expect("a record");
+    let creations: Vec<_> = lie
+        .exercise
+        .precommit()
+        .legs()
+        .iter()
+        .map(|leg| {
+            crate::sdk::econ_proof::job::created_vault(&set, &leg.vault_id)
+                .expect("the vault's creation, as B accepted it")
+        })
+        .collect();
+    let creations = dsm::economic::payer_carry::in_proven_order(
+        &econ_aggregation::resolved_step(&stated),
+        creations,
+    )
+    .expect("the creations its proof was made over");
+    for finalization in lie.finalizations {
+        let on = dsm::economic::payer_carry::StandsOn {
+            claim: lie.claim.clone(),
+            trade: Some(dsm::economic::payer_carry::StandsOnTrade {
+                finalization,
+                step: econ_aggregation::resolved_step(&stated),
+                creations: creations.clone(),
+            }),
+        };
+        transport::publish(
+            &set,
+            &transport::locator(&b.genesis, &b.device_id, paid.position),
+            &on.included_in(&record),
+        )
+        .await
+        .expect("published");
+    }
+
+    // C's whole acceptance of the transfer, as its sync runs it.
+    use crate::sdk::economic_admission_flow::{
+        prevalidate_incoming_transfer_admission, IncomingTransfer,
+    };
+    market::adopt(c, &tkn).await;
+    let receipt = dsm::types::receipt_types::StitchedReceiptV2::new(
+        b.genesis,
+        b.device_id,
+        c.device_id,
+        embedded_parent,
+        tip,
+        [0x51; 32],
+        [0x52; 32],
+        [0x61; 32],
+        Vec::new(),
+        Vec::new(),
+    )
+    .to_full_protobuf()
+    .expect("the receipt encodes");
+    let Operation::Transfer { signature, .. } = &transfer else {
+        panic!("a transfer")
+    };
+    c.enter();
+    let whole = prevalidate_incoming_transfer_admission(
+        &c.router().core_sdk,
+        &b.genesis,
+        &b.device_id,
+        &b.ak_pk,
+        &IncomingTransfer {
+            canonical_operation_bytes: &transfer.with_cleared_signature().to_bytes(),
+            signature,
+            hint: crate::storage::client_db::recipient_staging::LocatorHint {
+                economic_position: paid.position,
+                debit_mutation_index: paid.debit_mutation_index,
+            },
+            evidence_bytes: &receipt,
+        },
+        &c.rel_key_with(b),
+    )
+    .await;
+    whole.map(|_| ()).map_err(|why| why.to_string())
+}
+
 /// What C answers to B's payment. B signs a genuine trade with A's vault,
 /// correct in every amount, whose pair is final at B's register; A's trade
 /// takes the vault's cell, so B's position is Void. Modified software states it
@@ -1473,7 +1628,7 @@ fn refused_as_a_trade_that_never_landed(answered: Result<(), String>) {
 /// first no finalization and then the one the vault's cell gave A's.
 async fn paid_from_a_trade_that_never_landed() -> Result<(), String> {
     use super::node_e2e_tests as market;
-    use crate::sdk::econ_proof::{bind, engine, history, store, transport};
+    use crate::sdk::econ_proof::{history, store};
 
     let p = Pair::boot(500, 200).await;
     let mut c = TestDevice::create("C", 0x0C);
@@ -1541,7 +1696,7 @@ async fn paid_from_a_trade_that_never_landed() -> Result<(), String> {
     p.b.enter();
     let core = p.b.router().core_sdk.clone();
     let validated = validated_root_or_activate(&core).expect("B's admitted root");
-    let (mut tree, mut pre_state) = producer_tree_and_pre_state(&validated).expect("B's tree");
+    let (tree, pre_state) = producer_tree_and_pre_state(&validated).expect("B's tree");
     let files = store::Files::of_this_device().expect("B's prover store");
     let siblings = history::from_bytes(
         &store::at(&files, |s| s.history_for(q))
@@ -1570,111 +1725,25 @@ async fn paid_from_a_trade_that_never_landed() -> Result<(), String> {
         "B received nothing"
     );
 
-    // The trade's result, as if it had landed.
-    for (key, post) in posts {
-        let value = match &post {
-            Some(leaf) => leaf.leaf_value().expect("a leaf value"),
-            None => dsm::economic::tree::ABSENT_LEAF,
-        };
-        tree.insert(key, value);
-        if let Some(dsm::economic::state::EconomicLeafState::Balance(b)) = post {
-            pre_state.balances.insert(b.policy_commit, b.amount);
-        }
-    }
-    assert_eq!(tree.root(), *exercise.precommit().realize_root());
-    let received = pre_state.balances[&m.tkn] - held_before;
-    assert!(received > 0, "the trade would have paid B");
-    let carry = exercise.realized_carry().expect("the trade's own proof");
-    transport::publish(
-        &set,
-        &transport::locator(&p.b.genesis, &p.b.device_id, q),
-        &carry,
-    )
-    .await
-    .expect("published");
-
-    // B pays C from it.
     p.b.enter();
     let of_the_winner = crate::storage::client_db::completion_proofs::slots_at(key.routed())
         .expect("read")
         .expect("B's own wallet keeps what holds the vault's cell");
-    let parent = bind::decode_carry(&carry).expect("a carry").0;
-    let stated = engine::statement(&parent).expect("a statement");
-    pre_state.economic_position = stated.position + 1;
-    let transfer = signed_token_transfer(&p.b, &c, m.tkn, "TKN", received);
-    let step_state = chain_state(&p.b, &c, &transfer, 0x61);
-    let (embedded_parent, tip) = (step_state.embedded_parent, step_state.compute_chain_tip());
-    let over = StatedParent {
-        tree,
-        pre_state,
-        parent_claim: dsm::storage_cell::entry_digest(&pending.claim),
-    };
-    let paid = step_over(&p.b, over, step_state, &transfer).await;
-    let siblings = history::next(&siblings, &history::entry_of(&stated)).expect("history");
-    let mut rec = engine::Recorder::new("unlanded".into());
-    let proven = tokio::task::block_in_place(|| {
-        engine::prove_payment(&paid.objects, &parent, &siblings, &mut rec)
-    })
-    .expect("a proof over the trade's own");
-    let record = bind::encode_carry(&proven).expect("a record");
-    let vault = crate::sdk::econ_proof::job::created_vault(&set, &m.vault_id)
-        .expect("the vault's creation, as B accepted it");
-    for finalization in [Vec::new(), vec![of_the_winner]] {
-        let on = dsm::economic::payer_carry::StandsOn {
-            claim: pending.claim.clone(),
-            trade: Some(dsm::economic::payer_carry::StandsOnTrade {
-                finalization,
-                step: econ_aggregation::resolved_step(&stated),
-                creations: vec![vault.clone()],
-            }),
-        };
-        transport::publish(
-            &set,
-            &transport::locator(&p.b.genesis, &p.b.device_id, paid.position),
-            &on.included_in(&record),
-        )
-        .await
-        .expect("published");
-    }
-
-    // C's whole acceptance of the transfer, as its sync runs it.
-    use crate::sdk::economic_admission_flow::{
-        prevalidate_incoming_transfer_admission, IncomingTransfer,
-    };
-    market::adopt(&c, &m.tkn).await;
-    let receipt = dsm::types::receipt_types::StitchedReceiptV2::new(
-        p.b.genesis,
-        p.b.device_id,
-        c.device_id,
-        embedded_parent,
-        tip,
-        [0x51; 32],
-        [0x52; 32],
-        [0x61; 32],
-        Vec::new(),
-        Vec::new(),
-    )
-    .to_full_protobuf()
-    .expect("the receipt encodes");
-    let Operation::Transfer { signature, .. } = &transfer else {
-        panic!("a transfer")
-    };
-    c.enter();
-    let whole = prevalidate_incoming_transfer_admission(
-        &c.router().core_sdk,
-        &p.b.genesis,
-        &p.b.device_id,
-        &p.b.ak_pk,
-        &IncomingTransfer {
-            canonical_operation_bytes: &transfer.with_cleared_signature().to_bytes(),
-            signature,
-            hint: crate::storage::client_db::recipient_staging::LocatorHint {
-                economic_position: paid.position,
-                debit_mutation_index: paid.debit_mutation_index,
-            },
-            evidence_bytes: &receipt,
+    let answered = paid_from_a_trade_stated_realized(
+        &p.b,
+        &c,
+        m.tkn,
+        StatedRealized {
+            q,
+            exercise,
+            claim: pending.claim,
+            posts,
+            tree,
+            pre_state,
+            siblings,
+            held_before,
+            finalizations: vec![Vec::new(), vec![of_the_winner]],
         },
-        &c.rel_key_with(&p.b),
     )
     .await;
     // Where every unit of the token is.
@@ -1688,8 +1757,8 @@ async fn paid_from_a_trade_that_never_landed() -> Result<(), String> {
         .expect("the vault at its head");
     let (a_holds, b_holds) = (market::balance(&p.a, &m.tkn), market::balance(&p.b, &m.tkn));
     println!(
-        "UNITS A={a_holds} B={b_holds} vault=({}, {}) credited to C={received}",
+        "UNITS A={a_holds} B={b_holds} vault=({}, {}) ",
         vault.state.reserve_a, vault.state.reserve_b
     );
-    whole.map(|_| ()).map_err(|why| why.to_string())
+    answered
 }

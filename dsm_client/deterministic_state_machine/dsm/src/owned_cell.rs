@@ -114,8 +114,8 @@ pub enum CellOwnership {
     /// A DLV's header cell `K_hdr(v, R_0)`: a write is kept only when its
     /// value is a route entry for this cell carrying an exercise that
     /// recognizes, with a record of the vault whose chain starts at `R_0`;
-    /// and at the leader, only when that record's proof extends the proof of
-    /// the leader's last entry ([`admit_cell_append`]).
+    /// and only when that record's proof extends the proof of the member's
+    /// last entry there ([`admit_cell_append`]).
     VaultHeader,
 }
 
@@ -515,7 +515,7 @@ pub fn admit_cell_write(
 
 /// The check a member runs as it appends `value` at `key` in `namespace`,
 /// holding the cell's lock, with `last`, the value it holds last at the key
-/// (`None` for none): the order a DLV's header keeps at its leader
+/// (`None` for none): the order a DLV's header keeps
 /// ([`crate::sofi::exercise::header_extends`]). Every other cell keeps its
 /// values in arrival order and checks nothing here. Run after
 /// [`admit_cell_write`] admitted `value`.
@@ -535,7 +535,6 @@ pub fn admit_cell_append(
     crate::sofi::exercise::header_extends(
         &entry.value,
         key,
-        entry.position,
         last.as_ref().map(|l| l.value.as_slice()),
     )
     .map_err(|why| CellWriteRefusal::ExerciseNotAuthorized(why.to_string()))

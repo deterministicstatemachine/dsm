@@ -314,31 +314,32 @@ pub struct LegFacts {
     pub(crate) parent: ParentStatus,
     /// `∀ b < a_j. Skipped(K^(b))`.
     pub(crate) attempt_live: bool,
-    /// The named parent was consumed by some `X ≠ E`. A parent that really
+    /// The named parent was consumed by a trade of another fulfillment. A parent that really
     /// was canonical and was then taken is THIS, never orphaning.
     pub(crate) parent_consumed_elsewhere: bool,
 }
 
 impl LegFacts {
-    /// The leg's cell holds exactly `e`, finally.
+    /// The leg's cell holds exactly the fulfillment `f`, finally.
     ///
-    /// The commitment is the ROUTE's, never the leg's: one operation is bound
-    /// to one `E`, and every required leg must be final on that same one. A
-    /// per-leg commitment would let a "route" be assembled out of legs that
-    /// each finalized a different operation.
-    pub fn final_on(&self, e: &[u8; 32]) -> bool {
+    /// The fulfillment is the ROUTE's, never the leg's: every required leg
+    /// must be final on that same one (SoFi Amendment S51). A per-leg name
+    /// would let a "route" be assembled out of legs that each finalized a
+    /// different operation, and the settlement `E` is one name for every
+    /// fulfillment of one `P`.
+    pub fn final_on(&self, f: &[u8; 32]) -> bool {
         self.cell
             == CellFact::Held {
-                id: *e,
+                id: *f,
                 state: ChainState::Final,
             }
     }
 
-    /// Some OTHER operation's commitment holds this key's leader link, final or
+    /// Some OTHER fulfillment holds this key's leader link, final or
     /// not. Either way this operation can never be final at the key: at most
     /// one value has a valid leader link at a cell (storage spec §9).
-    pub fn final_on_other(&self, e: &[u8; 32]) -> bool {
-        matches!(self.cell, CellFact::Held { id, .. } if id != *e)
+    pub fn final_on_other(&self, f: &[u8; 32]) -> bool {
+        matches!(self.cell, CellFact::Held { id, .. } if id != *f)
     }
 }
 
@@ -382,9 +383,9 @@ impl VerdictFact {
 /// could state one would be stating the verdict.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteFacts<'legs> {
-    /// `E` — the ONE external commitment this operation is bound to. Every
-    /// required leg must be final on exactly this value.
-    pub(crate) external_commitment: [u8; 32],
+    /// `FulfillmentId(F)`, the ONE fulfillment this route is of. Every
+    /// required leg must be final on exactly this one (SoFi Amendment S51).
+    pub(crate) fulfillment_id: [u8; 32],
     /// Where `F` stands at its position pair (R10, SoFi Amendments S14 and
     /// S20): `Registered` is `FulfillmentRegistered(q, F)`, the exercise
     /// boundary. `Lost` is the fact behind the skip
@@ -419,7 +420,7 @@ pub struct RouteFacts<'legs> {
 /// needs them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GroundRouteFacts<'legs> {
-    pub(crate) external_commitment: [u8; 32],
+    pub(crate) fulfillment_id: [u8; 32],
     pub(crate) pair: PairStanding,
     /// The trader parent, when it was read: only the skip on it needs it.
     pub(crate) parent: Option<ParentPosition>,
@@ -436,11 +437,11 @@ impl RouteFacts<'_> {
     }
 
     /// A reserved key of this fulfillment was reached first, or is final, on another
-    /// commitment.
+    /// fulfillment, one of the same settlement included.
     fn a_reserved_key_is_lost(&self) -> bool {
         self.legs
             .iter()
-            .any(|l| l.final_on_other(&self.external_commitment))
+            .any(|l| l.final_on_other(&self.fulfillment_id))
     }
 
     fn a_parent_is_lost(&self) -> bool {
@@ -492,7 +493,7 @@ pub fn trader_parent_impossible(parent: &ParentPosition, parent_pre_root: &[u8; 
 
 /// `ConsumedRoute(F, E)` (Section 23.2): registered, conforming, statically
 /// valid, built on the branch the parent actually took, and every required
-/// leg finally consumed its exact canonical parent on this `E` at a live
+/// leg finally consumed its exact canonical parent on this `F` at a live
 /// attempt. A single-vault trade is the one-leg case. A Release also needs
 /// its verdict cell final on its outcome (SoFi Amendment S21).
 ///
@@ -510,7 +511,7 @@ pub fn consumed_route(facts: &RouteFacts<'_>) -> bool {
         && facts.legs.iter().all(|l| {
             l.parent == ParentStatus::Canonical
                 && l.attempt_live
-                && l.final_on(&facts.external_commitment)
+                && l.final_on(&facts.fulfillment_id)
         })
 }
 
@@ -524,7 +525,7 @@ pub enum ImpossibleArm {
     ValidationInvalid,
     /// (ii) a named parent is permanently orphaned.
     ParentOrphaned,
-    /// (iii′) a named parent was consumed by some `X ≠ E`, and the walk
+    /// (iii′) a named parent was consumed by another fulfillment, and the walk
     /// consumes a parent once.
     ParentConsumedElsewhere,
     /// (iv) `TraderParentImpossible(P)`: the trader parent is terminal on the
@@ -698,7 +699,7 @@ pub fn classify_attempt(
     facts: &RouteFacts<'_>,
     leg: &LegFacts,
 ) -> (AttemptClass, Option<SkipReason>) {
-    if leg.final_on(&facts.external_commitment) {
+    if leg.final_on(&facts.fulfillment_id) {
         // A final cell of an operation that cannot realize is stranded, never
         // a partial execution: nothing rolls back, because the cell was never
         // consumed as an economic execution on its own.
@@ -727,7 +728,7 @@ pub fn classify_attempt(
             );
         }
         // A final cell is a consumption only when the whole operation
-        // consumed: the same E across every required leg, validation Valid,
+        // consumed: the same F across every required leg, validation Valid,
         // the trader parent compatible. One final cell is not one executed
         // swap (F4), so a leg's own facts are not enough.
         if consumed_route(facts) {
@@ -770,19 +771,19 @@ pub enum RefutedInHand {
 /// hand: the answer [`classify_attempt`] gives whatever the other facts are.
 /// `FulfillmentImpossible` decides by its conformance arm, then by
 /// `RouteImpossible`'s first arm, before any other fact is read, and nothing
-/// consumes without both predicates Valid. So a cell final on `E` skips for
+/// consumes without both predicates Valid. So a cell final on `F` skips for
 /// that reason, and any other cell is unresolved.
 pub fn skip_in_hand(
     refuted: RefutedInHand,
     cell: &CellFact,
-    external_commitment: &[u8; 32],
+    fulfillment_id: &[u8; 32],
 ) -> (AttemptClass, Option<SkipReason>) {
-    let final_on_e = *cell
+    let final_here = *cell
         == CellFact::Held {
-            id: *external_commitment,
+            id: *fulfillment_id,
             state: ChainState::Final,
         };
-    if !final_on_e {
+    if !final_here {
         return (AttemptClass::Unresolved, None);
     }
     let reason = match refuted {
@@ -808,7 +809,7 @@ pub fn skip_without_evidence(
     ground: &GroundRouteFacts<'_>,
     leg: &LegFacts,
 ) -> (AttemptClass, Option<SkipReason>) {
-    if !leg.final_on(&ground.external_commitment) {
+    if !leg.final_on(&ground.fulfillment_id) {
         return (AttemptClass::Unresolved, None);
     }
     let reason = if ground.legs.iter().any(|l| l.parent_consumed_elsewhere) {
@@ -870,7 +871,7 @@ enum KeyKnown<'f> {
     RefutedInHand {
         refuted: RefutedInHand,
         cell: CellFact,
-        external_commitment: [u8; 32],
+        fulfillment_id: [u8; 32],
     },
 }
 
@@ -884,7 +885,7 @@ impl<'f> KeyFacts<'f> {
         facts: &'f super::facts::EstablishedFacts,
     ) -> Option<Self> {
         let exercise = read.exercise()?;
-        if *exercise.external_commitment() != *facts.external_commitment() {
+        if exercise.fulfillment_id() != *facts.fulfillment_id() {
             return None;
         }
         let leg = facts.leg_at(read.vault_id(), read.parent_root(), read.attempt())?;
@@ -905,7 +906,7 @@ impl<'f> KeyFacts<'f> {
         ground: &'f super::facts::GroundFacts,
     ) -> Option<Self> {
         let exercise = read.exercise()?;
-        if *exercise.external_commitment() != *ground.external_commitment() {
+        if exercise.fulfillment_id() != *ground.fulfillment_id() {
             return None;
         }
         let leg = ground.leg_at(read.vault_id(), read.parent_root(), read.attempt())?;
@@ -926,7 +927,7 @@ impl<'f> KeyFacts<'f> {
         refutation: &super::facts::InHandRefutation,
     ) -> Option<Self> {
         let exercise = read.exercise()?;
-        if *exercise.external_commitment() != *refutation.external_commitment() {
+        if exercise.fulfillment_id() != *refutation.fulfillment_id() {
             return None;
         }
         Some(Self {
@@ -936,7 +937,7 @@ impl<'f> KeyFacts<'f> {
             known: KeyKnown::RefutedInHand {
                 refuted: refutation.refuted(),
                 cell: read.fact(),
-                external_commitment: *exercise.external_commitment(),
+                fulfillment_id: exercise.fulfillment_id(),
             },
         })
     }
@@ -980,7 +981,7 @@ impl<'f> KeyFacts<'f> {
         attempt: u64,
         refuted: RefutedInHand,
         cell: CellFact,
-        external_commitment: [u8; 32],
+        fulfillment_id: [u8; 32],
     ) -> Self {
         Self {
             vault_id,
@@ -989,7 +990,7 @@ impl<'f> KeyFacts<'f> {
             known: KeyKnown::RefutedInHand {
                 refuted,
                 cell,
-                external_commitment,
+                fulfillment_id,
             },
         }
     }
@@ -1022,8 +1023,8 @@ impl AttemptWalk {
     }
 
     /// `AttemptLive(K^(attempt))` — every key before `attempt` skipped — and
-    /// whether the parent was consumed by an operation other than the one
-    /// bound to `e`, as this walk establishes them. `None` when the walk did
+    /// whether the parent was consumed by a fulfillment other than `e`, as
+    /// this walk establishes them. `None` when the walk did
     /// not start at the first key or did not reach `attempt`: not
     /// established, never assumed.
     pub(crate) fn liveness_of(&self, attempt: u64, e: &[u8; 32]) -> Option<(bool, bool)> {
@@ -1074,7 +1075,7 @@ where
             break WalkOutcome::Continue { cursor: attempt };
         }
         examined += 1;
-        let (class, e) = match keys(attempt) {
+        let (class, holder) = match keys(attempt) {
             Some(key)
                 if key.vault_id == *vault_id
                     && key.parent_root == *parent_root
@@ -1082,19 +1083,19 @@ where
             {
                 match key.known {
                     KeyKnown::Complete(facts, leg) => {
-                        (classify_attempt(&facts, &leg).0, facts.external_commitment)
+                        (classify_attempt(&facts, &leg).0, facts.fulfillment_id)
                     }
                     KeyKnown::Ground(ground, leg) => (
                         skip_without_evidence(&ground, &leg).0,
-                        ground.external_commitment,
+                        ground.fulfillment_id,
                     ),
                     KeyKnown::RefutedInHand {
                         refuted,
                         cell,
-                        external_commitment,
+                        fulfillment_id,
                     } => (
-                        skip_in_hand(refuted, &cell, &external_commitment).0,
-                        external_commitment,
+                        skip_in_hand(refuted, &cell, &fulfillment_id).0,
+                        fulfillment_id,
                     ),
                 }
             }
@@ -1102,7 +1103,7 @@ where
         };
         match class {
             AttemptClass::Consumed => {
-                consumed_by = Some(e);
+                consumed_by = Some(holder);
                 break WalkOutcome::Consumed { attempt };
             }
             AttemptClass::Unresolved => break WalkOutcome::Unresolved { attempt },
@@ -1127,6 +1128,7 @@ mod tests {
     use super::*;
     use crate::sofi::conformance::Validation::{Invalid, Valid};
 
+    /// The fulfillment whose route is resolved, and another one.
     const E: [u8; 32] = [0xE5; 32];
     const OTHER_E: [u8; 32] = [0x11; 32];
     const PRE: [u8; 32] = [0x99; 32];
@@ -1226,7 +1228,7 @@ mod tests {
     /// leg has consumed: the Realized baseline every case below perturbs.
     fn realized<'l>(legs: &'l [LegFacts]) -> RouteFacts<'l> {
         RouteFacts {
-            external_commitment: E,
+            fulfillment_id: E,
             pair: PairStanding::Registered,
             conformance: Valid,
             parent: HELD,
@@ -1760,7 +1762,7 @@ mod tests {
     /// The facts of `facts` that stand without validation evidence.
     fn ground_of<'l>(facts: &RouteFacts<'l>) -> GroundRouteFacts<'l> {
         GroundRouteFacts {
-            external_commitment: facts.external_commitment,
+            fulfillment_id: facts.fulfillment_id,
             pair: facts.pair,
             parent: Some(facts.parent),
             parent_pre_root: facts.parent_pre_root,
@@ -1787,7 +1789,7 @@ mod tests {
                     PRE,
                     0,
                     RouteFacts {
-                        external_commitment: OTHER_E,
+                        fulfillment_id: OTHER_E,
                         ..realized(&other)
                     },
                     other[0],
@@ -1994,7 +1996,7 @@ mod tests {
                         for storage_resolved in [false, true] {
                             let legs = [LegFacts { cell, ..good_leg() }];
                             let facts = RouteFacts {
-                                external_commitment: E,
+                                fulfillment_id: E,
                                 pair: PairStanding::Registered,
                                 conformance,
                                 parent,
@@ -2160,7 +2162,7 @@ mod tests {
                 PRE,
                 attempt,
                 RouteFacts {
-                    external_commitment: e,
+                    fulfillment_id: e,
                     pair: PairStanding::Registered,
                     conformance: Valid,
                     parent: HELD,
@@ -2213,7 +2215,7 @@ mod tests {
                 root,
                 attempt,
                 RouteFacts {
-                    external_commitment: OTHER_E,
+                    fulfillment_id: OTHER_E,
                     pair: PairStanding::Registered,
                     conformance: Valid,
                     parent: HELD,
@@ -2268,7 +2270,7 @@ mod tests {
                 PRE,
                 attempt,
                 RouteFacts {
-                    external_commitment: OTHER_E,
+                    fulfillment_id: OTHER_E,
                     pair: PairStanding::Registered,
                     conformance: Valid,
                     parent: HELD,
@@ -2340,7 +2342,7 @@ mod tests {
                         ParentPosition::ConditionalNoRoot,
                     ] {
                         out.push(RouteFacts {
-                            external_commitment: E,
+                            fulfillment_id: E,
                             pair,
                             conformance,
                             parent,
@@ -2526,7 +2528,7 @@ mod tests {
                 PRE,
                 attempt,
                 RouteFacts {
-                    external_commitment: OTHER_E,
+                    fulfillment_id: OTHER_E,
                     pair: PairStanding::Registered,
                     conformance: Valid,
                     parent: HELD,
@@ -2563,7 +2565,7 @@ mod tests {
             },
         ];
         let facts = RouteFacts { ..realized(&legs) };
-        assert_eq!(facts.external_commitment, E);
+        assert_eq!(facts.fulfillment_id, E);
         assert!(
             !consumed_route(&facts),
             "a leg final on another operation's E is not this route's consumption"
@@ -2869,7 +2871,7 @@ mod tests {
                                 let storage_resolved =
                                     route.iter().all(|l| l.final_on(&E) || l.final_on_other(&E));
                                 let facts = RouteFacts {
-                                    external_commitment: E,
+                                    fulfillment_id: E,
                                     pair,
                                     conformance,
                                     parent,

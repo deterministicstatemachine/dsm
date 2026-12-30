@@ -58,6 +58,10 @@ pub struct InHandRefutation {
 }
 
 impl InHandRefutation {
+    pub fn fulfillment_id(&self) -> &D32 {
+        &self.fulfillment_id
+    }
+
     pub fn external_commitment(&self) -> &D32 {
         &self.external_commitment
     }
@@ -264,7 +268,7 @@ pub struct GroundReads<'a> {
 /// and by nothing else.
 #[derive(Debug, Clone)]
 pub struct GroundFacts {
-    pub(crate) external_commitment: D32,
+    pub(crate) fulfillment_id: D32,
     pub(crate) pair: PairStanding,
     /// The trader parent, when it was read: `None` decides every skip that
     /// does not need it, and none that does.
@@ -280,13 +284,13 @@ pub struct GroundFacts {
 }
 
 impl GroundFacts {
-    pub fn external_commitment(&self) -> &D32 {
-        &self.external_commitment
+    pub fn fulfillment_id(&self) -> &D32 {
+        &self.fulfillment_id
     }
 
     pub(crate) fn route_ground(&self) -> GroundRouteFacts<'_> {
         GroundRouteFacts {
-            external_commitment: self.external_commitment,
+            fulfillment_id: self.fulfillment_id,
             pair: self.pair,
             parent: self.parent,
             parent_pre_root: self.parent_pre_root,
@@ -342,6 +346,10 @@ pub struct EstablishedFacts {
 }
 
 impl EstablishedFacts {
+    pub fn fulfillment_id(&self) -> &D32 {
+        &self.fulfillment_id
+    }
+
     pub fn external_commitment(&self) -> &D32 {
         &self.external_commitment
     }
@@ -356,7 +364,7 @@ impl EstablishedFacts {
 
     pub(crate) fn route_facts(&self) -> RouteFacts<'_> {
         RouteFacts {
-            external_commitment: self.external_commitment,
+            fulfillment_id: self.fulfillment_id,
             pair: self.pair,
             conformance: self.conformance,
             parent: self.parent,
@@ -412,7 +420,7 @@ impl Established {
         refutation: &InHandRefutation,
         registration: &RegistrationRead,
     ) -> Result<Self, NotEstablished> {
-        if refutation.external_commitment != *exercise.external_commitment() {
+        if refutation.fulfillment_id != exercise.fulfillment_id() {
             return Err(NotEstablished::NotThisExercise(
                 "the refutation is of another exercise",
             ));
@@ -473,17 +481,17 @@ fn held_claim_entry(exercise: &RecognizedExercise) -> Result<D32, NotEstablished
     Ok(crate::storage_cell::entry_digest(&held.encode()))
 }
 
-/// A reserved key permanently resolved for the route bound to `e`: final on
-/// anything, or its leader link held by another commitment, which no later
-/// value can take from it. A key held on `e` itself and not final is not
+/// A reserved key permanently resolved for the route of `f`: final on
+/// anything, or its leader link held by another fulfillment, which no later
+/// value can take from it. A key held on `f` itself and not final is not
 /// resolved yet.
-fn permanently_resolved(cell: &CellFact, e: &D32) -> bool {
+fn permanently_resolved(cell: &CellFact, f: &D32) -> bool {
     match cell {
         CellFact::Held {
             state: ChainState::Final,
             ..
         } => true,
-        CellFact::Held { id, .. } => id != e,
+        CellFact::Held { id, .. } => id != f,
         CellFact::Open => false,
     }
 }
@@ -509,7 +517,7 @@ pub fn establish(reads: &ExerciseReads<'_>) -> Result<EstablishedFacts, NotEstab
         legs: reads.legs,
         verdict: reads.verdict,
     })?;
-    let e = ground.external_commitment;
+    let f = ground.fulfillment_id;
 
     // FulfillmentConformance over the evidence, recomputed here (R7).
     if reads.conformance.precommit != *precommit
@@ -557,11 +565,11 @@ pub fn establish(reads: &ExerciseReads<'_>) -> Result<EstablishedFacts, NotEstab
         }
     }
     let storage_resolved = ground.pair == PairStanding::Registered
-        && legs.iter().all(|l| permanently_resolved(&l.cell, &e));
+        && legs.iter().all(|l| permanently_resolved(&l.cell, &f));
     Ok(EstablishedFacts {
-        fulfillment_id: derive::fulfillment_id(fulfillment),
+        fulfillment_id: f,
         claim_entry: held_claim_entry(exercise)?,
-        external_commitment: e,
+        external_commitment: *exercise.external_commitment(),
         pair: ground.pair,
         conformance,
         parent: ground.parent.ok_or(NotEstablished::ParentUnresolved {
@@ -638,7 +646,7 @@ pub fn establish_ground(reads: &GroundReads<'_>) -> Result<GroundFacts, NotEstab
         keys.push(key);
     }
     Ok(GroundFacts {
-        external_commitment: *exercise.external_commitment(),
+        fulfillment_id: exercise.fulfillment_id(),
         pair,
         parent,
         parent_pre_root: *precommit.void_root(),
@@ -692,7 +700,7 @@ pub fn establish_key_ground(reads: &KeyGroundReads<'_>) -> Result<GroundFacts, N
         ))?;
     let (facts, key) = leg_facts(exercise, leg, &reads.key)?;
     Ok(GroundFacts {
-        external_commitment: *exercise.external_commitment(),
+        fulfillment_id: exercise.fulfillment_id(),
         pair,
         parent,
         parent_pre_root: *precommit.void_root(),
@@ -748,7 +756,7 @@ fn leg_facts(
     read: &LegReads<'_>,
 ) -> Result<(LegFacts, (D32, D32, u64)), NotEstablished> {
     let fulfillment = &exercise.fulfillment().body;
-    let e = *exercise.external_commitment();
+    let f = exercise.fulfillment_id();
     let attempt = fulfillment
         .attempts()
         .iter()
@@ -802,7 +810,7 @@ fn leg_facts(
             Some(walk)
                 if *walk.vault_id() == leg.vault_id && *walk.parent_root() == leg.parent_root =>
             {
-                walk.liveness_of(attempt, &e).ok_or(not_live)?
+                walk.liveness_of(attempt, &f).ok_or(not_live)?
             }
             Some(..) | None => return Err(not_live),
         }
@@ -1108,7 +1116,7 @@ mod tests {
             facts.legs[0],
             LegFacts {
                 cell: CellFact::Held {
-                    id: *p.external_commitment(),
+                    id: derive::fulfillment_id(&r.exercise.fulfillment().body),
                     state: ChainState::Final
                 },
                 parent: ParentStatus::Canonical,
@@ -1667,7 +1675,7 @@ mod tests {
                     root,
                     0,
                     RouteFacts {
-                        external_commitment: OTHER_E,
+                        fulfillment_id: OTHER_E,
                         pair: PairStanding::Registered,
                         conformance: Validation::Valid,
                         parent: ParentPosition::SingleRoot {
@@ -1719,7 +1727,7 @@ mod tests {
         assert_eq!(position.refuted, RefutedInHand::Conformance);
 
         let other = InHandRefutation {
-            external_commitment: OTHER_E,
+            fulfillment_id: OTHER_E,
             ..refutation
         };
         assert!(matches!(
@@ -1759,7 +1767,7 @@ mod tests {
     /// trade's proof, of fewer legs than it has: they are no exercise, no member admits them at a
     /// leg's key, and a cell holding them reads open. Rebuilt from its
     /// published objects, where it carries no record, the operation is
-    /// refuted by its own bytes, and a key final on its `E` is skipped with
+    /// refuted by its own bytes, and a key final on its `F` is skipped with
     /// nothing read about it.
     #[test]
     fn a_route_past_the_beta_hop_cap_is_refuted_at_every_key_it_holds() {
@@ -1800,15 +1808,15 @@ mod tests {
         let rebuilt = recognize_rebuilt(&objects).expect("the route's objects rebuild");
         let refutation = refuted_in_hand(&rebuilt).expect("refuted by its own bytes");
         assert_eq!(refutation.refuted(), RefutedInHand::Route { legs: 3 });
-        let final_on_e = CellFact::Held {
-            id: *refutation.external_commitment(),
+        let final_on_it = CellFact::Held {
+            id: *refutation.fulfillment_id(),
             state: ChainState::Final,
         };
         assert_eq!(
             crate::sofi::resolution::skip_in_hand(
                 refutation.refuted(),
-                &final_on_e,
-                refutation.external_commitment()
+                &final_on_it,
+                refutation.fulfillment_id()
             ),
             (
                 AttemptClass::Skipped,
@@ -1820,5 +1828,111 @@ mod tests {
         // Two hops are run: the same fixture at the cap is not refuted.
         let (_, two) = reads(2, &[0, 0]);
         assert_eq!(refuted_in_hand(&two.exercise), None);
+    }
+
+    /// SoFi Amendment S51: a vault's key is held by the fulfillment its
+    /// exercise carries, never by the settlement. One trader signs two
+    /// fulfillments of one `P` over two vaults, `F0` at the keys (0, 0) and
+    /// `F1` at (0, 1), and gives its position to `F1`. `F0`'s exercise is final
+    /// at both first keys, so the first vault's state is open to another
+    /// trade: `F1` names that same first key, does not hold it, and is Void.
+    ///
+    /// MUTATION CONTROL: `RecognizedExercise::fulfillment_id` answering with
+    /// `E` makes `F1` Realized over a vault state another trade may consume.
+    #[test]
+    fn two_fulfillments_of_one_settlement_realize_once() {
+        let fx = swap_fixture_n(2);
+        let (first, second) = (build_exercise(&fx, &[0, 0]), build_exercise(&fx, &[0, 1]));
+        let (x0, x1) = (first.exercise.encode(), second.exercise.encode());
+        let f0 = recognize_exercise(&x0).expect("F0's exercise");
+        let f1 = recognize_exercise(&x1).expect("F1's exercise");
+        assert_eq!(f0.external_commitment(), f1.external_commitment());
+        assert_ne!(f0.fulfillment().body, f1.fulfillment().body);
+        let p = second.precommit.clone();
+        let (l0, l1) = (p.legs()[0], p.legs()[1]);
+        let registration = registration_read(
+            &p,
+            &second.fulfillment,
+            &f1.fulfillment().signature,
+            p.void_root(),
+            Some(held_claim(&p, &second.fulfillment)),
+        );
+        let chains: BTreeMap<D32, VaultChain> = p
+            .legs()
+            .iter()
+            .map(|l| (l.vault_id, chain_naming(&fx, &l.vault_id, l.parent_root)))
+            .collect();
+        let parent = Some(TraderAtParent::Held(held_parent(&p)));
+
+        // Each vault's walk skips its first key: the exercise there carries
+        // F0, whose position F1 took.
+        let mut reached = Vec::new();
+        for leg in [&l0, &l1] {
+            let cell = cell_read(&leg.vault_id, &leg.parent_root, 0, Some(&x0));
+            let ground = establish_key_ground(&KeyGroundReads {
+                exercise: cell.exercise().expect("F0's exercise holds the key"),
+                registration: &registration,
+                parent,
+                key: LegReads {
+                    cell: &cell,
+                    chain: chains.get(&leg.vault_id),
+                    walk: None,
+                    parent_state: None,
+                },
+                verdict: None,
+            })
+            .expect("the key's facts");
+            let at_key = ground
+                .leg_at(&leg.vault_id, &leg.parent_root, 0)
+                .expect("the leg at the key");
+            assert_eq!(
+                crate::sofi::resolution::skip_without_evidence(&ground.route_ground(), &at_key),
+                (
+                    AttemptClass::Skipped,
+                    Some(crate::sofi::resolution::SkipReason::RejectedFinalInadmissible)
+                )
+            );
+            reached.push((
+                cell.fact(),
+                walk(&leg.vault_id, &leg.parent_root, 0, 1, |attempt| {
+                    (attempt == 0)
+                        .then(|| KeyFacts::ground(&cell, &ground))
+                        .flatten()
+                }),
+            ));
+        }
+
+        // F1's own exercise is final at the second vault's key 1.
+        let cells = [
+            cell_read(&l0.vault_id, &l0.parent_root, 0, Some(&x0)),
+            cell_read(&l1.vault_id, &l1.parent_root, 1, Some(&x1)),
+        ];
+        let legs = [
+            LegReads {
+                cell: &cells[0],
+                chain: chains.get(&l0.vault_id),
+                walk: None,
+                parent_state: None,
+            },
+            LegReads {
+                cell: &cells[1],
+                chain: chains.get(&l1.vault_id),
+                walk: Some(&reached[1].1),
+                parent_state: None,
+            },
+        ];
+        let prior = BTreeMap::from([((l1.vault_id, 0), reached[1].0)]);
+        let conformance = conformance_evidence(&fx, &f1, prior);
+        let facts = establish(&ExerciseReads {
+            exercise: &f1,
+            registration: &registration,
+            conformance: &conformance,
+            evidence: &fx.evidence,
+            parent,
+            legs: &legs,
+            verdict: None,
+        })
+        .expect("every read decides");
+        assert_eq!(resolve_position(&facts.route_facts()), Ok(Resolution::Void));
     }
 }
