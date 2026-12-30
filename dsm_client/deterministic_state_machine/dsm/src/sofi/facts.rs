@@ -62,10 +62,6 @@ impl InHandRefutation {
         &self.fulfillment_id
     }
 
-    pub fn external_commitment(&self) -> &D32 {
-        &self.external_commitment
-    }
-
     pub fn refuted(&self) -> RefutedInHand {
         self.refuted
     }
@@ -348,10 +344,6 @@ pub struct EstablishedFacts {
 impl EstablishedFacts {
     pub fn fulfillment_id(&self) -> &D32 {
         &self.fulfillment_id
-    }
-
-    pub fn external_commitment(&self) -> &D32 {
-        &self.external_commitment
     }
 
     pub fn preimage(&self) -> &SettlementPreimage {
@@ -1088,7 +1080,7 @@ mod tests {
         let p = &r.exercise.precommit();
         let f = &r.exercise.fulfillment().body;
         assert_eq!(facts.fulfillment_id, derive::fulfillment_id(f));
-        assert_eq!(facts.external_commitment(), p.external_commitment());
+        assert_eq!(&facts.external_commitment, p.external_commitment());
         assert_eq!(facts.pair, PairStanding::Registered);
         assert_eq!(
             facts.conformance,
