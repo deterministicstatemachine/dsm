@@ -23,6 +23,18 @@ fn admission_pending(device: &TestDevice) -> bool {
         .is_some()
 }
 
+/// The amounts of the online transfers the device's history holds as received.
+fn received_amounts(device: &TestDevice) -> Vec<u64> {
+    device.enter();
+    let own = crate::util::text_id::encode_base32_crockford(&device.device_id);
+    crate::storage::client_db::get_transaction_history(Some(&own), None, None)
+        .expect("the device's history")
+        .into_iter()
+        .filter(|row| row.to_device == own && row.tx_type == "online")
+        .map(|row| row.amount)
+        .collect()
+}
+
 /// Rounds of syncs, `first` then `second`, until neither holds an admission
 /// pending and both are send-ready toward each other.
 async fn come_to_rest(first: &TestDevice, second: &TestDevice) {
@@ -52,6 +64,8 @@ async fn come_to_rest(first: &TestDevice, second: &TestDevice) {
 /// syncs finish the admission, and it is send-ready toward the sender.
 /// MUTATION CONTROL: marking the sender's contact for online reconciliation
 /// when the admission is held turns this red ("diverged and needs repair").
+/// MUTATION CONTROL: storing the received transfer's history row only once the
+/// admission is finished turns this red ("shows the transfer it accepted").
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial]
 async fn a_recipients_held_admission_marks_nothing_diverged() {
@@ -66,9 +80,15 @@ async fn a_recipients_held_admission_marks_nothing_diverged() {
         admission_pending(&p.b),
         "B's admission of A's transfer is held while the members refuse writes"
     );
+    assert_eq!(
+        received_amounts(&p.b),
+        vec![10],
+        "B's history shows the transfer it accepted while its own admission is held"
+    );
     p.nodes.accept_object_writes(&breaking).await;
     come_to_rest(&p.b, &p.a).await;
     assert_eq!(p.b.era_balance(), b_before + 10, "B is credited once");
+    assert_eq!(received_amounts(&p.b), vec![10], "and has one row for it");
     super::generation(&p.b, &p.a, 3).await;
 }
 
