@@ -15,9 +15,11 @@ Every extraction in this round is taken against exactly these bytes:
 | File | `git hash-object` | Lines |
 |---|---|---|
 | `specs/DSM_High_Level_Explainer.md` | `52a5599b644992458086eee936c0510130d39d12` | 4666 |
-| `specs/SoFi_Settlement_Specification.md` | `fcd7bf4290074293df0ca507705f9f6af228c317` | 3251 |
+| `specs/SoFi_Settlement_Specification.md` | `887cea42b3091e1f2b39a8cc19a7bbfe57f5ac5b` | 3258 |
 | `specs/dBTC_Native_Specification.md` | `233a3e72a5b16a023af830f4c8ffaad4ba9391a8` | 2160 |
 | `specs/DSM_Storage_Node_Specification.md` | `341cde0a9623de0542e5b89f3172b4f6c05b1beb` | 655 |
+
+SoFi pin updated 2026-12-29 for SoFi Amendment S51, a vault's key is held by a fulfillment and not by a settlement (owner, 2026-12-29: "Approve S51, fix Core"). MR-SOFI-0496 added; MR-SOFI-0240 and MR-SOFI-0242, which named the holder by `E`, changed. MR-SOFI-0494 and 0495 are left free: an unmerged branch uses them. S51 stands before §23.6 and moves the SoFi lines after it; the row source lines (`/L`) are of the bytes first pinned.
 
 Explainer and SoFi pins updated 2026-12-23, for SoFi Amendment S49, a vault's first trade proves the vault's creation and later ones inherit it, and DSM Amendment A53, a payer that stands on a trade includes its vaults' creations and Core refuses the step without them (owner, 2026-12-23: "it just needs to be able to be that it can't be faked. It doesn't mean they need to check it."; "Yes, build it"). MR-SOFI-0491 to 0493 and MR-DSM-0449 and 0450 added. Each amendment is inserted after the one before it, so no earlier line moves.
 
@@ -282,7 +284,7 @@ Reconciled on 2026-09-22 from two extractions: `claude-chat` (798 rows) and `cha
 | DSM_Storage_Node_Specification.md | 128 | 122 | 6 |
 | **Total** | **859** | **652** | **207** |
 
-Added afterwards by amendment (§7.1): DSM 175, SoFi 162, storage 37, for 1238 canonical requirements in all.
+Added afterwards by amendment (§7.1): DSM 175, SoFi 163, storage 37, for 1239 canonical requirements in all.
 
 Columns: **ID** is the canonical ID (`MR-<spec>-nnnn`, in document order). **Sources** are the extraction IDs merged into the row (`cc:` claude-chat, `gpt:` chatgpt); the first source locates the quote. **Flags** carry the findings in §8.7 that bear on the row.
 
@@ -979,9 +981,9 @@ Columns: **ID** is the canonical ID (`MR-<spec>-nnnn`, in document order). **Sou
 | MR-SOFI-0237 | invariant | derived | A multi-leg operation is Realized only when every required leg satisfies the conjunction; if a required parent becomes permanently incompatible it resolves Void once storage has resolved and RouteValidation is Valid, and its stranded cells are skipped with nothing rolled back. | cc: SOFI-023-4/L1473; gpt: SOFI-023-4/L1475 | 2/2 | none |
 | MR-SOFI-0238 | prohibition | explicit | FulfillmentImpossible holds iff conformance is Invalid or the route is impossible; a step still waiting on evidence is never a ground for impossibility. | cc: SOFI-023-5/L1484; gpt: SOFI-023-5/L1484, SOFI-023-5/L1483 | 2/2 | none |
 | MR-SOFI-0239 | obligation | derived | RouteImpossible depends on P and E rather than a particular F. | gpt: SOFI-023-5/L1486 | 1/2: chatgpt | none |
-| MR-SOFI-0240 | invariant | explicit | RouteImpossible(P, E) holds when RouteValidation is Invalid, a named parent is permanently orphaned, a named parent is consumed by a different E, or the trader parent is impossible. | cc: SOFI-023-5/L1487; gpt: SOFI-023-5/L1488 | 2/2 | none |
+| MR-SOFI-0240 | invariant | explicit | RouteImpossible(P, E) holds when RouteValidation is Invalid, a named parent is permanently orphaned, a named parent is consumed by a trade of another fulfillment (SoFi Amendment S51), or the trader parent is impossible. | cc: SOFI-023-5/L1487; gpt: SOFI-023-5/L1488 | 2/2 | none |
 | MR-SOFI-0241 | evidence | explicit | Arms (ii) to (iv) need no validation evidence, so a stranded cell of an impossible operation is skippable even while other evidence is outstanding; arm (iv) creates no Void. | cc: SOFI-023-5/L1499; gpt: SOFI-023-5/L1499, SOFI-023-5/L1500 | 2/2 | none |
-| MR-SOFI-0242 | invariant | explicit | A key is Skipped when E is final there, the fulfillment is impossible, and (for a single leg) the parent is canonical and the attempt live. | cc: SOFI-023-5/L1508; gpt: SOFI-023-5/L1506, SOFI-023-5/L1504 | 2/2 | none |
+| MR-SOFI-0242 | invariant | explicit | A key is Skipped when an exercise is final there whose own fulfillment (SoFi Amendment S51) is impossible, and (for a single leg) the parent is canonical and the attempt live. | cc: SOFI-023-5/L1508; gpt: SOFI-023-5/L1506, SOFI-023-5/L1504 | 2/2 | none |
 | MR-SOFI-0243 | transition | derived | For one DLV parent the walk visits K(0), K(1), … in order: a skipped key moves on, a consumed key stops the walk, anything else is unresolved. | cc: SOFI-023-6/L1516; gpt: SOFI-023-6/L1516 | 2/2 | none |
 | MR-SOFI-0244 | invariant | derived | The walk is budgeted; running it in chunks gives the same result as running it at once. | cc: SOFI-023-6/L1518; gpt: SOFI-023-6/L1517 | 2/2 | none |
 | MR-SOFI-0245 | invariant | derived | Dependencies respect increasing positions and construction order from P through witnesses to F. | gpt: SOFI-023-6/L1522 | 1/2: chatgpt | none |
@@ -1233,6 +1235,7 @@ Columns: **ID** is the canonical ID (`MR-<spec>-nnnn`, in document order). **Sou
 | MR-SOFI-0491 | prohibition | explicit | The first operation in a vault has no proof but one that takes in the owner's carry at the position that created the vault, stating that vault's genesis root and owing nothing: a vault no proven creation states has no trade. | amendment: SoFi Amendment S49 (2026-12-23) | owner | none |
 | MR-SOFI-0492 | invariant | explicit | A trade's proof states, under one digest, the creation of each of its vaults in the operation's order (network, owner's genesis and device, position, claim, root before); a later operation takes the vault's creation from the one proof it extends and reads nothing before it. | amendment: SoFi Amendment S49 (2026-12-23) | owner | none |
 | MR-SOFI-0493 | prohibition | explicit | An exercise's proof is encoding version 3 and carries the opening of the creations it states: a proof of version 1 or 2, one whose opening is not its own, and one that names another creation for a vault whose accepted genesis the reader holds are refused. | amendment: SoFi Amendment S49 (2026-12-23) | owner | none |
+| MR-SOFI-0496 | invariant | explicit | The holder of a vault's successor key is the fulfillment its exercise carries, `FulfillmentId(F)`, not the settlement `E`: a leg of `F` is consumed only by a key final on an exercise carrying `F`, and a reserved key held by any other fulfillment, one of the same `P` included, permanently defeats the route. | amendment: SoFi Amendment S51 (2026-12-29) | owner | none |
 
 ### 8.3 dBTC native specification
 

@@ -147,7 +147,7 @@ fn admit(namespace: &[u8], key: &[u8; 32], value: &[u8], proof: &[u8]) -> Result
 
 /// The check every member runs as it appends a value, holding the cell's
 /// lock, against the value it holds last there: the order a DLV's header
-/// keeps at its leader (`dsm::owned_cell::admit_cell_append`).
+/// keeps (`dsm::owned_cell::admit_cell_append`).
 fn admit_append(
     namespace: &[u8],
     key: &[u8; 32],

@@ -117,6 +117,13 @@ impl RecognizedExercise {
         &self.external_commitment
     }
 
+    /// `FulfillmentId(F)`: what a successor key's holder is named by (SoFi
+    /// Amendment S51). It fixes `P`, and so `E`; two fulfillments of one `P`
+    /// are two holders.
+    pub fn fulfillment_id(&self) -> D32 {
+        derive::fulfillment_id(&self.fulfillment.body)
+    }
+
     /// The closure objects this exercise carries, each under the reference
     /// in `𝒞_E^pre` it answers: the exercise carries them in reference order
     /// (Section 17.5), and recognition requires one per reference. Nothing is
@@ -541,7 +548,7 @@ impl AttemptCell {
 }
 
 /// What the ladder reads at one attempt key (Section 23.1), bound to the key
-/// it was read at: the storage fact — open, or which exercise (by its `E`)
+/// it was read at: the storage fact — open, or which fulfillment's exercise
 /// holds the cell and how far its chain has gone — and the exercise holding
 /// it, with its exact bytes. Built by [`attempt_resolution`] over the seats'
 /// reads and by nothing else, so a leg's cell fact is always one Core
@@ -579,7 +586,7 @@ impl AttemptCellRead {
     }
 
     /// The exact bytes of the exercise holding the key, if any: what a relay
-    /// carries. Never found again by `E`, which names the exercise and not
+    /// carries. Never found again by the fulfillment, which names the exercise and not
     /// its bytes.
     pub fn value(&self) -> Option<&[u8]> {
         self.held.as_ref().map(|(_, value)| value.as_slice())
@@ -592,7 +599,8 @@ impl AttemptCellRead {
 
 /// `SuccessorResolution(K)` (Section 23.1) as the ladder reads it: the
 /// route-chain reading of an attempt cell over exercises naming its key.
-/// What holds the cell is the recognized exercise, identified by its `E`. A
+/// What holds the cell is the recognized exercise, identified by the
+/// fulfillment it carries (SoFi Amendment S51). A
 /// cell whose leader holds no exercise naming the key is `Open`; evidence
 /// that does not yet decide the cell is [`Missing`], a network status and
 /// never an answer. No key is ever dead.
@@ -616,12 +624,14 @@ pub fn attempt_resolution(
 }
 
 /// The recognizer of an attempt cell: exercises naming its key, identified
-/// by their `E`.
+/// by the fulfillment each carries (SoFi Amendment S51). No attempt enters
+/// `E`, so one trader can sign two fulfillments of one `P`; named by `E`, the
+/// key one of them holds would count for the other.
 fn exercise_at(cell: &AttemptCell) -> impl Fn(&[u8]) -> Option<(D32, RecognizedExercise)> + '_ {
     move |bytes| {
         exercise_names_key(bytes, &cell.vault_id, &cell.parent_root, cell.attempt)
             .filter(|x| extends_accepted(x, cell))
-            .map(|x| (x.external_commitment, x))
+            .map(|x| (x.fulfillment_id(), x))
     }
 }
 
@@ -696,10 +706,9 @@ pub fn trade_of_claim(claim: &[u8]) -> Option<(TraderPrecommitBody, TraderFulfil
 /// unless it checks out"). A member keeps a write here only when it is an
 /// exercise that recognizes, its signatures and every leg's proof verifying,
 /// carrying a record of this vault whose chain starts at `genesis_root`
-/// ([`header_write_occupying`]). At the cell's leader, an entry is kept only
-/// when it extends the leader's last entry: its record's proof extends that
-/// entry's proof, or it is a copy of that entry's exercise
-/// ([`header_extends`]). So the leader's last entry is the vault's newest
+/// ([`header_write_occupying`]), and only when it extends the member's last
+/// entry here: its record's proof extends that entry's proof, or it is a copy
+/// of that entry's exercise ([`header_extends`]). So the leader's last entry is the vault's newest
 /// state and its proof; a reader takes it and checks nothing further back.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeaderCell {
@@ -833,22 +842,14 @@ pub fn header_write_occupying(
     }
 }
 
-/// The header's order, checked where the leader keeps an entry: the
-/// exercise `bytes` at header key `key`, written at route position
-/// `position`, after `last`, the exercise of the last entry this member
-/// holds at the key. Only the leader's entries (position 0) are ordered: a
-/// reader reads the leader. An entry is kept when nothing is held yet, when
-/// it is a copy of the last entry's exercise, or when its record's proof
-/// extends the last entry's record's proof.
-pub fn header_extends(
-    bytes: &[u8],
-    key: &D32,
-    position: usize,
-    last: Option<&[u8]>,
-) -> Result<(), DlvWriteRefusal> {
-    if position != 0 {
-        return Ok(());
-    }
+/// The header's order, checked where a member keeps an entry: the exercise
+/// `bytes` at header key `key`, after `last`, the exercise of the last entry
+/// this member holds at the key. An entry is kept when nothing is held yet,
+/// when it is a copy of the last entry's exercise, or when its record's proof
+/// extends the last entry's record's proof. The route position a copy names
+/// is not read: a reader takes the leader's last entry whatever it names, so
+/// every entry is ordered.
+pub fn header_extends(bytes: &[u8], key: &D32, last: Option<&[u8]>) -> Result<(), DlvWriteRefusal> {
     let Some(last) = last else {
         return Ok(());
     };
@@ -1232,7 +1233,7 @@ mod tests {
         assert_eq!(
             attempt_resolution(&at, &cell.evidence()).map(|r| r.fact()),
             Ok(CellFact::Held {
-                id: *p.external_commitment(),
+                id: derive::fulfillment_id(fb),
                 state: ChainState::Final,
             })
         );
@@ -1377,7 +1378,7 @@ mod tests {
         let built = exercise(&f, &[0, 1]);
         let bytes = built.exercise.encode();
         let leg = &built.precommit.legs()[0];
-        let e = *built.precommit.external_commitment();
+        let f_id = derive::fulfillment_id(&built.fulfillment);
         let at = AttemptCell::new(
             &leg.vault_id,
             &leg.parent_root,
@@ -1412,28 +1413,28 @@ mod tests {
         assert_eq!(
             read.fact(),
             CellFact::Held {
-                id: e,
+                id: f_id,
                 state: ChainState::Final,
             }
         );
         assert_eq!(read.value(), Some(bytes.as_slice()));
         assert_ne!(
-            e,
+            f_id,
             crate::storage_cell::entry_digest(&bytes),
-            "E names the exercise, not its bytes"
+            "F names the exercise, not its bytes"
         );
     }
 
     /// The ladder's read of a successor key: the exercise that holds it,
-    /// identified by its E, final or leader-held; a cell whose leader holds
+    /// identified by its fulfillment, final or leader-held; a cell whose leader holds
     /// no exercise naming the key is open; an unread leader decides nothing.
     #[test]
-    fn a_successor_key_resolves_to_the_e_of_the_exercise_that_names_it_or_stays_open() {
+    fn a_successor_key_resolves_to_the_fulfillment_of_the_exercise_that_names_it_or_stays_open() {
         let f = swap_fixture_n(2);
         let built = exercise(&f, &[0, 1]);
         let bytes = built.exercise.encode();
         let leg = &built.precommit.legs()[0];
-        let e = *built.precommit.external_commitment();
+        let f_id = derive::fulfillment_id(&built.fulfillment);
         let at = |attempt: u64| {
             AttemptCell::new(
                 &leg.vault_id,
@@ -1456,7 +1457,7 @@ mod tests {
             let mut cell = Cell::at(at(0).routed());
             cell.write(&bytes, last, &[]);
             let reading = read(&cell, 0);
-            assert_eq!(fact(&reading), Ok(CellFact::Held { id: e, state }));
+            assert_eq!(fact(&reading), Ok(CellFact::Held { id: f_id, state }));
             let Ok(held) = reading else {
                 panic!("the exercise holds the key")
             };
@@ -1499,7 +1500,7 @@ mod tests {
         let built = exercise(&f, &[0, 1]);
         let bytes = built.exercise.encode();
         let leg = &built.precommit.legs()[0];
-        let e = *built.precommit.external_commitment();
+        let f_id = derive::fulfillment_id(&built.fulfillment);
         let carried = super::fixtures::records(market(), &f, &built.fulfillment);
         let record = crate::sofi::vault_proof::check_records(&carried.records, &carried.proof)
             .expect("the records")
@@ -1529,7 +1530,7 @@ mod tests {
         assert_eq!(
             fact(&named, &cell),
             Ok(CellFact::Held {
-                id: e,
+                id: f_id,
                 state: ChainState::Final
             })
         );
@@ -1573,8 +1574,8 @@ mod tests {
     }
 
     /// The DLV's header keeps only an exercise carrying a record of the
-    /// vault whose chain starts at the genesis root the header's key names;
-    /// at the leader, only the extension of its last entry or a copy of it.
+    /// vault whose chain starts at the genesis root the header's key names,
+    /// and only the extension of its last entry or a copy of it.
     #[test]
     fn the_dlv_header_keeps_only_an_extension_of_its_last_entry() {
         let two = swap_fixture_n(2);
@@ -1602,19 +1603,17 @@ mod tests {
             Err(DlvWriteRefusal::NotAnExercise)
         );
         // The first entry, and a copy of the last one.
-        assert_eq!(header_extends(&first, &key, 0, None), Ok(()));
-        assert_eq!(header_extends(&first, &key, 0, Some(&first)), Ok(()));
+        assert_eq!(header_extends(&first, &key, None), Ok(()));
+        assert_eq!(header_extends(&first, &key, Some(&first)), Ok(()));
         // A trade from the same parent as the last entry does not extend it.
         assert_ne!(
             recognize_exercise(&sibling).unwrap().external_commitment,
             x.external_commitment
         );
         assert_eq!(
-            header_extends(&sibling, &key, 0, Some(&first)),
+            header_extends(&sibling, &key, Some(&first)),
             Err(DlvWriteRefusal::DoesNotExtend)
         );
-        // Only the leader's entries are ordered: a reader reads the leader.
-        assert_eq!(header_extends(&sibling, &key, 1, Some(&first)), Ok(()));
     }
 
     /// The leader of an attempt cell is the first member of the Fisher-Yates
@@ -2010,8 +2009,8 @@ mod tests {
     struct CellObjects {
         xt: Vec<u8>,
         xu: Vec<u8>,
-        e_xt: D32,
-        e_xu: D32,
+        f_xt: D32,
+        f_xu: D32,
         vault: D32,
         parent: D32,
     }
@@ -2036,8 +2035,8 @@ mod tests {
             CellObjects {
                 xt: trader.exercise.encode(),
                 xu: rival.exercise.encode(),
-                e_xt: *trader.precommit.external_commitment(),
-                e_xu: *rival.precommit.external_commitment(),
+                f_xt: derive::fulfillment_id(&trader.fulfillment),
+                f_xu: derive::fulfillment_id(&rival.fulfillment),
                 vault: leg.vault_id,
                 parent: leg.parent_root,
             }
@@ -2223,9 +2222,9 @@ mod tests {
                 CellFact::Open => None,
                 CellFact::Held { id, state } => {
                     let o = cell_objects();
-                    let v = if id == o.e_xt {
+                    let v = if id == o.f_xt {
                         CellValue::Xt
-                    } else if id == o.e_xu {
+                    } else if id == o.f_xu {
                         CellValue::Xu
                     } else {
                         panic!("the key is held by an object the model never wrote")

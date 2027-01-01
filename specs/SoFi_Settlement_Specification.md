@@ -1932,6 +1932,13 @@ route_impossible, CORE/sofi/resolution.rs:253, returning ImpossibleArm from the 
 > - **Rebuilding.** A verifier resolving `q` whose first leg's key holds no exercise carrying `q`'s registered `F` — another exercise holds it, or none yet — rebuilds `q`'s exercise from those objects and establishes the facts over it. The ladder (§24) runs unchanged over the same facts, so its verdict is the one it reaches with the exercise in hand: a lost key is Void when `F` conforms and the route is valid, and Invalid when either fails. An object not yet in hand leaves `q` unresolved; it never decides anything.
 > - **One rule for everyone.** The trader resolving its own position and any peer resolving it follow the same rule from the same public objects. What the trader carries is never needed: a position resolvable by its trader is resolvable by anyone.
 
+> **Amendment S51 (owner, 2026-12-29) — a vault's key is held by a fulfillment, not by a settlement.** The owner approved it on 2026-12-29: "Approve S51, fix Core". It amends §§23.1, 23.2, 23.5 and 24.
+>
+> - **By its fulfillment.** The holder of a key is identified by the fulfillment its exercise carries, `I_F = FulfillmentId(F)`, and not by `E`. `I_F` fixes `P`, and `P` fixes `E`. Where `ConsumedRoute(F, E)` and the ladder read `StorageFinalE(K, E)` for a leg of `F`, the exercise final at `K` must carry `F`. A reserved key whose leader holds any other fulfillment first, one of the same settlement included, permanently defeats the route (rung 8). `Consumed(X ≠ E)` in §23.5 arm (iii) and in rung 8 reads the same way: consumed by a trade of another fulfillment. Two exercises that carry one `F`, with two proofs of it, are one trade.
+> - **Why.** No attempt enters `E` (§15), so one trader can sign two fulfillments of one `P`. Take a route over vaults 1 and 2, with `F0` at attempts (0, 0) and `F1` at (0, 1). `F0`'s exercise goes final at both first keys, `F1` takes the position, and its exercise goes final at vault 2's key 1. Compared by `E`, vault 1's key 0 is final for `F1`, so the position is Realized. The same key is skipped for `F0` (Amendment S14), so vault 1's state is live at attempt 1 and is traded again: one vault state is consumed twice. Compared by `I_F`, `F1` is Void.
+>
+> **What does not change.** The bytes a key holds and serves, keys, routes, signatures and the finality rule. The check of an included finalization (Amendment A52 of the DSM specification) names a key's holder the same way.
+
 <!-- spec-section: SOFI-023-6 -->
 #### 23.6 The walk
 For one DLV parent, the walk visits K (0) , K (1) , . . . in order: a skipped key moves to the next attempt, a consumed key

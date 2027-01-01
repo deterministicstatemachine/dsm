@@ -336,7 +336,7 @@ pub trait ConditionalPositionResolver {
         held: &SofiResolutionClaim,
     ) -> Result<(ValidatedEconomicRoot, AcceptedClaim), PeerLineageFailure>;
 
-    /// The trade, by its external commitment `E`, that `included` proves final
+    /// The trade, by its fulfillment id, that `included` proves final
     /// at the cell of `leg`'s vault for `attempt`: the completion proof made
     /// for it, checked by Core's own check. `None` when it proves none, and
     /// `Incomplete` while the cell's reads do not decide it.
@@ -1993,6 +1993,10 @@ impl Verifier<'_> {
         if precommit.legs().len() != trade.finalization.len() {
             return refused;
         }
+        // The trade is the fulfillment the claim holds. Another fulfillment
+        // of the same settlement at a vault's cell is another trade (SoFi
+        // Amendment S51).
+        let taken = crate::sofi::derive::fulfillment_id(&fulfillment);
         for (leg, included) in precommit.legs().iter().zip(&trade.finalization) {
             let named = fulfillment
                 .attempts()
@@ -2005,7 +2009,7 @@ impl Verifier<'_> {
                 .conditional
                 .finalized_at(leg, named.attempt, included)
                 .map_err(|failure| at_position(before, failure))?;
-            if holds != Some(*precommit.external_commitment()) {
+            if holds != Some(taken) {
                 return refused;
             }
         }

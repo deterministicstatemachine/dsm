@@ -3574,7 +3574,7 @@ impl<R: SofiReads + ?Sized> crate::economic::peer_lineage::ConditionalPositionRe
             .map_err(|e| undecided(format!("{e:?}")))?;
         let proven = finalized_exercise(&cell, &evidence, included)
             .map_err(|missing| undecided(format!("{missing:?}")))?;
-        Ok(proven.map(|exercise| *exercise.external_commitment()))
+        Ok(proven.map(|exercise| exercise.fulfillment_id()))
     }
 
     fn created_at(

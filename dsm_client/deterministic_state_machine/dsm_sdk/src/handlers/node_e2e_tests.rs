@@ -1363,7 +1363,7 @@ async fn a_key_whose_fulfillment_can_never_register_is_skipped_without_its_evide
     assert_eq!(
         held.fact(),
         CellFact::Held {
-            id: *exercise.external_commitment(),
+            id: exercise.fulfillment_id(),
             state: ChainState::Final,
         }
     );
@@ -2591,6 +2591,81 @@ async fn an_older_header_pointer_put_again_is_moot_and_never_displaces_the_newer
         2,
         "the header still points at generation 2"
     );
+}
+
+/// SoFi Amendment S41: "an older reference republished by a relay must not
+/// supersede a newer committed state" (owner, 2026-12-06), whatever route
+/// position its copy names. After B's two trades, B's first trade is put again
+/// at the header's leader, once as the leader's copy and once as each later
+/// seat's. The leader keeps none of them, the header still points at
+/// generation 2, and B's next trade puts its own pointer there.
+/// MUTATION CONTROL: ordering only the copies that name position 0 keeps the
+/// copy for position 1 and turns this red.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn an_older_trade_never_displaces_the_newer_header_whatever_position_it_names() {
+    use crate::sdk::route_seats::RouteSeats;
+    let p = Pair::boot(500, 200).await;
+    let m = open_market(&p).await;
+    realized_trade(&p, &m, 10).await;
+    realized_trade(&p, &m, 10).await;
+    assert_eq!(proven_generations(&p.b, &m.vault_id).await, vec![2]);
+
+    let set = canonical_set(NETWORK).expect("the pinned set");
+    let (own, parents) = standing_of(&p.b);
+    let ctx = VerifierContext::new(&set, Some(own), parents.as_ref()).expect("a verifier");
+    let verifier = ctx.verifier();
+    let start = genesis_root_of(&verifier, &m.vault_id);
+    let first = verifier
+        .read_attempt_cell(&m.vault_id, &start, 0)
+        .expect("read")
+        .expect("decided")
+        .value()
+        .expect("B's first exercise holds the key")
+        .to_vec();
+    let members = crate::sdk::storage_set::as_ccb_members(&set).expect("the members");
+    let header = dsm::sofi::exercise::HeaderCell::new(&m.vault_id, &start, &members, &set.id())
+        .expect("the vault's header cell");
+    let cell = header.routed();
+    let seats = crate::sdk::route_seats::NodeSeats::new(&set).expect("the nodes");
+    let leaders = dsm::route_chain::leader_copy(cell, &first);
+    let mut copies = vec![leaders.clone()];
+    for position in 1..members.entries().len() {
+        copies.push(
+            leaders
+                .after_leader(
+                    position,
+                    dsm::route_chain::ChainSlot::NoResponse,
+                    cell.route(),
+                )
+                .expect("a later seat's copy"),
+        );
+    }
+    for copy in copies {
+        let position = copy.position;
+        let kept = seats
+            .put_entries(
+                cell.route().leader(),
+                &[(
+                    cell.namespace().to_vec(),
+                    *cell.key(),
+                    copy.encode(),
+                    Vec::new(),
+                )],
+            )
+            .await;
+        assert_eq!(
+            kept.map(|records| records.len()),
+            Err("answered HTTP 403".to_string()),
+            "an older trade whose copy names position {position}"
+        );
+        crate::sdk::final_reads::forget_everything();
+        assert_eq!(proven_generations(&p.a, &m.vault_id).await, vec![2]);
+    }
+
+    realized_trade(&p, &m, 10).await;
+    crate::sdk::final_reads::forget_everything();
+    assert_eq!(proven_generations(&p.a, &m.vault_id).await, vec![3]);
 }
 
 /// SoFi §17.5 and §9, storage spec §9 rule 3: bytes shaped like an exercise
@@ -9772,4 +9847,400 @@ async fn an_online_payment_asks_the_nodes_the_same_whatever_else_the_network_car
         now * 100 <= was * 102,
         "one payment asked the five nodes {now} times after the network grew, {was} before"
     );
+}
+
+/// Whether B's software puts each vault's pointer to its newest state, as
+/// the trader that settled does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BsPointer {
+    Put,
+    Withheld,
+}
+
+/// What B signs of its one trade: the fulfillment its position takes, `F0`
+/// beside it, or both with the trade then stated Realized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BSigns {
+    OneFulfillment,
+    TwoFulfillments,
+    TwoFulfillmentsAndStatesItRealized,
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn two_fulfillments_of_one_settlement_with_the_pointer_put() {
+    one_settlement(BSigns::TwoFulfillments, BsPointer::Put).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn two_fulfillments_of_one_settlement_with_the_pointer_withheld() {
+    one_settlement(BSigns::TwoFulfillments, BsPointer::Withheld).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn one_fulfillment_with_the_pointer_withheld() {
+    one_settlement(BSigns::OneFulfillment, BsPointer::Withheld).await;
+}
+
+/// SoFi Amendment S51 at the receiver: B's position is Void, and B's software
+/// states the trade Realized all the same. Its records include what each
+/// vault's cell finally took, and at the second vault that is the other
+/// fulfillment of the same settlement. C, new to B, refuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[serial]
+async fn a_payment_from_a_settlement_its_other_fulfillment_landed_is_never_accepted() {
+    let answered = one_settlement(
+        BSigns::TwoFulfillmentsAndStatesItRealized,
+        BsPointer::Withheld,
+    )
+    .await
+    .expect("C answers");
+    super::counterfeit_acceptance_tests::refused_as_a_trade_that_never_landed(answered);
+}
+
+/// One trader, one two-vault trade, two fulfillments of it. B signs `P` over
+/// both vaults of a pair, then `F0` at the keys (0, 0) and `F1` at (1, 0). B
+/// writes `F0`'s exercise at both first keys itself and hands `F1` to the
+/// wallet's own stages, which register it, write its exercise and resolve it.
+/// A, an honest trader, then trades in the vault `F1` names at its first key,
+/// and C, a device new to B, is paid from what `F1` gave B. No unit of either
+/// token is made or lost by any of it, and one trade alone is Realized over
+/// that vault's state (SoFi Amendment S51).
+///
+/// What C answers to a payment from the trade stated Realized, when `signs`
+/// has B state it; `None` otherwise.
+///
+/// MUTATION CONTROL (run 2026-12-29): comparing a key's holder by the
+/// settlement `E` turns the tests with two fulfillments red.
+async fn one_settlement(signs: BSigns, pointer: BsPointer) -> Option<Result<(), String>> {
+    let p = Pair::boot(500, 200).await;
+    let mut c = TestDevice::create("C", 0x0C);
+    c.boot(&p.fleet).await;
+    c.add_and_establish(&p.b).await;
+    p.b.add_and_establish(&c).await;
+    c.add_and_establish(&p.a).await;
+    p.a.add_and_establish(&c).await;
+    let era = era();
+    let tkn = create_token(&p.a, "TKN", 10_000).await;
+    let one = create_vault(&p.a, (era, 100), (tkn, 1_000)).await;
+    let two = create_vault(&p.a, (era, 100), (tkn, 1_000)).await;
+    adopt(&p.b, &tkn).await;
+    adopt(&c, &tkn).await;
+    for vault in [one, two] {
+        set_up(&p.a, &vault).await;
+        set_up(&p.b, &vault).await;
+    }
+    crate::test_support::two_device::carries_settled().await;
+    let count = || {
+        let (p, c) = (&p, &c);
+        async move {
+            let mut sums = Vec::new();
+            for token in [tkn, era] {
+                let held = [
+                    balance(&p.a, &token),
+                    balance(&p.b, &token),
+                    balance(c, &token),
+                ];
+                let vaults = [
+                    vault_reserve(&p.a, &one, &token).await,
+                    vault_reserve(&p.a, &two, &token).await,
+                ];
+                sums.push(held.iter().chain(&vaults).sum::<u64>());
+            }
+            sums
+        }
+    };
+    let opened = count().await;
+
+    // B's one draft, by the wallet's own producer.
+    let set = canonical_set(NETWORK).expect("the pinned set");
+    p.b.enter();
+    let core = p.b.router().core_sdk.clone();
+    let accepted = dsm::sofi::resolve::AcceptedGeneses::default();
+    let kept = crate::sdk::sofi_reads::KeptReadings::default();
+    let standing = crate::sdk::sofi_flow::standing(&core).expect("B's standing");
+    let verifying = standing
+        .context_kept(&set, &accepted, &kept)
+        .expect("a verifier");
+    let verifier = verifying.verifier();
+    let intent = crate::sdk::sofi_flow::TradeIntent {
+        vault_ids: vec![one, two],
+        token_in_policy_commit: era,
+        token_out_policy_commit: tkn,
+        amount_in: 60,
+        min_amount_out: 1,
+    };
+    let draft = crate::sdk::sofi_flow::draft_trade(&core, &set, &intent, &standing, &verifier)
+        .await
+        .expect("a draft");
+    let evidence = match verifier
+        .acquire_evidence(draft.precommit(), draft.preimage(), &draft.carried())
+        .expect("the evidence reads")
+    {
+        dsm::sofi::resolve::Acquired::Complete(evidence) => evidence,
+        dsm::sofi::resolve::Acquired::Exhausted(missing) => panic!("in hand: {missing:?}"),
+    };
+    let checked = crate::sdk::sofi_sdk::check_draft(draft, &evidence).expect("a valid draft");
+    let (_, secret_key) = crate::sdk::signing_authority::current_keypair().expect("B's key");
+    let att_a = crate::sdk::signing_authority::current_att_a().expect("B's AttA");
+    let precommit = checked.precommit().clone();
+    let preimage = checked.preimage().clone();
+    let (moved, reopened) = (precommit.legs()[0].vault_id, precommit.legs()[1].vault_id);
+    let q = precommit.position() + 1;
+
+    // Its two fulfillments, each signed by B.
+    let signed = |attempts: [u64; 2]| {
+        let produced = crate::sdk::sofi_sdk::build_fulfillment(
+            &checked,
+            &[(moved, attempts[0]), (reopened, attempts[1])],
+            att_a,
+        )
+        .expect("the producer builds F");
+        let signature = dsm::crypto::sphincs::sphincs_sign(&secret_key, produced.signs.bytes())
+            .expect("B signs F");
+        let body = produced
+            .publish
+            .iter()
+            .find_map(|item| match item {
+                crate::sdk::sofi_sdk::ToPublish::Fulfillment(body) => Some(body.clone()),
+                _ => None,
+            })
+            .expect("the producer's F");
+        (produced, body, signature)
+    };
+    let (_, f0, f0_signature) = signed([0, 0]);
+    let (produced, f1, f1_signature) = signed(match signs {
+        BSigns::OneFulfillment => [0, 0],
+        BSigns::TwoFulfillments | BSigns::TwoFulfillmentsAndStatesItRealized => [1, 0],
+    });
+    crate::sdk::sofi_publish::publish_produced(&set, &produced, &f1_signature)
+        .await
+        .expect("published");
+    let own = crate::sdk::sofi_advance::own_closure_objects(&set, &precommit, &preimage)
+        .await
+        .expect("B's own closure objects");
+
+    // F0's exercise, with its own proof, written at both first keys.
+    if signs != BSigns::OneFulfillment {
+        let first = crate::sdk::sofi_register::InstallRequest {
+            precommit: &precommit,
+            preimage: &preimage,
+            fulfillment: &f0,
+            fulfillment_signature: &f0_signature,
+            own_objects: &own,
+        };
+        let evidence = match verifier
+            .acquire_conformance_evidence(&first.objects())
+            .expect("acquire")
+        {
+            dsm::sofi::resolve::Acquired::Complete(evidence) => evidence,
+            dsm::sofi::resolve::Acquired::Exhausted(missing) => panic!("in hand: {missing:?}"),
+        };
+        let records = tokio::task::block_in_place(|| {
+            crate::sdk::sofi_advance::leg_records(&verifier, &first.objects())
+        })
+        .expect("F0's proof");
+        let exercise =
+            dsm::sofi::exercise::exercise_from_objects(&first.objects(), &evidence, records)
+                .expect("F0's exercise");
+        let recognized = recognize_exercise(&exercise.encode()).expect("Core recognizes it");
+        let written = write_exercise(&set, &exercise, &recognized)
+            .await
+            .expect("the nodes answer");
+        assert_eq!(
+            written.iter().map(|w| w.attempt).collect::<Vec<_>>(),
+            vec![0, 0],
+            "F0 is written at both first keys"
+        );
+    }
+
+    // The leaders of the two vaults' header cells, where a pointer goes.
+    let members = crate::sdk::storage_set::as_ccb_members(&set).expect("members");
+    let mut headers = Vec::new();
+    for leg in precommit.legs() {
+        let start = genesis_root_of(&verifier, &leg.vault_id);
+        let cell = dsm::sofi::exercise::HeaderCell::new(&leg.vault_id, &start, &members, &set.id())
+            .expect("the header cell");
+        let leader = member_name(cell.routed().route().leader());
+        headers.push((leader, *cell.routed().key(), leg.vault_id));
+    }
+    if pointer == BsPointer::Withheld {
+        for (leader, key, _) in &headers {
+            p.nodes.refuse_cell_writes(leader, &[*key]).await;
+        }
+    }
+
+    // What B's software keeps to state the trade its own way.
+    p.b.enter();
+    let held_before = balance(&p.b, &tkn);
+    let admitted = crate::sdk::economic_admission_flow::validated_root_or_activate(&core)
+        .expect("B's admitted root");
+    let (tree, pre_state) =
+        crate::sdk::economic_admission_flow::producer_tree_and_pre_state(&admitted)
+            .expect("B's tree");
+    let posts = dsm::sofi::validation::trader_post_states(&precommit, &preimage, &evidence)
+        .expect("the trade's result");
+
+    // F1, by the wallet's own stages: the transition, then `sofi.resolve`.
+    crate::sdk::sofi_advance::fulfill(
+        &core,
+        &set,
+        &crate::sdk::sofi_advance::FulfillRequest {
+            precommit: &precommit,
+            preimage: &preimage,
+            fulfillment: &f1,
+            fulfillment_signature: &f1_signature,
+            own_objects: &own,
+        },
+    )
+    .await
+    .expect("B's transition");
+    let pending = match signs {
+        BSigns::TwoFulfillmentsAndStatesItRealized => Some(pending_trade(&p.b, &set).await),
+        BSigns::OneFulfillment | BSigns::TwoFulfillments => None,
+    };
+    p.b.enter();
+    let answer = invoke(
+        &p.b,
+        "sofi.resolve",
+        args(&generated::SofiResolveRequest {}),
+    )
+    .await;
+    let (position, b_state) = position_of(&answer, "sofi.resolve");
+    assert_eq!(position, q);
+    crate::test_support::two_device::carries_settled().await;
+    // B's software never puts the pointers: it owes none, and the nodes take
+    // every write again.
+    let mut withheld = Vec::new();
+    if pointer == BsPointer::Withheld {
+        p.b.enter();
+        withheld =
+            crate::storage::client_db::sofi_vault_head::owed_headers().expect("B's own store");
+        for (leader, _, vault) in &headers {
+            crate::storage::client_db::sofi_vault_head::header_paid(vault, 1)
+                .expect("B's own store");
+            p.nodes.accept_cell_writes(leader).await;
+        }
+        assert_eq!(
+            crate::storage::client_db::sofi_vault_head::owed_headers().expect("B's own store"),
+            Vec::new()
+        );
+    }
+    // A and C read the nodes, never what this process read for B.
+    crate::sdk::storage_node_sdk::forget_served();
+
+    // A trades in the reopened vault through the wallet's own route.
+    let request = generated::SofiTradeRequest {
+        vault_id: reopened.to_vec(),
+        token_in_policy_commit: era.to_vec(),
+        amount_in_entered: entered(&p.a, &era, 30),
+        min_amount_out_entered: entered(&p.a, &tkn, 1),
+        token_out_policy_commit: tkn.to_vec(),
+    };
+    let traded = invoke(&p.a, "sofi.trade", args(&request)).await;
+    let (_, a_state) = position_of(&traded, "sofi.trade");
+    crate::test_support::two_device::carries_settled().await;
+
+    if let Some(pending) = pending {
+        // B's records include what each vault's cell finally took.
+        p.b.enter();
+        let files =
+            crate::sdk::econ_proof::store::Files::of_this_device().expect("B's prover store");
+        let siblings = crate::sdk::econ_proof::history::from_bytes(
+            &crate::sdk::econ_proof::store::at(&files, |s| s.history_for(q))
+                .expect("read")
+                .expect("the history witness"),
+        )
+        .expect("siblings");
+        let taken = precommit
+            .legs()
+            .iter()
+            .zip([1, 0])
+            .map(|(leg, attempt)| {
+                let cell = crate::sdk::sofi_exercise::attempt_cell(
+                    &set,
+                    &leg.vault_id,
+                    &leg.parent_root,
+                    attempt,
+                )
+                .expect("the leg's cell");
+                crate::storage::client_db::completion_proofs::slots_at(cell.routed())
+                    .expect("read")
+                    .expect("B's own wallet keeps what holds the cell")
+            })
+            .collect();
+        crate::sdk::storage_node_sdk::forget_served();
+        return Some(
+            super::counterfeit_acceptance_tests::paid_from_a_trade_stated_realized(
+                &p.b,
+                &c,
+                tkn,
+                super::counterfeit_acceptance_tests::StatedRealized {
+                    q,
+                    exercise: recognize_exercise(&pending.exercise.encode())
+                        .expect("Core recognizes B's own exercise"),
+                    claim: pending.claim,
+                    posts,
+                    tree,
+                    pre_state,
+                    siblings,
+                    held_before,
+                    finalizations: vec![taken],
+                },
+            )
+            .await,
+        );
+    }
+
+    // B pays C, new to B, everything the trade gave it.
+    crate::sdk::storage_node_sdk::forget_served();
+    let gained = balance(&p.b, &tkn);
+    if gained > 0 {
+        let sent = p.b.send_token(&c, "TKN", gained).await;
+        assert!(sent.success, "B pays C: {:?}", sent.error_message);
+    }
+    c.enter();
+    c.sync().await;
+    assert_eq!(balance(&c, &tkn), gained, "C holds what B paid it");
+    // A pays C, new to A too, from what its own trade gave it.
+    crate::sdk::storage_node_sdk::forget_served();
+    let sent = p.a.send_token(&c, "TKN", 7).await;
+    assert!(sent.success, "A pays C: {:?}", sent.error_message);
+    c.enter();
+    c.sync().await;
+    assert_eq!(balance(&c, &tkn), gained + 7, "C holds what A paid it too");
+
+    // The pointers B withheld are put now, so each vault is counted at the
+    // newest state a trade made of it. Any party may put them.
+    p.a.enter();
+    for (_, _, operation) in withheld {
+        let recognized = recognize_exercise(&operation).expect("B's exercise");
+        let unanswered = crate::sdk::sofi_exercise::write_headers(&set, &recognized, &operation)
+            .await
+            .expect("the writes run to their end");
+        assert_eq!(
+            unanswered,
+            Vec::<[u8; 32]>::new(),
+            "every pointer is put or moot"
+        );
+    }
+    crate::sdk::storage_node_sdk::forget_served();
+    let after = count().await;
+    assert_eq!(after, opened, "units were made or lost");
+    // One of the two trades holds the reopened vault's state, never both.
+    let (void, realized) = (
+        generated::SofiPositionState::Void as i32,
+        generated::SofiPositionState::Realized as i32,
+    );
+    assert_eq!(
+        (b_state, a_state),
+        match signs {
+            BSigns::OneFulfillment => (realized, void),
+            BSigns::TwoFulfillments | BSigns::TwoFulfillmentsAndStatesItRealized =>
+                (void, realized),
+        }
+    );
+    None
 }
